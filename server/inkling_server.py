@@ -35,7 +35,7 @@ from tokenizers import Tokenizer
 HERE = Path(__file__).resolve().parent
 
 # The release: stable releases are tagged vX.Y.Z on main; the nightly branch carries the next version with "-dev".
-__version__ = "1.2.0"
+__version__ = "1.2.1"
 
 
 def version_string():

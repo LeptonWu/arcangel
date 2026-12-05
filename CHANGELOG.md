@@ -14,7 +14,9 @@ last commit that built. Every push and pull request also gets a quick build and 
 
 The server reports its version at start-up and in `GET /health` and `GET /stats`.
 
-## Unreleased
+## v1.2.1
+
+Released 2026-12-05.
 
 - **Qwen4-35B-A3B Q4 decode ~2x** (B580, UD-Q4_K_XL, 96k context, server): short 49 -> 81 tok/s, new code 52 -> 101,
   a file rewrite 68 -> 145, new code after 4k / 30k / 90k 45 / 43 / 39 -> 86 / 79 / 76. Q2 faster too: 83 / 107 /
