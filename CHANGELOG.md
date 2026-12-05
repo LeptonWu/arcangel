@@ -14,6 +14,25 @@ last commit that built. Every push and pull request also gets a quick build and 
 
 The server reports its version at start-up and in `GET /health` and `GET /stats`.
 
+## Unreleased
+
+- **Qwen4-35B-A3B Q4 decode ~2x** (B580, UD-Q4_K_XL, 96k context, server): short 49 -> 81 tok/s, new code 52 -> 101,
+  a file rewrite 68 -> 145, new code after 4k / 30k / 90k 45 / 43 / 39 -> 86 / 79 / 76. Q2 faster too: 83 / 107 /
+  148 -> 92 / 118 / 164, after 4k / 30k / 90k 77 / 73 / 70 -> 98 / 92 / 83. Same accuracy (mean KL against llama.cpp
+  0.0086 for Q4, 0.013 for Q2).
+  - The Q4_K / Q5_K / Q6_K experts repacked at load into planes (lossless, the same bytes): the expert kernels 3-5x
+    faster, and misses read over PCIe in 16-byte loads.
+  - The experts a token misses in the card's cache are computed by the CPU (AVX2, from the pinned system RAM, which it
+    reads ~3x faster than the GPU over PCIe) while the GPU runs the cached ones; the best-scored miss of each layer is
+    copied into the cache afterwards on a copy engine. `Q4_NO_CPU=1` turns it off.
+  - The MTP block's experts are managed on the device too and its drafts take the fused MoE; the draft's head scores
+    the first 98,304 ids and the chat's control tokens (99.8% of code and prose tokens): a draft 2.5 -> 1.3 ms.
+  - Long context: the indexer's block scores a sub-group per block, its top-k with the scores in registers, its query
+    on the fused kernel: decode after 90k 15.3 -> 13.5 ms a token.
+  - Sampling (temperature > 0) on the GPU for Qwen4, as for Inkling: no logits copied to the server.
+  - The n-gram table is read with `MADV_RANDOM` and every row's page requested before decoding (removes the 30%
+    swings on 32 GB machines, where the table does not stay in the page cache), on a helper thread with the pass.
+
 ## v1.2.0
 
 Released 2026-12-04.

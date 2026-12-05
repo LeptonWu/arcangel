@@ -22,7 +22,9 @@ int main(int argc, char ** argv) {
     std::printf("loaded in %.1f s: %.2f GiB VRAM, %.2f GiB host\n",
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), m.device_bytes / 1073741824.0,
                 m.host_bytes / 1073741824.0);
-    ink::qwen4::Engine eng(q, m, n_prompt + n_dec + 16);
+    // Q4_CTX: the engine's context (the server's 98304 sizes the K/V cache and so the expert cache); Q4_KV its bits
+    const int n_ctx = getenv("Q4_CTX") ? std::atoi(getenv("Q4_CTX")) : n_prompt + n_dec + 16;
+    ink::qwen4::Engine eng(q, m, n_ctx);
     int pos = 0, tok = 760;
     std::vector<int32_t> prompt(n_prompt);
     for (int i = 0; i < n_prompt; ++i) prompt[i] = 1000 + (int32_t) ((i * 7919ull) % 150000);
@@ -191,9 +193,11 @@ int main(int argc, char ** argv) {
     eng.step(tok, pos++);
     t0 = std::chrono::steady_clock::now();
     static const bool am = getenv("Q4_BENCH_LOGITS") == nullptr;  // default: the greedy entry point (no logits copy)
+    std::vector<int32_t> out;
     for (int i = 0; i < n_dec; ++i) {
         if (am) {
             tok = eng.step_argmax(tok, pos++);
+            out.push_back(tok);
             continue;
         }
         const auto & lg = eng.step(tok, pos++);
@@ -203,6 +207,13 @@ int main(int argc, char ** argv) {
     }
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::printf("decode: %d tokens, %.2f ms/token, %.2f tok/s\n", n_dec, 1000 * s / n_dec, n_dec / s);
+    if (!out.empty()) {  // the greedy sequence's fingerprint: same tokens, same hash (compare kernel changes)
+        uint64_t hsh = 1469598103934665603ull;
+        for (int32_t t : out) hsh = (hsh ^ (uint32_t) t) * 1099511628211ull;
+        std::printf("tokens: hash %016llx, first", (unsigned long long) hsh);
+        for (int i = 0; i < (int) std::min<size_t>(out.size(), 12); ++i) std::printf(" %d", out[i]);
+        std::printf("\n");
+    }
     if (getenv("Q4_CACHECHECK")) eng.check_cache();
     std::printf("free VRAM after the run: %.0f MiB\n", ink::describe(q.get_device()).free_bytes / 1048576.0);
 }

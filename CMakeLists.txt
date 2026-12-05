@@ -92,7 +92,7 @@ endif()
 add_executable(ink-probe tools/probe.cpp)
 target_link_libraries(ink-probe PRIVATE inkcore)
 
-target_sources(inkcore PRIVATE src/qwen4.cpp src/engine.cpp src/fast.cpp src/prefill.cpp src/verify.cpp src/dspark.cpp src/dflash2.cpp src/sample.cpp src/cpu_experts.cpp src/tp_engine.cpp)
+target_sources(inkcore PRIVATE src/qwen4.cpp src/qwen4_cpu.cpp src/engine.cpp src/fast.cpp src/prefill.cpp src/verify.cpp src/dspark.cpp src/dflash2.cpp src/sample.cpp src/cpu_experts.cpp src/tp_engine.cpp)
 
 add_executable(test-forward tests/test_forward.cpp)
 target_link_libraries(test-forward PRIVATE inkcore)

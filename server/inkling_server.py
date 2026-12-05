@@ -118,7 +118,6 @@ class Engine:
         if self.arch == 1:
             L.ink_mtp_draft.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.c_int, ctypes.c_int, i32p]
             self.has_mtp = True
-            self.gpu_sample = False
             self.STASH_MIN = 1 << 30
             self._mtp_out = (ctypes.c_int32 * 16)()
         L.ink_chunk.argtypes = [ctypes.c_void_p]
@@ -975,7 +974,9 @@ class Server:
                     _prof["verify"] += time.perf_counter() - _p2
                     a, next_tok = verify_accept_greedy(draft, pred)
                 elif gpu:
+                    _p2 = time.perf_counter()
                     a, next_tok = self.eng.verify_sample(batch, pos, temp, int(rng.integers(1 << 63)))
+                    _prof["verify"] += time.perf_counter() - _p2
                 else:
                     vlogits = self.eng.verify(batch, pos)
                     if spec_dspark:

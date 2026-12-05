@@ -28,8 +28,8 @@
 B580, the Arc Pro B50, B60 and B70, and the Arc 130V and 140V in Lunar Lake laptops. It serves an OpenAI-compatible
 API that [opencode](https://opencode.ai) and other coding agents use directly.
 
-- **Fast.** Kernels tuned to each model. On an Arc B580: ~135 tok/s writing new code with Inkling 2 Mini, ~107 with
-  Qwen4-35B-A3B; 3.5-6.5x llama.cpp's generation speed on the same card, and 4-7x its prompt speed.
+- **Fast.** Kernels tuned to each model. On an Arc B580: ~135 tok/s writing new code with Inkling 2 Mini, ~118 with
+  Qwen4-35B-A3B; 4-7x llama.cpp's generation speed on the same card, and 4-7x its prompt speed.
 - **Long context.** 96k tokens on a 12 GB card; up to 1M on the Pro cards.
 - **Recipes per card.** Each model gets a recipe for each card's memory: everything in VRAM for speed, or experts in
   system RAM for a better quantization or more context.
@@ -111,22 +111,23 @@ quant with more context instead. Two of the same card can split the model betwee
 
 A mixture of experts (256 experts, 8 per token, 3B active) with hybrid attention (Gated DeltaNet + sparse attention)
 and a built-in MTP block, which ArcAngel uses for drafting. Its experts stay in pinned system RAM with a hot-expert
-cache on the card, so every card runs both recipes; ~107 tok/s new code on a B580.
+cache on the card (the experts it misses computed by the CPU), so every card runs both recipes; ~118 tok/s new code
+on a B580.
 
 <details>
 <summary><b>Performance and recipes</b></summary>
 
 96k context, MTP drafting + copy drafting. Q2: UD-Q2_K_XL, 8-bit K/V cache; Q4: UD-Q4_K_XL, 4-bit K/V cache (on a
-12 GB card ~87 of its 256 experts a layer fit the card's cache, so Q4 is the quality option at about half the speed;
-larger cards keep more of them).
+12 GB card ~86 of its 256 experts a layer fit the card's cache; the CPU computes the ones a token misses, from system
+RAM, so Q4 runs at ~85% of Q2's speed; larger cards keep more of them).
 
 | | Q2 | Q4 | llama.cpp, Q2 |
 |---|---|---|---|
-| Short answer (prose) | **83 tok/s** | 49 tok/s | 23 tok/s |
-| New code, short context (1,200 tokens) | **107 tok/s** | 52 tok/s | 23 tok/s |
-| Rewriting a file (1,600 tokens) | **148 tok/s** | 68 tok/s | 23 tok/s |
-| New code after 4k / 30k / 90k of source files | **77 / 73 / 70 tok/s** | 45 / 43 / 39 tok/s | 22 at 4k / 1.8 at 30k |
-| Prompt reading at 4k / 30k / 90k | **1,306 / 1,292 / 1,258 tok/s** | 1,039 / 1,042 / 1,011 tok/s | 307 at 4k / 38 at 30k |
+| Short answer (prose) | **92 tok/s** | 81 tok/s | 23 tok/s |
+| New code, short context (1,200 tokens) | **118 tok/s** | 101 tok/s | 23 tok/s |
+| Rewriting a file (1,600 tokens) | **164 tok/s** | 145 tok/s | 23 tok/s |
+| New code after 4k / 30k / 90k of source files | **98 / 92 / 83 tok/s** | 86 / 79 / 76 tok/s | 22 at 4k / 1.8 at 30k |
+| Prompt reading at 4k / 30k / 90k | **1,296 / 1,302 / 1,276 tok/s** | 1,056 / 1,064 / 1,057 tok/s | 307 at 4k / 38 at 30k |
 
 llama.cpp: Vulkan, the same quant, context and 8-bit K/V cache, the experts of 16 layers in system RAM (the least
 that loads; it slows down sharply past ~14k tokens there), no drafting (its server does not use Qwen4's MTP block).

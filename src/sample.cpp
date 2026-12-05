@@ -113,6 +113,18 @@ void k_gumbel(sycl::queue & q, const float * logits, int V, int n, const int32_t
 
 }  // namespace
 
+// for the Qwen4 engine (sample.h)
+void sample_lse(sycl::queue & q, const float * logits, int V, int n, float inv_t, float * lse) { k_lse(q, logits, V, n, inv_t, lse); }
+void sample_accept(sycl::queue & q, const float * logits, int V, int n, const int32_t * toks, const float * lse, float inv_t, uint64_t seed,
+                   int32_t * row_out) {
+    k_accept(q, logits, V, n, toks, lse, inv_t, seed, row_out);
+}
+void sample_gumbel(sycl::queue & q, const float * logits, int V, int n, const int32_t * toks, const int32_t * rowp, float inv_t, uint64_t seed,
+                   float * tmp_v, int32_t * tmp_i, int32_t * out) {
+    k_gumbel(q, logits, V, n, toks, rowp, inv_t, seed, tmp_v, tmp_i, out);
+}
+float sample_rng_u(uint64_t seed, uint32_t row, uint32_t v) { return rng_u(seed, row, v); }
+
 void FastEngine::ensure_sampler() {
     if (smp_lse_) return;
     auto al = [&](size_t bytes) {

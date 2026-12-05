@@ -320,7 +320,7 @@ int ink_step_argmax(void * hp, int32_t tok, int pos) {
 int ink_step_sample(void * hp, int32_t tok, int pos, float temp, uint64_t seed) {
     return guarded([&] {
         auto * h = (Handle *) hp;
-        if (h->q4) throw std::runtime_error("GPU sampling is not implemented for Qwen4");
+        if (h->q4) return (int) h->q4->step_sample(tok, pos, temp, seed);
         CostTimer ct{h->dflash2.get(), 1, pos};
         return h->tp ? h->tp->step_sample(tok, pos, temp, seed) : h->eng->step_sample(tok, pos, temp, seed);
     });
@@ -329,7 +329,11 @@ int ink_step_sample(void * hp, int32_t tok, int pos, float temp, uint64_t seed) 
 int ink_verify_sample(void * hp, const int32_t * toks, int n, int pos0, float temp, uint64_t seed, int32_t * next) {
     return guarded([&] {
         auto * h = (Handle *) hp;
-        if (h->q4) throw std::runtime_error("GPU sampling is not implemented for Qwen4");
+        if (h->q4) {
+            const auto r = h->q4->verify_sample(std::vector<int32_t>(toks, toks + n), pos0, temp, seed);
+            *next = r[1];
+            return r[0];
+        }
         CostTimer ct{h->dflash2.get(), n, pos0};
         const std::vector<int> t(toks, toks + n);
         const auto r = h->tp ? h->tp->verify_sample(t, pos0, temp, seed) : h->eng->verify_sample(t, pos0, temp, seed);

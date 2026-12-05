@@ -47,6 +47,52 @@ Speculative decoding since this table (greedy, not the same conditions): edits ~
 Other GPUs (contributor reports): Arc Pro B60 51 tok/s full VRAM (Q4_K_XL, 256k), 35 tok/s offload (1M);
 Arc 140V (Lunar Lake) 21 tok/s, 226 tok/s prompt (Q4_K_M, 32k). See the README.
 
+## Qwen4-35B-A3B Q4: decode ~2x (2026-12-05, B580)
+
+UD-Q4_K_XL, 96k context, 4-bit K/V; 86 cache slots of 256 (Q2 fits 129). Baseline 2026-12-04: server short / code /
+edit 49 / 52 / 68 tok/s, new code after 4k / 30k / 90k 45 / 43 / 39; `bench-qwen4` on the code prompt 22.2 ms a token.
+
+| | before | after |
+|---|---|---|
+| server, short / code / edit (tok/s) | 49 / 52 / 68 | 81 / 101 / 145 |
+| server, new code after 4k / 30k / 90k | 45 / 43 / 39 | 86 / 79 / 76 |
+| plain decode, code prompt (`bench-qwen4`) | 22.2 ms | 13.1 ms |
+| 2-token check / MTP draft | ~37 ms (4 tokens) / 2.5 ms | 17.5 ms / 1.3 ms |
+| Q2 server, short / code / edit; after 4k / 30k / 90k | 83 / 107 / 148; 77 / 73 / 70 | 92 / 118 / 164; 98 / 92 / 83 |
+
+What it took, in the order found:
+- **Raw K-quant experts read in scattered loads.** With every expert a hit, a token was still 17.3 ms: the down
+  (Q5_K / Q6_K) and gate-up (Q4_K / Q5_K) kernels decoded 32-value blocks with 2- and 4-byte loads. Repacked at load
+  into planes (Q4_KE / Q5_KE: 16 nibble bytes a block + high bits + the 16-byte superblock header; Q6_KE: the Q6_KP
+  planes per expert matrix; the same bytes): down 4.96 -> 1.03 ms, gate-up 3.2 -> 1.77, all-hit token 12.2 ms.
+- **Misses over PCIe in 4-byte loads** ran at ~8 GB/s: 16-byte loads, 20.5 -> 15.3 ms a token.
+- **The misses on the CPU.** 10-12% of a token's experts miss (~38 a token, ~140 a 4-token check), and they already
+  moved at the link's ~14-16 GB/s; a 4-token check spent 22 ms on them. The CPU reads RAM at ~45 GB/s: the router
+  kernel writes the missing experts and the activations to pinned memory and a flag (system-scope fence) the host
+  spins on; 6 threads compute them (AVX2, activations int8 per 32 with exact float sums, as the GPU's; per 256 cost
+  KL 0.013) while the GPU runs the cached ones; a small kernel adds them. The best-scored miss of each layer is
+  admitted and copied in afterwards on a copy engine (computing it on the GPU from PCIe as well was slower, and
+  admitting every miss read each one twice). CPU kernels: compile-time token count (accumulators in registers) 1.5x,
+  the scales once per superblock.
+- **The n-gram table on a 32 GB machine.** 20.4 GB of pinned experts leave little page cache for the 11.5 GB table:
+  runs swung 15.7-22.8 ms a token. `MADV_RANDOM` + a `MADV_WILLNEED` for every row's page first: steady.
+- **Drafts:** the MTP block's experts device-managed and its MoE on the fused path (0.86 -> 0.37 ms); its head on the
+  first 98,304 ids + the control tokens (1.1 -> 0.44 ms, acceptance unchanged): a draft 2.5 -> 1.3 ms.
+- **Indexer at depth:** 1.4 / 2.2 ms a token at 30k / 90k. Block scores a sub-group per block (coalesced: 137 -> 39 us
+  at 90k), the threshold bisection with each thread's scores in registers (68 -> 30 us), the query on the fused
+  matrix-vector kernel (32 -> 19 us). A radix select was slower (one hot histogram bin).
+- GPU sampling for Qwen4; the n-gram rows on a helper thread; router top-k a sub-group per token; router input in
+  local memory.
+
+Where a 2-token check goes now (17.5 ms): waiting for the CPU's experts ~3.4 (RAM-bound: ~1.8 misses a layer), DeltaNet
+qkv 2.5 (bandwidth), cached experts' gate-up 2.5, router 1.7, hc down / up-mix 2.8, head 1.2. A token with every
+expert a hit would take 11.5 ms. Short answers lag (1.6x): MTP drafts are accepted 76-79% on prose (95% on code).
+
+Rejected: a kernel waiting on the GPU for the CPU's result (it never sees host or shared-memory writes while it runs;
+a copy into device memory on another queue did not land in time), SYCL host tasks (~350 us a layer), graph segments,
+prefetching the next layer's predicted expert (misses -20%, but the copies compete with the CPU for RAM: slower),
+admitting fewer or more experts a pass, late fills, huge pages for the CPU's reads (2-4%), other CPU thread counts.
+
 ## Qwen4-35B-A3B (2026-12-04, B580)
 
 Second model, own engine (`src/qwen4.cpp`, see [docs/qwen4.md](docs/qwen4.md)); nothing here touches Inkling.

@@ -20,8 +20,8 @@
 #   B60 Q2 1M/8 ~104, Q4 768k/8 ~104 | B70 Q2 1M/8 256, Q4 1M/8 ~165
 # Accuracy against llama.cpp (mean KL, 30 steps / a 3.9k prompt): f16 0.013 / 0.016, 8-bit 0.015 / 0.016, 4-bit
 # 0.016 / 0.033 (4-bit costs a little at long context).
-# Measured on the B580 at 96k through the server (short / code / edit, tok/s): Q2 8-bit (130 slots) 83 / 107 / 148,
-# Q4 4-bit (87 slots) 49 / 52 / 68: with a 12 GB card Q4 is the quality option, at about half the speed. The prompt
+# Measured on the B580 at 96k through the server (short / code / edit, tok/s): Q2 8-bit (129 slots) 92 / 118 / 164,
+# Q4 4-bit (86 slots) 81 / 101 / 145 (the experts a token misses computed by the CPU from system RAM). The prompt
 # scratch and staging are lent from the cache's last slots (counted in these slot numbers) while a prompt runs.
 # Both quants share the same second file (the 11.5 GB n-gram table, memory-mapped and read on the host every token): it
 # wants to stay in the page cache, so system RAM: Q2 32 GB, Q4 48 GB recommended (32 GB runs, with slow stretches when

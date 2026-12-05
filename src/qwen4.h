@@ -6,6 +6,7 @@
 
 #include <sycl/sycl.hpp>
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -14,6 +15,8 @@
 #include <vector>
 
 namespace ink::qwen4 {
+
+class CpuMoe;
 
 struct Hp {
     int n_embd = 2048, n_layer = 40, n_vocab = 248320;
@@ -25,6 +28,7 @@ struct Hp {
     int idx_heads = 4, idx_dim = 128, idx_top_k = 2048, idx_pool = 4;
     int ple_layer = 1, ple_ngram = 3, ple_heads_per_ngram = 8, ple_conv = 4, ple_dim = 128;
     int32_t ple_eos = 248044;
+    int draft_special0 = 0;  // the first control token id (the chat's special tokens, at the end of the vocabulary)
     uint64_t ple_mult[3] = {};
     uint32_t ple_off[16] = {}, ple_vocab[16] = {};
     bool recurrent[41] = {};
@@ -117,6 +121,10 @@ public:
     std::vector<int32_t> verify_argmax(const std::vector<int32_t> & toks, int pos0);
     void commit(int keep);
     std::vector<int32_t> draft(int32_t y, int pos, int k);
+    // GPU sampling at temperature temp (full vocabulary; sample.h): a decode step returning a sampled token, and a
+    // check of toks[1..n) as point-mass drafts returning {accepted, next token}
+    int32_t step_sample(int32_t tok, int pos, float temp, uint64_t seed);
+    std::array<int, 2> verify_sample(const std::vector<int32_t> & toks, int pos0, float temp, uint64_t seed);
     int spec_max() const { return SPEC_MAX_; }
     bool has_mtp() const { return m_.hp.has_mtp; }
 
@@ -299,6 +307,7 @@ private:
     // device-managed hot-expert cache of the trunk layers (fused path): the top-k kernel admits every missed expert
     // into the slot of the lowest-scored expert not in use (decayed counts on the device), k_fill copies it in
     bool dcache_ = false, dcache_dirty_ = false;
+    int nld_ = 0;  // the device-managed layers: the trunk's, and the MTP block's (index n_layer) unless Q4_MTP_HOSTCACHE
     std::unique_ptr<sycl::queue> cq2_;  // fused path: the second compute queue (expert copies beside the kernels)
     int32_t * slote_dev_ = nullptr, * jobs_dev_ = nullptr, * f_ctr_ = nullptr;
     const uint8_t ** f_csrc_ = nullptr;
@@ -306,6 +315,23 @@ private:
     void fill_layer(int il, int T);  // k_fill of the copy jobs k_ftopk2 left for layer il
     void pull_cache();  // device -> host (cmap_, slot_e_, cnt_) of the trunk layers
     void push_cache();  // host -> device
+    // CPU mode (Q4_CPU, on by default with the K-quant experts): a pass's missing experts computed by the CPU (CpuMoe)
+    // beside the GPU's cached ones; their cache slots filled afterwards on cq2_ (per-layer job lists), each layer's
+    // fill finished before that layer's next top-k
+    std::shared_ptr<CpuMoe> cpu_;
+    int32_t * cpuj_host_ = nullptr, * jobsl_dev_ = nullptr;
+    float * cxf_host_ = nullptr, * cy_host_ = nullptr;
+    std::vector<sycl::event> fill_ev_;
+    std::vector<char> fill_pend_;
+    int32_t cpu_seq_ = 0;
+    float * smp_lse_ = nullptr, * smp_tv_ = nullptr;
+    int32_t * smp_ti_ = nullptr, * smp_io_ = nullptr;
+    void ensure_sampler();
+    std::unique_ptr<sycl::queue> fq_;  // CPU mode: the cache fills (copy engine)
+
+    void cpu_host(int il, int T, int seq, const sycl::event * rev);
+    void fused_moe(int il, int T, int pos0, FGraph * rec, const std::function<void(const char *)> & MK);
+    void drain_fills();  // every pending fill done (before the host reads or changes the cache)
     std::vector<float> logits_host_;
 };
 
