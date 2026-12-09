@@ -3111,7 +3111,7 @@ void Engine::mtp_b(int R, int pos0, const int32_t * toks, const float * hin, int
     Q8 q8{b_q_, b_qd_, b_qs_};
     pf_on_ = false;
     static const bool mp = getenv("Q4_MTPPROF") != nullptr;  // where a draft's time goes (waits between stages)
-    if (nlog == 1 && !mp && mtp_fused(R, pos0, toks, hin)) return;
+    if (nlog == 1 && !mp && !lent_ && mtp_fused(R, pos0, toks, hin)) return;
     static double macc[6] = {};
     static int mn = 0;
     auto mt0 = std::chrono::steady_clock::now();
@@ -3148,7 +3148,7 @@ void Engine::mtp_b(int R, int pos0, const int32_t * toks, const float * hin, int
     hc_combine_b(R, res, b_out_, b_inj_);
     MT(1);
     hc_mix_b(R, res, L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, b_mixed_, b_inj_);
-    if (dcache_ && nld_ > il && fused_ && R <= FT) {
+    if (!lent_ && dcache_ && nld_ > il && fused_ && R <= FT) {
         // a draft: the fused MoE (device-managed cache; CPU mode: the misses on the CPU) on the batch path's input
         q_.memcpy(f_mixed_, b_mixed_, (size_t) R * D * sizeof(float));
         quant_x(q_, f_mixed_, R * D, Q8{f_q_, f_qd_, f_qs_});
