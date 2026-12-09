@@ -29,6 +29,15 @@ static void * ze_sym(const char * name) {
     return lib ? dlsym(lib, name) : nullptr;
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((constructor)) static void ink_init_l0_env() {
+    setenv("ZES_ENABLE_SYSMAN", "1", 0);
+#ifdef INK_XE_HPG
+    setenv("UR_L0_USE_IMMEDIATE_COMMANDLISTS", "0", 0);
+#endif
+}
+#endif
+
 namespace ink {
 
 void * host_alloc_uncached(const sycl::context & ctx, size_t bytes, unsigned flags) {
@@ -53,6 +62,11 @@ void host_free_raw(const sycl::context & ctx, void * p) {
 std::vector<sycl::device> level_zero_gpus() {
     // must be set before the runtime initialises Level Zero
     setenv("ZES_ENABLE_SYSMAN", "1", 0);
+#ifdef INK_XE_HPG
+    // oneAPI 2026 UR Level Zero immediate command lists cause 10-12s stalls on multi-queue barriers & non-graph
+    // calls on Alchemist/i915; regular command lists restore full prompt/draft speed while keeping 56 tok/s graph decode.
+    setenv("UR_L0_USE_IMMEDIATE_COMMANDLISTS", "0", 0);
+#endif
     std::vector<sycl::device> gpus;
     for (const auto & dev : sycl::device::get_devices(sycl::info::device_type::gpu))
         if (dev.get_backend() == sycl::backend::ext_oneapi_level_zero) gpus.push_back(dev);

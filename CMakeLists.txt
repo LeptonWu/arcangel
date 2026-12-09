@@ -12,10 +12,10 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)  # inkcore also goes into libinkling.so
 
 # Ahead-of-time compile so there is no kernel JIT at start-up (needs ocloc, from intel-graphics-compiler).
-# bmg_g21: Arc B570, B580, Pro B50, Pro B60. bmg_g31: Arc Pro B70. Several: "bmg_g21,bmg_g31".
-# INK_AOT=OFF builds portable SPIR-V that is JIT-compiled on first use (slow first start).
+# bmg_g21: Arc B570, B580, Pro B50, Pro B60. bmg_g31: Arc Pro B70. lnl_m: Arc 130V/140V. acm_g10: Arc A580/A750/A770.
+# Several: "bmg_g21,bmg_g31". INK_AOT=OFF builds portable SPIR-V that is JIT-compiled on first use (slow first start).
 option(INK_AOT "Compile kernels ahead of time" ON)
-set(INK_AOT_TARGETS "bmg_g21" CACHE STRING "Battlemage chips to compile for (bmg_g21, bmg_g31, comma separated)")
+set(INK_AOT_TARGETS "bmg_g21" CACHE STRING "Intel Arc chips to compile for (bmg_g21, bmg_g31, lnl_m, acm_g10, comma separated)")
 
 set(INK_SYCL_FLAGS -fsycl)
 if(INK_AOT)
@@ -44,6 +44,25 @@ if(INK_AOT AND INK_AOT_TARGETS STREQUAL "lnl_m")
   # 8-core Lunar Lake: lower register pressure in k_gate_up_r (INK_GUR=2) and 32 KB SLM tiles
   # in prefill GEMMs (INK_GR=64, INK_XT=64 -> 4 work-groups/Xe-core)
   target_compile_definitions(inkcore PRIVATE INK_GUR=2 INK_GR=64 INK_XT=64)
+endif()
+# Alchemist (Xe-HPG: acm_g10, acm_g11, acm_g12) XMX is SIMD8 (8x8 tiles), whereas the custom joint_matrix
+# kernels target Xe2's SIMD16 (8x16). Enable INK_XE_HPG tuning (128 GRF/EU, SYCL graphs, 1-row fmv) and
+# disable custom Xe2 XMX kernels by default for Alchemist; oneMKL (INK_MKL) still uses Alchemist's XMX.
+set(_ink_xe_hpg_default OFF)
+if(INK_AOT AND INK_AOT_TARGETS MATCHES "(^|,)(acm_g10|acm_g11|acm_g12|dg2)(,|$)")
+  set(_ink_xe_hpg_default ON)
+endif()
+option(INK_XE_HPG "Target Intel Arc Alchemist / Xe-HPG tuning (128 GRF/EU)" ${_ink_xe_hpg_default})
+if(INK_XE_HPG)
+  target_compile_definitions(inkcore PUBLIC INK_XE_HPG)
+  # Alchemist (128 GRF/EU): lower register pressure in k_gate_up_r
+  target_compile_definitions(inkcore PRIVATE INK_GUR=2)
+  message(STATUS "Intel Xe-HPG (Alchemist) tuning: on")
+endif()
+option(INK_NO_XMX "Disable Xe2 SIMD16 joint_matrix kernels (required for Alchemist / Xe-HPG)" ${INK_XE_HPG})
+if(INK_NO_XMX)
+  target_compile_definitions(inkcore PUBLIC INK_NO_XMX)
+  message(STATUS "Custom Xe2 XMX kernels: off (INK_NO_XMX)")
 endif()
 set(INK_AOT_JOBS "" CACHE STRING "Parallel ocloc link jobs when INK_AOT=ON (e.g. 4 or 6; enables per_kernel split)")
 target_link_options(inkcore PUBLIC ${INK_SYCL_FLAGS})
@@ -135,7 +154,6 @@ if(INK_LLAMA_TESTS)
   target_link_libraries(gguf-retype PRIVATE ${_llama_libs})
   set_target_properties(gguf-retype PROPERTIES BUILD_RPATH ${INK_LLAMA_LIBDIR})
 endif()
-
 endif()
 
 add_executable(bench-qwen4 tools/bench_qwen4.cpp)
@@ -176,7 +194,6 @@ target_link_libraries(bench-decode PRIVATE inkcore)
 
 add_executable(bench-prefill tools/bench_prefill.cpp)
 target_link_libraries(bench-prefill PRIVATE inkcore)
-
 endif()
 
 # C API for the serving layer

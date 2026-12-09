@@ -62,7 +62,11 @@ public:
     // cache entries it wrote at `pos` are overwritten by the full step(token, pos) that follows.
     const std::vector<float> & draft(int token, int pos, int n_pass);
     static constexpr int VMAX = 16;
+#ifdef INK_NO_XMX
+    static constexpr int VFAST = 8;
+#else
     static constexpr int VFAST = 16;
+#endif
     const std::vector<float> & verify(const std::vector<int> & tokens, int pos0);
     std::vector<int32_t> verify_argmax(const std::vector<int> & tokens, int pos0);
 
@@ -164,7 +168,11 @@ public:
     // (stage_tabs above was measured while grid64() did not know the repacked R formats, i.e. staged nothing.)
     bool stage_gu = true;
     int vpmax_ = 0;  // the 16-token checks' most attention chunks (init_verify)
+#ifdef INK_NO_XMX
+    bool vattn_x_ = false;  // Alchemist (INK_NO_XMX): vector kernel (no Xe2 SIMD16 joint_matrix)
+#else
     bool vattn_x_ = true;  // a check's full attention on the matrix units (INK_VATTN_X=0: the vector kernel)
+#endif
     // fused small steps (env INK_FUSE=0 goes back): the int8 copy of the FFN input in the kernel that writes it, the
     // down kernel's int8 activations in the gate-up epilogue, the attention sinks in qkv_post. (Tried: the router
     // matvec and top-k in one launch, the last work-group doing the top-k: 0.73 against 0.55 ms a token.)

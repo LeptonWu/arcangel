@@ -29,6 +29,7 @@
 # Lunar Lake (integrated): none yet. The card's memory is the system's, so the cache would hold the experts twice.
 #
 #id	q2ctx	q2kv	q2status	q4ctx	q4kv	q4status	default
+a580	32768	4	tested	16384	4	untested	q2
 b570	65536	4	untested	32768	4	untested	q2
 b580	98304	8	tested	98304	4	tested	q2
 b50	393216	8	untested	196608	8	untested	q2
