@@ -82,6 +82,7 @@ public:
     size_t ple_row_bytes = 0;
     uint64_t device_bytes = 0, host_bytes = 0;
     bool host_pageable = false;
+    std::vector<uint8_t> layer_pageable;  // per-layer: 1 = posix_memalign, 0 = sycl::malloc_host
 
 private:
     sycl::queue & q_;

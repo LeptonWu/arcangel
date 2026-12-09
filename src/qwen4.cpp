@@ -1710,26 +1710,56 @@ Model::Model(sycl::queue & q, const std::string & path) : q_(q) {
         if (v.as_int() > 0) hp.idx_pool = (int) v.as_int();
     hp.n_vocab = (int) need(f, "token_embd.weight").ne[1];
 
-    // placement: experts in pinned host memory (read by the GPU over PCIe) or pageable host memory when host experts
-    // exceed NEO's ~50% RAM host-USM ceiling, everything else in VRAM
+    // placement: experts in pinned host memory (read by the GPU over PCIe), or hybrid pinned + pageable host memory when
+    // host experts exceed NEO's ~50% RAM host-USM ceiling, everything else in VRAM
+    layer_pageable.assign(blocks, 0);
     {
         uint64_t exp_bytes = 0;
+        std::vector<uint64_t> lbytes(blocks, 0);
         for (int il = 0; il < blocks; ++il) {
             const std::string b = "blk." + std::to_string(il) + ".";
-            exp_bytes += need(f, b + "ffn_gate_exps.weight").n_bytes;
-            exp_bytes += need(f, b + "ffn_up_exps.weight").n_bytes;
-            exp_bytes += need(f, b + "ffn_down_exps.weight").n_bytes;
+            lbytes[il] = need(f, b + "ffn_gate_exps.weight").n_bytes + need(f, b + "ffn_up_exps.weight").n_bytes +
+                         need(f, b + "ffn_down_exps.weight").n_bytes;
+            exp_bytes += lbytes[il];
         }
         const long pages = sysconf(_SC_PHYS_PAGES), psize = sysconf(_SC_PAGE_SIZE);
         const uint64_t phys_ram = (pages > 0 && psize > 0) ? (uint64_t) pages * (uint64_t) psize : 0;
-        if (const char * hm = getenv("Q4_HOST_MALLOC")) host_pageable = atoi(hm) != 0;
-        else host_pageable = phys_ram > 0 && exp_bytes > (uint64_t) ((double) phys_ram * 0.45);
-        if (host_pageable)
-            std::fprintf(stderr, "qwen4: host experts (%.2f GiB) exceed 45%% of RAM (%.2f GiB); using pageable host memory\n",
-                         (double) exp_bytes / 1073741824.0, (double) phys_ram / 1073741824.0);
+        if (const char * hm = getenv("Q4_HOST_MALLOC")) {
+            host_pageable = atoi(hm) != 0;
+            layer_pageable.assign(blocks, host_pageable ? 1 : 0);
+            if (host_pageable)
+                std::fprintf(stderr, "qwen4: host experts (%.2f GiB); using pageable host memory (Q4_HOST_MALLOC=1)\n",
+                             (double) exp_bytes / 1073741824.0);
+        } else if (phys_ram > 0 && exp_bytes > (uint64_t) ((double) phys_ram * 0.45)) {
+            host_pageable = true;
+            const double pin_frac = getenv("Q4_HOST_PIN_FRAC") ? atof(getenv("Q4_HOST_PIN_FRAC")) : 0.40;
+            const uint64_t pin_budget = pin_frac > 0.0 ? (uint64_t) ((double) phys_ram * pin_frac) : 0;
+            uint64_t pinned_bytes = 0;
+            int n_pinned = 0;
+            for (int il = 0; il < blocks; ++il) {
+                if (pinned_bytes + lbytes[il] <= pin_budget) {
+                    layer_pageable[il] = 0;
+                    pinned_bytes += lbytes[il];
+                    ++n_pinned;
+                } else {
+                    layer_pageable[il] = 1;
+                }
+            }
+            if (n_pinned > 0)
+                std::fprintf(stderr,
+                             "qwen4: host experts (%.2f GiB) exceed 45%% of RAM (%.2f GiB); pinning %d/%d layers (%.2f GiB), %d pageable (%.2f GiB)\n",
+                             (double) exp_bytes / 1073741824.0, (double) phys_ram / 1073741824.0, n_pinned, blocks,
+                             (double) pinned_bytes / 1073741824.0, blocks - n_pinned,
+                             (double) (exp_bytes - pinned_bytes) / 1073741824.0);
+            else
+                std::fprintf(stderr, "qwen4: host experts (%.2f GiB) exceed 45%% of RAM (%.2f GiB); using pageable host memory\n",
+                             (double) exp_bytes / 1073741824.0, (double) phys_ram / 1073741824.0);
+        } else {
+            host_pageable = false;
+        }
     }
     const bool repack = getenv("Q4_NO_REPACK") == nullptr;
-    auto load = [&](const GgufTensor & t, bool host) {
+    auto load = [&](const GgufTensor & t, bool host, bool pageable = false) {
         Wt w;
         if (!host && repack && t.ne[1] > 1 && t.type == q::Q6_K && t.ne[0] % 256 == 0 && !getenv("Q4_Q6KR")) {
             // planar Q6_K (Q6_KP): the file's bytes, 6.56 bits a value (Q6_KR's int8 values read 8.6)
@@ -1807,7 +1837,7 @@ Model::Model(sycl::queue & q, const std::string & path) : q_(q) {
         for (int d = 0; d < 3; ++d) w.ne[d] = t.ne[d];
         w.row_bytes = row_bytes_of(t.type, t.ne[0]);
         uint8_t * dst = nullptr;
-        if (host && host_pageable) {
+        if (host && pageable) {
             void * raw = nullptr;
             if (posix_memalign(&raw, 64, std::max<size_t>(t.n_bytes, 64)) != 0 || !raw)
                 throw std::runtime_error("qwen4: pageable allocation failed for " + t.name);
@@ -1884,9 +1914,10 @@ Model::Model(sycl::queue & q, const std::string & path) : q_(q) {
             L.ple_conv1d = dev(b + "ple_conv1d.weight");
         }
         L.gate_inp = dev(b + "ffn_gate_inp.weight");
-        L.gate_exps = load(need(f, b + "ffn_gate_exps.weight"), true);
-        L.up_exps = load(need(f, b + "ffn_up_exps.weight"), true);
-        L.down_exps = load(need(f, b + "ffn_down_exps.weight"), true);
+        const bool lp = layer_pageable[il] != 0;
+        L.gate_exps = load(need(f, b + "ffn_gate_exps.weight"), true, lp);
+        L.up_exps = load(need(f, b + "ffn_up_exps.weight"), true, lp);
+        L.down_exps = load(need(f, b + "ffn_down_exps.weight"), true, lp);
         L.gate_inp_shexp = dev(b + "ffn_gate_inp_shexp.weight");
         L.gate_shexp = dev(b + "ffn_gate_shexp.weight");
         L.up_shexp = dev(b + "ffn_up_shexp.weight");
@@ -2294,15 +2325,14 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
         r_ptr_ = sycl::malloc_device<const uint8_t *>(3 * 128, q_);
         allocs_.insert(allocs_.end(), {(void *) cmap_dev_, (void *) hptr_dev_, (void *) cnt_dev_, (void *) r_ids_, (void *) r_wts_, (void *) r_ptr_});
         std::vector<const uint8_t *> hp((size_t) nL * h.n_expert * 3, nullptr);
-        if (!m.host_pageable) {
-            for (int il = 0; il < nL; ++il) {
-                const Layer & L = m.layers[il];
-                const ExpertSizes & es = esz_[il];
-                for (int e = 0; e < h.n_expert; ++e) {
-                    hp[((size_t) il * h.n_expert + e) * 3] = L.gate_exps.p + (size_t) e * es.g;
-                    hp[((size_t) il * h.n_expert + e) * 3 + 1] = L.up_exps.p + (size_t) e * es.u;
-                    hp[((size_t) il * h.n_expert + e) * 3 + 2] = L.down_exps.p + (size_t) e * es.d;
-                }
+        for (int il = 0; il < nL; ++il) {
+            if (il < (int) m.layer_pageable.size() && m.layer_pageable[il]) continue;
+            const Layer & L = m.layers[il];
+            const ExpertSizes & es = esz_[il];
+            for (int e = 0; e < h.n_expert; ++e) {
+                hp[((size_t) il * h.n_expert + e) * 3] = L.gate_exps.p + (size_t) e * es.g;
+                hp[((size_t) il * h.n_expert + e) * 3 + 1] = L.up_exps.p + (size_t) e * es.u;
+                hp[((size_t) il * h.n_expert + e) * 3 + 2] = L.down_exps.p + (size_t) e * es.d;
             }
         }
         q_.memcpy(hptr_dev_, hp.data(), hp.size() * sizeof(void *));
@@ -2320,10 +2350,18 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
             std::fprintf(stderr, "qwen4: pageable host memory without CPU MoE; using DMA-staged non-fused decode\n");
         }
     }
+    std::string host_desc;
+    if (m_.host_pageable) {
+        int n_pin_l = 0;
+        for (uint8_t p : m_.layer_pageable)
+            if (!p) ++n_pin_l;
+        host_desc = n_pin_l > 0 ? ", hybrid " + std::to_string(n_pin_l) + "/" + std::to_string(m_.layer_pageable.size()) + " pinned + pageable host experts"
+                                : ", pageable host experts";
+    }
     std::fprintf(stderr, "qwen4: hot-expert cache %d of %d experts per layer (%.2f GiB), prompt chunk %d%s%s\n", slots_, h.n_expert,
                  (double) slots_ * per_slot / 1073741824.0, big_tb,
                  lend_ ? (", " + std::to_string(slots_ - S1_) + " slots lent to long prompts").c_str() : "",
-                 m_.host_pageable ? ", pageable host experts" : "");
+                 host_desc.c_str());
 #ifdef INK_XE_HPG
     const char * arch_s = "Xe-HPG";
 #else
@@ -5063,13 +5101,14 @@ void Engine::moe_b(int il, int T, const float * x, float * out) {
 #endif
     int nt = 0, nstage = 0;
     const uint8_t ** pg = b_ptr_host_, ** pu = pg + maxt, ** pd = pu + maxt;
+    const bool lp = il < (int) m_.layer_pageable.size() ? m_.layer_pageable[il] != 0 : m_.host_pageable;
     static const bool stage_kern = getenv("Q4_STAGE_KERN") ? atoi(getenv("Q4_STAGE_KERN")) != 0 : false;
 #ifdef INK_XE_HPG
-    const bool zerocopy = !m_.host_pageable && (getenv("Q4_ZEROCOPY") ? atoi(getenv("Q4_ZEROCOPY")) != 0 : true);
+    const bool zerocopy = !lp && (getenv("Q4_ZEROCOPY") ? atoi(getenv("Q4_ZEROCOPY")) != 0 : true);
 #else
-    const bool zerocopy = !m_.host_pageable && (getenv("Q4_ZEROCOPY") ? atoi(getenv("Q4_ZEROCOPY")) != 0 : false);
+    const bool zerocopy = !lp && (getenv("Q4_ZEROCOPY") ? atoi(getenv("Q4_ZEROCOPY")) != 0 : false);
 #endif
-    const bool use_sk = !m_.host_pageable && stage_kern && hptr_dev_ != nullptr && ((es.g | es.u | es.d) % 16 == 0);
+    const bool use_sk = !lp && stage_kern && hptr_dev_ != nullptr && ((es.g | es.u | es.d) % 16 == 0);
     for (int e = 0; e < NE; ++e) {
         if (!cnt[e]) continue;
         const int sl = cmap_[il][e];
@@ -5105,7 +5144,7 @@ void Engine::moe_b(int il, int T, const float * x, float * out) {
             u = g + es.g;
             d = u + es.u;
         } else {
-            if (m_.host_pageable)
+            if (lp)
                 throw std::runtime_error("qwen4: uncached expert overflowed prompt staging in pageable host mode");
             g = L.gate_exps.p + (size_t) e * es.g;
             u = L.up_exps.p + (size_t) e * es.u;
