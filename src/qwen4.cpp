@@ -6862,8 +6862,8 @@ void k_fgu4(sycl::queue & q, int T, int FF, int D, const uint8_t * const * pg, c
 // the shared expert's (sq, a row a token); the down matrices of the experts admitted this step copied alongside
 template <uint32_t F, uint32_t FS, int NT>
 void k_fgu5(sycl::queue & q, int T, int FF, int D, const uint8_t * const * pg, const uint8_t * const * pu, const uint8_t * const * pd,
-            const uint8_t * const * csrc, const int32_t * nup, size_t dbytes, size_t rb, const Wt wg, const Wt wu, const int8_t * xq,
-            const float * xd, const float * xs, int8_t * aq, float * ad, float * as, int8_t * sq, float * sd, float * ss) {
+            const uint8_t * const * csrc, const int32_t * nup, const float * uw, size_t dbytes, size_t rb, const Wt wg, const Wt wu,
+            const int8_t * xq, const float * xd, const float * xs, int8_t * aq, float * ad, float * as, int8_t * sq, float * sd, float * ss) {
     constexpr bool cbk = F == q::IQ3_XXS || F == q::IQ3_S || F == IQ3_XXSR || F == IQ3_SR;
     constexpr int NDC = 8;
     const int nrb = FF / 32, nb = D / 32, nrout = T * NUF * nrb, nsh = nrb, ndc = T * NUF * NDC;
@@ -6888,6 +6888,15 @@ void k_fgu5(sycl::queue & q, int T, int FF, int D, const uint8_t * const * pg, c
             const int gi = shared ? gi0 - nrout : gi0;
             const int u = gi / nrb, rbk = gi % nrb;
             if (!shared && u >= nu) return;  // uniform
+            uint32_t tmask = 1u;
+            (void) uw;
+            if constexpr (NT > 1) {
+                tmask = shared ? ((1u << T) - 1u) : 0u;
+                if (!shared) {
+                    for (int t = 0; t < NT; ++t)
+                        if (t < T && uw[u * FT + t] != 0.0f) tmask |= (1u << t);
+                }
+            }
             Cb cb{nullptr, nullptr};
             if (!shared) {
                 const bool cp = csrc[3 * u] != nullptr;  // uniform: u is the work-group's
@@ -6917,7 +6926,7 @@ void k_fgu5(sycl::queue & q, int T, int FF, int D, const uint8_t * const * pg, c
                         }
 #pragma unroll
                         for (int t = 0; t < NT; ++t)
-                            if (NT == 1 || t < T) {
+                            if (NT == 1 || (t < T && (tmask & (1u << t)))) {
                                 const int8_t * xqt = xq + (size_t) t * D + 32 * ib;
                                 const float xdb = xd[t * nb + ib], xsb = xs[t * nb + ib];
 #pragma unroll
@@ -6946,14 +6955,15 @@ void k_fgu5(sycl::queue & q, int T, int FF, int D, const uint8_t * const * pg, c
 #pragma unroll
                 for (int e = 0; e < 2; ++e)
 #pragma unroll
-                    for (int t = 0; t < NT; ++t) {
-                        const float g = sycl::reduce_over_group(sg, ag[e][t], sycl::plus<float>());
-                        const float v = sycl::reduce_over_group(sg, au[e][t], sycl::plus<float>());
-                        if (lane == 0) sa[t * 32 + sgid * 2 + e] = g / (1.0f + sycl::exp(-g)) * v;
-                    }
+                    for (int t = 0; t < NT; ++t)
+                        if (NT == 1 || (tmask & (1u << t))) {
+                            const float g = sycl::reduce_over_group(sg, ag[e][t], sycl::plus<float>());
+                            const float v = sycl::reduce_over_group(sg, au[e][t], sycl::plus<float>());
+                            if (lane == 0) sa[t * 32 + sgid * 2 + e] = g / (1.0f + sycl::exp(-g)) * v;
+                        }
             }
             sycl::group_barrier(it.get_group());
-            if (sgid < T) {  // sub-group t quantizes token t's 32 rows
+            if (sgid < T && (NT == 1 || (tmask & (1u << sgid)))) {  // sub-group t quantizes token t's 32 rows
                 const int t = sgid;
                 const float v0 = sa[t * 32 + 2 * lane], v1 = sa[t * 32 + 2 * lane + 1];
                 const float am = sycl::reduce_over_group(sg, sycl::fmax(sycl::fabs(v0), sycl::fabs(v1)), sycl::maximum<float>());
@@ -7870,8 +7880,8 @@ void Engine::fused_moe(int il, int T, int pos0, FGraph * rec, const std::functio
         auto gu5 = [&](auto ftag, auto stag) {
             constexpr uint32_t F = decltype(ftag)::value, FS = decltype(stag)::value;
             auto go = [&](auto nt) {
-                k_fgu5<F, FS, decltype(nt)::value>(q_, T, FF, D, pg, pu, pd, f_csrc_, f_nu_, es.d, L.gate_exps.row_bytes, L.gate_shexp, L.up_shexp,
-                                                   xq, xd, xs, f_aq_, f_ad_, f_as_, f_sq_, f_sd_, f_ss_);
+                k_fgu5<F, FS, decltype(nt)::value>(q_, T, FF, D, pg, pu, pd, f_csrc_, f_nu_, f_uw_, es.d, L.gate_exps.row_bytes,
+                                                   L.gate_shexp, L.up_shexp, xq, xd, xs, f_aq_, f_ad_, f_as_, f_sq_, f_sd_, f_ss_);
             };
             if (T == 1) go(std::integral_constant<int, 1>{});
             else if (T == 2) go(std::integral_constant<int, 2>{});
