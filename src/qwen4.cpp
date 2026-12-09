@@ -328,6 +328,33 @@ void quant_x(sycl::queue & q, const float * x, int n, const Q8 & o) {
     });
 }
 
+// Fused SwiGLU + blockwise int8 quantization: gu[np][2 * FF] -> o (np * FF values).
+void k_act_quant_x(sycl::queue & q, const float * gu, int np, int FF, const Q8 & o) {
+    if (np <= 0) return;
+    const int nbf = FF / 32, nblk = np * nbf;
+    int8_t * xq = o.q;
+    float * xd = o.d, * xs = o.s;
+    q.parallel_for(sycl::nd_range<1>((size_t) (nblk + 15) / 16 * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+        const auto sg = it.get_sub_group();
+        const int b = (int) (it.get_group(0) * 16 + sg.get_group_id()[0]);
+        if (b >= nblk) return;
+        const int lane = (int) sg.get_local_id()[0];
+        const int p = b / nbf, c = (b % nbf) * 32 + 2 * lane;
+        const size_t gi = (size_t) p * 2 * FF + c;
+        const float v0 = silu(gu[gi]) * gu[gi + FF];
+        const float v1 = silu(gu[gi + 1]) * gu[gi + 1 + FF];
+        const float amax = sycl::reduce_over_group(sg, sycl::fmax(sycl::fabs(v0), sycl::fabs(v1)), sycl::maximum<float>());
+        const float sum = sycl::reduce_over_group(sg, v0 + v1, sycl::plus<float>());
+        const float d = amax / 127.0f, id = d > 0.0f ? 1.0f / d : 0.0f;
+        xq[32 * (size_t) b + 2 * lane] = (int8_t) sycl::round(v0 * id);
+        xq[32 * (size_t) b + 2 * lane + 1] = (int8_t) sycl::round(v1 * id);
+        if (lane == 0) {
+            xd[b] = d;
+            xs[b] = sum;
+        }
+    });
+}
+
 // codebooks in local memory
 struct Cb {
     const uint32_t * g3xxs;
@@ -1265,7 +1292,7 @@ template <uint32_t T> void k_xmm8(sycl::queue & q, const XArgs a, int ntiles, co
                     const bool hi = r >= a.split;
                     rr = exp_row<T>(hi ? a.base2[ti] : a.base[ti], hi ? r - a.split : r, a.split < a.rows ? a.split : a.rows, a.cols, a.rb);
                 } else {
-                    rr = {a.w + (size_t) r * a.rb, a.wa ? a.wa + (size_t) r * a.arb : nullptr, nullptr};
+                    rr = {a.w + (size_t) r * a.rb, a.wa ? a.wa + (size_t) r * a.arb : nullptr, a.wa2 ? a.wa2 + (size_t) r * a.arb2 : nullptr};
                 }
             }
             const int nb = a.cols / 32;
@@ -5070,8 +5097,13 @@ void Engine::moe_b(int il, int T, const float * x, float * out) {
         if (L.gate_exps.type != L.up_exps.type) throw std::runtime_error("qwen4: gate / up expert formats differ");
         float * gu = b_d_;  // [NP][2 FF]: gate rows, then up rows
         sycl::half * xh = (sycl::half *) b_q_;  // f16 copies of the activations (b_q_ holds TB * 16384 bytes)
-        auto x8fmt = [](uint32_t kt) { return kt == IQ3_XXSR || kt == IQ3_SR || kt == IQ4_XSR || kt == q::IQ3_XXS || kt == q::IQ3_S || kt == q::IQ4_XS; };
-        if (getenv("Q4_XMX16") || !x8fmt(L.gate_exps.ktype) || !x8fmt(L.down_exps.ktype)) {
+        auto x8fmt = [](uint32_t kt) {
+            return kt == IQ3_XXSR || kt == IQ3_SR || kt == IQ4_XSR || kt == q::IQ3_XXS || kt == q::IQ3_S || kt == q::IQ4_XS;
+        };
+        static const bool x8env = getenv("Q4_XMX16") == nullptr;
+        const bool x8_gu = x8env && x8fmt(L.gate_exps.ktype);
+        const bool x8_dn = x8env && x8fmt(L.down_exps.ktype);
+        if (!x8_gu) {
             const size_t n4 = (size_t) T * D / 4;
             q_.parallel_for(sycl::range<1>(n4), [=](sycl::id<1> i) {
                 const sycl::float4 v = ((const sycl::float4 *) x)[i];
@@ -5094,9 +5126,7 @@ void Engine::moe_b(int il, int T, const float * x, float * out) {
         a.xrow = md + NP;
         a.y = gu;
         a.ldy = 2 * (size_t) FF;
-        static const bool x8env = getenv("Q4_XMX16") == nullptr;
-        const bool x8 = x8env && x8fmt(L.gate_exps.ktype) && x8fmt(L.down_exps.ktype);
-        if (x8) {
+        if (x8_gu) {
             quant_x(q_, x, T * D, q8);
             xmm8(q_, L.gate_exps.ktype, a, nt, q8);
         } else {
@@ -5104,12 +5134,8 @@ void Engine::moe_b(int il, int T, const float * x, float * out) {
         }
         tk(3);
         sycl::half * acth = (sycl::half *) b_q_;  // NP * FF halves = T * 8192 bytes
-        if (x8) {
-            q_.parallel_for(sycl::range<1>((size_t) NP * FF), [=](sycl::id<1> i) {
-                const size_t p = i[0] / FF, j = i[0] % FF;
-                act[i] = silu(gu[p * 2 * FF + j]) * gu[p * 2 * FF + FF + j];
-            });
-            quant_x(q_, act, NP * FF, q8);
+        if (x8_dn) {
+            k_act_quant_x(q_, gu, NP, FF, q8);
         } else {
             q_.parallel_for(sycl::range<1>((size_t) NP * FF), [=](sycl::id<1> i) {
                 const size_t p = i[0] / FF, j = i[0] % FF;
@@ -5127,7 +5153,7 @@ void Engine::moe_b(int il, int T, const float * x, float * out) {
         b.y = dn;
         b.ldy = (size_t) D;
         tk(4);
-        if (x8) {
+        if (x8_dn) {
             b.xh = nullptr;
             xmm8(q_, L.down_exps.ktype, b, nt, q8);
         } else {
