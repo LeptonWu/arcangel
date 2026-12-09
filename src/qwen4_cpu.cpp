@@ -1,4 +1,5 @@
 #include "qwen4_cpu.h"
+#include "quant_tables.h"
 
 #include <immintrin.h>
 
@@ -14,10 +15,11 @@ namespace ink::qwen4 {
 
 namespace {
 
-// the repacked expert layouts of qwen4.cpp (lossless planes of the file's K-quant blocks)
+// the repacked expert layouts of qwen4.cpp (lossless planes of the file's quant blocks)
+constexpr uint32_t IQ3_XXSR = 2018, IQ3_SR = 2021, IQ4_XSR = 2023;
 constexpr uint32_t Q4_KE = 2032, Q5_KE = 2033, Q6_KE = 2034;
 
-inline void scale_min_k4(int j, const uint8_t * q, int & d, int & m) {
+[[maybe_unused]] inline void scale_min_k4(int j, const uint8_t * q, int & d, int & m) {
     if (j < 4) {
         d = q[j] & 63;
         m = q[j + 4] & 63;
@@ -52,6 +54,14 @@ __attribute__((target("avx2,fma"))) inline __m256i nib32(const uint8_t * p) {
     return _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(v, 4), m), _mm_and_si128(v, m));
 }
 
+// bit i of s32 -> -1 (0xFF) if set else +1 (0x01) in byte i, for _mm256_sign_epi8
+__attribute__((target("avx2,fma"))) inline __m256i sign_mask32(uint32_t s32) {
+    const __m256i sh = _mm256_set_epi64x(0x0303030303030303ll, 0x0202020202020202ll, 0x0101010101010101ll, 0);
+    const __m256i bm = _mm256_set1_epi64x(0x8040201008040201ll);
+    const __m256i b = _mm256_and_si256(_mm256_shuffle_epi8(_mm256_set1_epi32((int) s32), sh), bm);
+    return _mm256_or_si256(_mm256_cmpeq_epi8(b, bm), _mm256_set1_epi8(1));
+}
+
 // bit i of qh -> 0x10 in byte i
 __attribute__((target("avx2,fma"))) inline __m256i hibits32(uint32_t qh) {
     const __m256i sh = _mm256_set_epi64x(0x0303030303030303ll, 0x0202020202020202ll, 0x0101010101010101ll, 0);
@@ -76,7 +86,7 @@ __attribute__((target("avx2,fma"))) inline int hsum_i32(__m256i v) {
     a = _mm_add_epi32(a, _mm_shuffle_epi32(a, 0x4E));
     return _mm_cvtsi128_si32(_mm_add_epi32(a, _mm_shuffle_epi32(a, 0xB1)));
 }
-__attribute__((target("avx2,fma"))) inline int hsum_i32x4(__m128i a) {
+[[maybe_unused]] __attribute__((target("avx2,fma"))) inline int hsum_i32x4(__m128i a) {
     a = _mm_add_epi32(a, _mm_shuffle_epi32(a, 0x4E));
     return _mm_cvtsi128_si32(_mm_add_epi32(a, _mm_shuffle_epi32(a, 0xB1)));
 }
@@ -187,8 +197,112 @@ __attribute__((target("avx2,fma,f16c"))) void row_q6(const uint8_t * mat, int R,
     for (int t = 0; t < nt; ++t) out[t] += res[t];
 }
 
+template <int nt>
+__attribute__((target("avx2,fma"))) inline void accum_u8(__m256i w, __m256i sm, float ls, size_t ib, const XK * x, __m256 * asb) {
+    for (int t = 0; t < nt; ++t) {
+        const __m256i xv = _mm256_loadu_si256((const __m256i *) (x[t].q + ib * 32));
+        const __m256 fv = _mm256_cvtepi32_ps(udot32(w, _mm256_sign_epi8(xv, sm)));
+        asb[t] = _mm256_fmadd_ps(fv, _mm256_set1_ps(ls * x[t].d[ib]), asb[t]);
+    }
+}
+
+template <int nt>
+__attribute__((target("avx2,fma,f16c"))) void row_iq3xxs(const uint8_t * mat, int R, int cols, int r, const XK * x, float * out) {
+    const size_t nb = cols / 32, nsb = cols / 256;
+    const uint8_t * qsp = mat + (size_t) r * nb * 8;
+    const uint8_t * ap = mat + (size_t) R * nb * 8 + (size_t) r * nb * 4;
+    const uint8_t * dp = mat + (size_t) R * nb * 12 + (size_t) r * nsb * 2;
+    __m256 acc[nt];
+    for (int t = 0; t < nt; ++t) acc[t] = _mm256_setzero_ps();
+    for (size_t sb = 0; sb < nsb; ++sb) {
+        const float d = h2f(dp + sb * 2) * 0.5f;
+        __m256 asb[nt];
+        for (int t = 0; t < nt; ++t) asb[t] = _mm256_setzero_ps();
+        for (int j = 0; j < 8; ++j) {
+            const size_t ib = sb * 8 + j;
+            const uint8_t * qs = qsp + ib * 8;
+            uint32_t a;
+            std::memcpy(&a, ap + ib * 4, 4);
+            uint32_t g[8], s32 = 0;
+            for (int l = 0; l < 4; ++l) {
+                s32 |= (uint32_t) tables::ksigns_iq2xs[(a >> (7 * l)) & 127] << (8 * l);
+                g[2 * l] = tables::iq3xxs_grid[qs[2 * l]];
+                g[2 * l + 1] = tables::iq3xxs_grid[qs[2 * l + 1]];
+            }
+            accum_u8<nt>(_mm256_loadu_si256((const __m256i *) g), sign_mask32(s32), 0.5f + (float) (a >> 28), ib, x, asb);
+        }
+        const __m256 dv = _mm256_set1_ps(d);
+        for (int t = 0; t < nt; ++t) acc[t] = _mm256_fmadd_ps(asb[t], dv, acc[t]);
+    }
+    for (int t = 0; t < nt; ++t) out[t] += hsum(acc[t]);
+}
+
+template <int nt>
+__attribute__((target("avx2,fma,f16c"))) void row_iq3s(const uint8_t * mat, int R, int cols, int r, const XK * x, float * out) {
+    const size_t nb = cols / 32, nsb = cols / 256;
+    const uint8_t * qsp = mat + (size_t) r * nb * 8;
+    const uint8_t * sgp = mat + (size_t) R * nb * 8 + (size_t) r * nb * 4;
+    const uint8_t * mtp = mat + (size_t) R * nb * 12 + (size_t) r * nsb * 14;
+    __m256 acc[nt];
+    for (int t = 0; t < nt; ++t) acc[t] = _mm256_setzero_ps();
+    for (size_t sb = 0; sb < nsb; ++sb) {
+        const uint8_t * mt = mtp + sb * 14;
+        const float d = h2f(mt + 12);
+        __m256 asb[nt];
+        for (int t = 0; t < nt; ++t) asb[t] = _mm256_setzero_ps();
+        for (int j = 0; j < 8; ++j) {
+            const size_t ib = sb * 8 + j;
+            const uint8_t * qs = qsp + ib * 8;
+            const uint32_t qh = mt[j];
+            uint32_t g[8], s32;
+            std::memcpy(&s32, sgp + ib * 4, 4);
+            for (int l = 0; l < 4; ++l) {
+                g[2 * l] = tables::iq3s_grid[qs[2 * l] | ((qh << (8 - 2 * l)) & 256)];
+                g[2 * l + 1] = tables::iq3s_grid[qs[2 * l + 1] | ((qh << (7 - 2 * l)) & 256)];
+            }
+            const int ls = 1 + 2 * ((mt[8 + j / 2] >> (4 * (j & 1))) & 0xF);
+            accum_u8<nt>(_mm256_loadu_si256((const __m256i *) g), sign_mask32(s32), (float) ls, ib, x, asb);
+        }
+        const __m256 dv = _mm256_set1_ps(d);
+        for (int t = 0; t < nt; ++t) acc[t] = _mm256_fmadd_ps(asb[t], dv, acc[t]);
+    }
+    for (int t = 0; t < nt; ++t) out[t] += hsum(acc[t]);
+}
+
+template <int nt>
+__attribute__((target("avx2,fma,f16c"))) void row_iq4xs(const uint8_t * mat, int R, int cols, int r, const XK * x, float * out) {
+    const size_t nb = cols / 32, nsb = cols / 256;
+    const uint8_t * qsp = mat + (size_t) r * nb * 16;
+    const uint8_t * mtp = mat + (size_t) R * nb * 16 + (size_t) r * nsb * 8;
+    const __m128i lut128 = _mm_loadu_si128((const __m128i *) tables::kvalues_iq4nl);
+    const __m256i lut = _mm256_set_m128i(lut128, lut128);
+    __m256 acc[nt];
+    for (int t = 0; t < nt; ++t) acc[t] = _mm256_setzero_ps();
+    for (size_t sb = 0; sb < nsb; ++sb) {
+        const uint8_t * mt = mtp + sb * 8;
+        const float d = h2f(mt);
+        uint16_t sh;
+        std::memcpy(&sh, mt + 2, 2);
+        __m256 asb[nt];
+        for (int t = 0; t < nt; ++t) asb[t] = _mm256_setzero_ps();
+        for (int j = 0; j < 8; ++j) {
+            const size_t ib = sb * 8 + j;
+            const int ls = ((mt[4 + j / 2] >> (4 * (j & 1))) & 0xF) | (((sh >> (2 * j)) & 3) << 4);
+            const __m256i sw = _mm256_shuffle_epi8(lut, nib32(qsp + ib * 16));
+            // kvalues_iq4nl has no zeros and min is -127, so _mm256_abs_epi8 >= 1 and sw directly selects signs for xv
+            accum_u8<nt>(_mm256_abs_epi8(sw), sw, (float) (ls - 32), ib, x, asb);
+        }
+        const __m256 dv = _mm256_set1_ps(d);
+        for (int t = 0; t < nt; ++t) acc[t] = _mm256_fmadd_ps(asb[t], dv, acc[t]);
+    }
+    for (int t = 0; t < nt; ++t) out[t] += hsum(acc[t]);
+}
+
 template <int nt> void row_dot_t(uint32_t fmt, const uint8_t * mat, int R, int cols, int r, const XK * x, float * out) {
-    if (fmt == Q4_KE) row_q45<false, nt>(mat, R, cols, r, x, out);
+    if (fmt == IQ3_XXSR) row_iq3xxs<nt>(mat, R, cols, r, x, out);
+    else if (fmt == IQ3_SR) row_iq3s<nt>(mat, R, cols, r, x, out);
+    else if (fmt == IQ4_XSR) row_iq4xs<nt>(mat, R, cols, r, x, out);
+    else if (fmt == Q4_KE) row_q45<false, nt>(mat, R, cols, r, x, out);
     else if (fmt == Q5_KE) row_q45<true, nt>(mat, R, cols, r, x, out);
     else row_q6<nt>(mat, R, cols, r, x, out);
 }
@@ -236,8 +350,10 @@ __attribute__((target("avx2,fma"))) void quant_k(const float * v, int n, int8_t 
 }  // namespace
 
 bool CpuMoe::supports(uint32_t g, uint32_t d) {
-    return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c") && (g == Q4_KE || g == Q5_KE) &&
-           (d == Q4_KE || d == Q5_KE || d == Q6_KE);
+    auto ok = [](uint32_t f) {
+        return f == IQ3_XXSR || f == IQ3_SR || f == IQ4_XSR || f == Q4_KE || f == Q5_KE || f == Q6_KE;
+    };
+    return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c") && ok(g) && ok(d);
 }
 
 CpuMoe::CpuMoe(int threads) {

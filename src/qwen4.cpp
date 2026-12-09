@@ -8019,7 +8019,15 @@ void Engine::fused_alloc() {
         q_.fill(jobs_dev_, 0, 1);
         push_cache();
         const Layer & L0 = m_.layers[0];
-        bool cpu_ok = !getenv("Q4_NO_CPU") && CpuMoe::supports(L0.gate_exps.ktype, L0.down_exps.ktype);
+        // CpuMoe requires L0 immediate command lists (so GPU kernels execute immediately while host waits on the
+        // sequence flag); i915 forces UR_L0_USE_IMMEDIATE_COMMANDLISTS=0 in device.cpp, whereas xe leaves it enabled.
+        // On Q2 (IQ3_XXSR / IQ3_SR / IQ4_XSR), GPU single-segment graph beats eager CpuMoe, so require Q4_CPU_IQ=1 for IQ formats.
+        const char * l0_imm = getenv("UR_L0_USE_IMMEDIATE_COMMANDLISTS");
+        const bool l0_imm_off = l0_imm && std::string(l0_imm) == "0";
+        auto is_iq = [](uint32_t f) { return f == IQ3_XXSR || f == IQ3_SR || f == IQ4_XSR; };
+        const bool iq_ok = !is_iq(L0.gate_exps.ktype) && !is_iq(L0.down_exps.ktype);
+        bool cpu_ok = !l0_imm_off && !getenv("Q4_NO_CPU") && (iq_ok || getenv("Q4_CPU_IQ")) &&
+                      CpuMoe::supports(L0.gate_exps.ktype, L0.down_exps.ktype);
         for (int il = 0; il < nld_ && cpu_ok; ++il)
             cpu_ok = m_.layers[il].gate_exps.ktype == m_.layers[il].up_exps.ktype &&
                      CpuMoe::supports(m_.layers[il].gate_exps.ktype, m_.layers[il].down_exps.ktype);
@@ -8101,6 +8109,16 @@ void Engine::fple_rows(int pos0, int T) {
     }
 }
 
+static int q4_cpu_min_t() {
+#ifdef INK_XE_HPG
+    static const int def = 2;
+#else
+    static const int def = 1;
+#endif
+    static const int v = getenv("Q4_CPU_MIN_T") ? std::max(1, atoi(getenv("Q4_CPU_MIN_T"))) : def;
+    return v;
+}
+
 void Engine::fforward(int T, int pos0, bool copy_logits) {
     const Hp & h = m_.hp;
     if (T > FT) throw std::runtime_error("qwen4 fused: batch too large");
@@ -8111,13 +8129,17 @@ void Engine::fforward(int T, int pos0, bool copy_logits) {
     static const bool dense = getenv("Q4_DENSE") != nullptr;
     const bool sel = (pos0 + T) / h.idx_pool > topb && !dense;
     static const bool kprof_on = getenv("Q4_KPROF") && std::string(getenv("Q4_KPROF")) != "0";
+    static const bool forcehit = getenv("Q4_DC_FORCEHIT") != nullptr;
+    const bool cpu_t = cpu_ && !forcehit && T >= q4_cpu_min_t();
+    static const bool cpu_graph = getenv("Q4_CPU_GRAPH") != nullptr;
 #ifdef INK_XE_HPG
     // Alchemist / i915: SYCL command graphs cut submission overhead (+35% decode speed on Arc A580); Q4_GRAPH=0 disables.
     static const bool nograph = (getenv("Q4_GRAPH") && std::string(getenv("Q4_GRAPH")) == "0") || kprof_on || getenv("Q4_SKIP");
 #else
     static const bool nograph = !getenv("Q4_GRAPH") || kprof_on || getenv("Q4_SKIP");  // graphs measured slower
 #endif
-    if (nograph) {
+    if (nograph || (cpu_t && !cpu_graph)) {
+        if (cpu_t) cpuj_host_[CPUJ_INTS] = 0;
         static const bool hp = getenv("Q4_HOSTPROF") != nullptr;
         const auto h0 = std::chrono::steady_clock::now();
         fbody(T, pos0, copy_logits, sel, nullptr);
@@ -8150,9 +8172,18 @@ void Engine::fforward(int T, int pos0, bool copy_logits) {
             g->cur.reset();
             G = g;
         }
+        if (cpu_ && !cpu_t) {
+            // Drain any deferred copy-engine fills from prior CPU passes before replaying a GPU-only graph.
+            for (int il = 0; il < nld_; ++il) {
+                if (fill_pend_[il]) {
+                    q_.ext_oneapi_submit_barrier({fill_ev_[il]});
+                    fill_pend_[il] = 0;
+                }
+            }
+        }
         int next_router = 0;  // CPU mode: the layer whose router the next segment runs
         for (size_t i = 0; i < G->segs.size(); ++i) {
-            if (cpu_) {
+            if (cpu_t) {
                 if (next_router < h.n_layer && fill_pend_[next_router]) {  // its slots admitted last pass are filled
                     q_.ext_oneapi_submit_barrier({fill_ev_[next_router]});
                     fill_pend_[next_router] = 0;
@@ -8268,7 +8299,7 @@ void Engine::fused_moe(int il, int T, int pos0, FGraph * rec, const std::functio
     static const int gate_admit = getenv("Q4_ADMIT_GATE") ? atoi(getenv("Q4_ADMIT_GATE")) : 0;
     C.gate_admit = gate_admit;
     if ((kprof && !rec) || missprof) C.stat = (uint32_t *) f_miss_;
-    const bool cpum = cpu_ && !forcehit;
+    const bool cpum = cpu_ && !forcehit && T >= q4_cpu_min_t();
     if (cpum) {
         C.cpuj = cpuj_host_;
         C.xf = f_mixed_;
@@ -8289,6 +8320,10 @@ void Engine::fused_moe(int il, int T, int pos0, FGraph * rec, const std::functio
                 MK("moe fillwait");
             }
         }
+    } else if (cpu_ && !rec && fill_pend_[il]) {
+        // Drain deferred fill if a GPU-only eager pass (e.g. T < q4_cpu_min_t()) follows a CPU pass on this layer.
+        q_.ext_oneapi_submit_barrier({fill_ev_[il]});
+        fill_pend_[il] = 0;
     }
     const uint8_t ** pg = f_ptr_, ** pu = f_ptr_ + FT * NUF, ** pd = f_ptr_ + 2 * FT * NUF;
     uint32_t * ctr = (uint32_t *) f_ctr_;
@@ -8426,7 +8461,7 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
     const Hp & h = m_.hp;
     std::future<void> ple_fut;
     static const bool ple_async = !getenv("Q4_PLE_SYNC");
-    if (!rec && ple_async && cpu_) ple_fut = std::async(std::launch::async, [this, pos0, T] { fple_rows(pos0, T); });
+    if (!rec && ple_async && cpu_ && T >= q4_cpu_min_t()) ple_fut = std::async(std::launch::async, [this, pos0, T] { fple_rows(pos0, T); });
     const int D = h.n_embd, HD = h.hc * D, V = h.n_vocab;
     const float eps = h.eps;
     // Q4_SKIP (timing experiments only, wrong output): comma list of hc, dn, qsa, moe, head

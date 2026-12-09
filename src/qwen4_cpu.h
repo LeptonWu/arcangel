@@ -1,6 +1,6 @@
 // Qwen4: the routed experts a decode / check pass misses in the GPU's hot-expert cache, computed on the CPU from the
-// pinned host copies (the CPU reads system RAM ~3x faster than the GPU over PCIe). Formats: the repacked K-quant
-// expert layouts (Q4_KE / Q5_KE gate-up, Q4_KE / Q5_KE / Q6_KE down), int8 activations as the GPU kernels use.
+// pinned host copies (the CPU reads system RAM ~3x faster than the GPU over PCIe). Formats: the repacked expert
+// layouts (IQ3_XXSR / IQ3_SR / IQ4_XSR / Q4_KE / Q5_KE / Q6_KE), int8 activations as the GPU kernels use.
 #pragma once
 
 #include <atomic>
