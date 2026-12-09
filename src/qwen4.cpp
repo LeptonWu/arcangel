@@ -1995,8 +1995,9 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
                 s_tot = S;
             }
 #ifdef INK_XE_HPG
-            const double min_s = tb >= 4096 ? 48.0 : (tb == 2048 ? 32.0 : 24.0);
-            const bool ok = tb >= 4096 ? (s_tot >= 64.0 && S >= min_s) : (S >= min_s);
+            const double min_s = tb >= 4096 ? (m.host_pageable ? 20.0 : 48.0) : (tb == 2048 ? (m.host_pageable ? 24.0 : 32.0) : 24.0);
+            const double min_tot = m.host_pageable ? 44.0 : 64.0;
+            const bool ok = tb >= 4096 ? (s_tot >= min_tot && S >= min_s) : (S >= min_s);
 #else
             const bool ok = S >= 64.0;
 #endif
