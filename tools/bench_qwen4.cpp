@@ -1,22 +1,215 @@
 // bench-qwen4 MODEL-00001-of-00002.gguf [N_DECODE] [PROMPT_TOKENS] : decode speed of the Qwen4 engine
 #include "device.h"
 #include "qwen4.h"
+#include "sample.h"
 
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <fstream>
+#include <numeric>
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
 
+namespace {
+
+int run_sample_test(sycl::queue & q) {
+    constexpr int V = 248320, MAX_N = 4;
+    float * d_logits = sycl::malloc_device<float>((size_t) MAX_N * V, q);
+    int32_t * d_toks = sycl::malloc_device<int32_t>(MAX_N, q);
+    int32_t * d_io = sycl::malloc_device<int32_t>(4, q);
+    uint32_t * d_scr = sycl::malloc_device<uint32_t>(ink::sample_topk_topp_scratch_u32(MAX_N), q);
+    if (!d_logits || !d_toks || !d_io || !d_scr) {
+        std::fprintf(stderr, "Q4_SAMPLE_TEST: device allocation failed\n");
+        return 1;
+    }
+
+    auto cpu_ref = [&](const std::vector<float> & logits, int n, const std::vector<int32_t> & toks, float inv_t, float top_p, int top_k,
+                       uint64_t seed) -> std::array<int32_t, 2> {
+        constexpr int W = 512;
+        const int K = (top_k > 0 && top_k < W) ? top_k : W;
+        std::vector<int32_t> idx(V);
+        for (int r = 0; r < n; ++r) {
+            const float * l = logits.data() + (size_t) r * V;
+            std::iota(idx.begin(), idx.end(), 0);
+            std::partial_sort(idx.begin(), idx.begin() + K, idx.end(),
+                              [&](int32_t a, int32_t b) { return l[a] != l[b] ? l[a] > l[b] : a < b; });
+            const float v0 = l[idx[0]], cut = v0 - 16.0f / inv_t;
+            int total_in = 0;
+            for (int i = 0; i < V; ++i)
+                if (l[i] >= cut) ++total_in;
+            int keep = K;
+            if (top_k == 0 && total_in <= W && total_in >= 1) keep = total_in;
+            std::vector<float> probs(keep);
+            float su = 0.0f;
+            for (int j = 0; j < keep; ++j) {
+                probs[j] = std::exp((l[idx[j]] - v0) * inv_t);
+                su += probs[j];
+            }
+            const float inv_su = su > 0.0f ? 1.0f / su : 0.0f;
+            for (int j = 0; j < keep; ++j) probs[j] *= inv_su;
+            if (top_p > 0.0f && top_p < 1.0f) {
+                float cum = 0.0f;
+                int pk = keep;
+                for (int j = 0; j < keep; ++j) {
+                    cum += probs[j];
+                    if (cum >= top_p) {
+                        pk = j + 1;
+                        break;
+                    }
+                }
+                keep = pk;
+                const float inv_cum = cum > 0.0f ? 1.0f / cum : 0.0f;
+                for (int j = 0; j < keep; ++j) probs[j] *= inv_cum;
+            }
+            auto sample_cand = [&](float u) {
+                float acc = 0.0f;
+                int32_t res = idx[0];
+                for (int j = 0; j < keep; ++j) {
+                    if (probs[j] > 0.0f) res = idx[j];
+                    acc += probs[j];
+                    if (acc >= u) return idx[j];
+                }
+                return res;
+            };
+            if (r + 1 < n) {
+                const int32_t d = toks[r + 1];
+                int dpos = -1;
+                for (int j = 0; j < keep; ++j)
+                    if (idx[j] == d) { dpos = j; break; }
+                const float pd = dpos >= 0 ? probs[dpos] : 0.0f;
+                if (!(ink::sample_rng_u(seed, (uint32_t) r, 0xFFFFFFFFu) < pd)) {
+                    if (dpos >= 0) probs[dpos] = 0.0f;
+                    float rem = 0.0f;
+                    for (int j = 0; j < keep; ++j) rem += probs[j];
+                    int32_t sampled = idx[0];
+                    if (rem > 0.0f) {
+                        const float inv_rem = 1.0f / rem;
+                        for (int j = 0; j < keep; ++j) probs[j] *= inv_rem;
+                        sampled = sample_cand(ink::sample_rng_u(seed, (uint32_t) r, 0xFFFFFFFEu));
+                    }
+                    return {r, sampled};
+                }
+            } else {
+                return {n - 1, sample_cand(ink::sample_rng_u(seed, (uint32_t) r, 0xFFFFFFFEu))};
+            }
+        }
+        return {n - 1, idx[0]};
+    };
+
+    auto make_logits = [&](int n, int mode) {
+        std::vector<float> h((size_t) n * V, -25.0f);
+        for (int r = 0; r < n; ++r) {
+            float * l = h.data() + (size_t) r * V;
+            if (mode == 0) {  // peaked
+                for (int i = 0; i < V; ++i) l[i] = -18.0f + (float) ((i * 73 + r * 17) % 100) * 0.05f;
+                l[100 + r] = 12.0f;
+                l[500 + r] = 11.4f;
+                l[1200 + r] = 10.9f;
+            } else if (mode == 1) {  // wide flat (>5000 logits in [M-11.2, M])
+                for (int i = 0; i < V; ++i) {
+                    const uint32_t z = (uint32_t) i * 2654435761u + (uint32_t) r * 97u;
+                    l[i] = (i % 37 == 0) ? 10.0f - (float) (z & 255) * 0.03f : -20.0f;
+                }
+                l[2000 + r * 3] = 10.0f;
+            } else if (mode == 2) {  // all-equal tied logits -> fallback mode 1
+                std::fill(l, l + V, 3.25f);
+            } else if (mode == 3) {  // few close logits within M - span, rest very negative -> fallback when top_k=40
+                std::fill(l, l + V, -100.0f);
+                for (int k = 0; k < 5; ++k) l[1000 + k * 777 + r] = 5.0f - 0.2f * k;
+            } else if (mode == 4) {  // real peaked code_topp_topk: M=28, 8 in [16.8,28], 2000 in [4,16.8], rest [-15,4]
+                for (int i = 0; i < V; ++i) l[i] = -15.0f + (float) ((i * 131 + r * 19) % 1900) * 0.01f;
+                for (int k = 0; k < 2000; ++k) l[(k * 121 + 17 + r * 7) % V] = 4.0f + (float) (k % 128) * 0.1f;
+                for (int k = 0; k < 7; ++k) l[500 + k * 911 + r] = 17.5f + (float) k * 0.8f;
+                l[300 + r * 5] = 28.0f;
+            }
+        }
+        return h;
+    };
+
+    struct Case { const char * name; int n; int lmode; float temp; float top_p; int top_k; uint64_t seed; int32_t draft1; };
+    const Case cases[] = {
+        {"peaked_n1", 1, 0, 0.7f, 0.95f, 40, 0x123456789abcdef0ull, 0},
+        {"wide_flat_n2_accept", 2, 1, 0.7f, 0.95f, 40, 0x1122334455667788ull, 2000},
+        {"wide_flat_n2_reject", 2, 1, 0.7f, 0.95f, 40, 0x1122334455667788ull, 42},
+        {"topk0_topp09_n2", 2, 0, 0.7f, 0.90f, 0, 0x9988776655443322ull, 100},
+        {"topk512_wide_n4", 4, 1, 1.0f, 0.95f, 512, 0xfedcba9876543210ull, 2000},
+        {"all_tied_n2", 2, 2, 0.7f, 0.95f, 40, 0x0102030405060708ull, 0},
+        {"sharp_n1", 1, 0, 0.05f, 0.95f, 40, 0xaabbccddeeff0011ull, 0},
+        {"few_close_n1", 1, 3, 0.7f, 0.95f, 40, 0x55aa55aa55aa55aaull, 0},
+        {"topk1_greedy_n2", 2, 0, 0.7f, 1.0f, 1, 0xdeadbeefcafebabeull, 99},
+        {"real_code_top20", 2, 4, 0.7f, 0.95f, 20, 0x2468ace013579bdfull, 300},
+    };
+
+    for (const auto & tc : cases) {
+        auto hlog = make_logits(tc.n, tc.lmode);
+        std::vector<int32_t> toks(tc.n, 0);
+        if (tc.n > 1) toks[1] = tc.draft1;
+        q.memcpy(d_logits, hlog.data(), (size_t) tc.n * V * sizeof(float));
+        q.memcpy(d_toks, toks.data(), (size_t) tc.n * sizeof(int32_t)).wait();
+
+        const float inv_t = 1.0f / tc.temp;
+        auto ref = cpu_ref(hlog, tc.n, toks, inv_t, tc.top_p, tc.top_k, tc.seed);
+
+        int32_t out_par[2] = {-1, -1}, out_seq[2] = {-1, -1};
+        ink::sample_topk_topp(q, d_logits, V, tc.n, d_toks, inv_t, tc.top_p, tc.top_k, tc.seed, d_io, d_scr);
+        q.memcpy(out_par, d_io, sizeof(out_par)).wait();
+        ink::sample_topk_topp(q, d_logits, V, tc.n, d_toks, inv_t, tc.top_p, tc.top_k, tc.seed, d_io, nullptr);
+        q.memcpy(out_seq, d_io, sizeof(out_seq)).wait();
+
+        if (out_par[0] != ref[0] || out_par[1] != ref[1] || out_seq[0] != ref[0] || out_seq[1] != ref[1]) {
+            std::fprintf(stderr, "Q4_SAMPLE_TEST MISMATCH %s: ref=(%d,%d) seq=(%d,%d) par=(%d,%d)\n", tc.name, ref[0], ref[1],
+                         out_seq[0], out_seq[1], out_par[0], out_par[1]);
+            return 1;
+        }
+        std::printf("sample_test %-20s OK (row=%d, tok=%d)\n", tc.name, out_par[0], out_par[1]);
+        std::fflush(stdout);
+    }
+
+    auto bench_mode = [&](const char * label, int lmode, int top_k, int32_t draft1) {
+        auto hbench = make_logits(2, lmode);
+        std::vector<int32_t> btoks{0, draft1};
+        q.memcpy(d_logits, hbench.data(), (size_t) 2 * V * sizeof(float));
+        q.memcpy(d_toks, btoks.data(), 2 * sizeof(int32_t)).wait();
+        for (int i = 0; i < 5; ++i)
+            ink::sample_topk_topp(q, d_logits, V, 2, d_toks, 1.0f / 0.7f, 0.95f, top_k, 0x1122334455667788ull, d_io, d_scr);
+        q.wait();
+        const auto b0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < 100; ++i)
+            ink::sample_topk_topp(q, d_logits, V, 2, d_toks, 1.0f / 0.7f, 0.95f, top_k, 0x1122334455667788ull + (uint64_t) i, d_io, d_scr);
+        q.wait();
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - b0).count() / 100.0;
+        std::printf("sample_topk_topp latency (%s): %.3f ms/call\n", label, ms);
+        return ms;
+    };
+    bench_mode("wide_flat", 1, 40, 42);
+    const double real_ms = bench_mode("real_code_top20", 4, 20, 300);
+    if (real_ms > 1.0) {
+        std::fprintf(stderr, "Q4_SAMPLE_TEST FAILED: real_code_top20 latency %.3f ms/call > 1.0 ms\n", real_ms);
+        return 1;
+    }
+
+    sycl::free(d_logits, q);
+    sycl::free(d_toks, q);
+    sycl::free(d_io, q);
+    sycl::free(d_scr, q);
+    return 0;
+}
+
+}  // namespace
+
 int main(int argc, char ** argv) {
-    if (argc < 2) {
+    const bool sample_test = getenv("Q4_SAMPLE_TEST") != nullptr;
+    if (argc < 2 && !sample_test) {
         std::fprintf(stderr, "usage: %s MODEL-00001-of-00002.gguf [N_DECODE] [PROMPT_TOKENS]\n", argv[0]);
         return 2;
     }
     const int n_dec = argc > 2 ? std::atoi(argv[2]) : 32;
     int n_prompt = argc > 3 ? std::atoi(argv[3]) : 16;
     sycl::queue q = ink::make_queue(getenv("Q4_KPROF") != nullptr);
+    if (sample_test) return run_sample_test(q);
     auto t0 = std::chrono::steady_clock::now();
     ink::qwen4::Model m(q, argv[1]);
     std::printf("loaded in %.1f s: %.2f GiB VRAM, %.2f GiB host\n",

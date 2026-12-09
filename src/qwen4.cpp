@@ -3211,6 +3211,7 @@ void Engine::ensure_sampler() {
     smp_tv_ = (float *) al(256 * sizeof(float));
     smp_ti_ = (int32_t *) al(256 * sizeof(int32_t));
     smp_io_ = (int32_t *) al(4 * sizeof(int32_t));  // [0] row, [1] token
+    smp_tk_ = (uint32_t *) al(sample_topk_topp_scratch_u32(16) * sizeof(uint32_t));
 }
 
 int32_t Engine::step_sample(int32_t tok, int pos, float temp, uint64_t seed, float top_p, int top_k) {
@@ -3239,7 +3240,7 @@ int32_t Engine::step_sample(int32_t tok, int pos, float temp, uint64_t seed, flo
         since_refresh_ = 0;
     }
     if (use_ex) {
-        sample_topk_topp(q_, f_logits_, V, 1, nullptr, 1.0f / temp, top_p, top_k, seed, smp_io_);
+        sample_topk_topp(q_, f_logits_, V, 1, nullptr, 1.0f / temp, top_p, top_k, seed, smp_io_, smp_tk_);
     } else {
         q_.fill(smp_io_, (int32_t) 0, 1);
         sample_gumbel(q_, f_logits_, V, 1, nullptr, smp_io_, 1.0f / temp, seed, smp_tv_, smp_ti_, smp_io_ + 1);
@@ -3291,7 +3292,7 @@ std::array<int, 2> Engine::verify_sample(const std::vector<int32_t> & toks, int 
     }
     verify_logits_ = true;
     if (use_ex) {
-        sample_topk_topp(q_, f_logits_, V, n, f_tok_, inv_t, top_p, top_k, seed, smp_io_);
+        sample_topk_topp(q_, f_logits_, V, n, f_tok_, inv_t, top_p, top_k, seed, smp_io_, smp_tk_);
     } else {
         sample_lse(q_, f_logits_, V, n, inv_t, smp_lse_);
         sample_accept(q_, f_logits_, V, n, f_tok_, smp_lse_, inv_t, seed, smp_io_);

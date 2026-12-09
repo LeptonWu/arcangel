@@ -19,8 +19,9 @@ void sample_gumbel(sycl::queue & q, const float * logits, int V, int n, const in
                    float * tmp_v, int32_t * tmp_i, int32_t * out);
 // Exact top-k / top-p GPU sampling (0 <= top_k <= 512, 0 < top_p <= 1): walks rows [0, n) checking point-mass
 // drafts toks[i + 1] (when n > 1) and writes {accepted_row, sampled_token} into io_out[0..1].
+inline constexpr size_t sample_topk_topp_scratch_u32(int max_n) { return (size_t) max_n * (128 + 512 + 4 + 512 + 512); }
 void sample_topk_topp(sycl::queue & q, const float * logits, int V, int n, const int32_t * toks, float inv_t, float top_p, int top_k,
-                      uint64_t seed, int32_t * io_out);
+                      uint64_t seed, int32_t * io_out, uint32_t * scratch = nullptr);
 float sample_rng_u(uint64_t seed, uint32_t row, uint32_t v);  // the uniform the accept walk uses (host fallback)
 
 }  // namespace ink

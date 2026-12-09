@@ -333,6 +333,7 @@ private:
     int32_t cpu_seq_ = 0;
     float * smp_lse_ = nullptr, * smp_tv_ = nullptr;
     int32_t * smp_ti_ = nullptr, * smp_io_ = nullptr;
+    uint32_t * smp_tk_ = nullptr;
     void ensure_sampler();
     std::unique_ptr<sycl::queue> fq_;  // CPU mode: the cache fills (copy engine)
 

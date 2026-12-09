@@ -7,6 +7,7 @@
 #endif
 #include "kernels.h"
 
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 
@@ -119,8 +120,8 @@ inline uint32_t flt_key(float x) {
 }
 
 // Exact top-k / top-p GPU sampling (0 <= top_k <= 512, 0 < top_p <= 1) across rows [0, n).
-void k_topk_topp(sycl::queue & q, const float * logits, int V, int n, const int32_t * toks, float inv_t, float top_p, int top_k,
-                 uint64_t seed, int32_t * io_out) {
+void k_topk_topp_finish(sycl::queue & q, const float * logits, int V, int n, const int32_t * toks, float inv_t, float top_p, int top_k,
+                        uint64_t seed, const float * gcand_v, const int32_t * gcand_i, const int32_t * meta, int32_t * io_out) {
     constexpr int W = 512;
     q.submit([&](sycl::handler & cgh) {
         sycl::local_accessor<float, 1> cand_v(W, cgh);
@@ -129,61 +130,90 @@ void k_topk_topp(sycl::queue & q, const float * logits, int V, int n, const int3
         cgh.parallel_for(sycl::nd_range<1>(W, W), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
             const auto grp = it.get_group();
             const int tid = (int) it.get_local_id(0);
-            sycl::atomic_ref<int32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group, sycl::access::address_space::local_space> a0(ctr[0]), a1(ctr[1]);
+            sycl::atomic_ref<int32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group, sycl::access::address_space::local_space> a0(ctr[0]);
             for (int r = 0; r < n; ++r) {
                 const float * l = logits + (size_t) r * V;
-                float lm = -INFINITY;
-                for (int i = tid; i < V; i += W) lm = sycl::fmax(lm, l[i]);
-                const float M = sycl::reduce_over_group(grp, lm, sycl::maximum<float>());
                 const int K = (top_k > 0 && top_k < W) ? top_k : W;
-                const float cut = M - 16.0f / inv_t;
-                int lcnt = 0;
-                for (int i = tid; i < V; i += W) lcnt += (l[i] >= cut) ? 1 : 0;
-                const int total_cnt = sycl::reduce_over_group(grp, lcnt, sycl::plus<int>());
+                const int Keff = V < K ? V : K;
                 int ncand = 0;
-                if (total_cnt <= W && total_cnt >= (top_k > 0 ? K : 1)) {
-                    if (tid == 0) ctr[0] = 0;
-                    sycl::group_barrier(grp);
-                    for (int i = tid; i < V; i += W) {
-                        const float v = l[i];
-                        if (v >= cut) {
-                            const int slot = a0.fetch_add(1);
-                            cand_v[slot] = v;
-                            cand_i[slot] = i;
-                        }
+                if (meta && meta[r * 4 + 1] == 0) {
+                    const int cnt = meta[r * 4 + 2];
+                    ncand = cnt < W ? cnt : W;
+                    if (tid < ncand) {
+                        cand_v[tid] = gcand_v[(size_t) r * W + tid];
+                        cand_i[tid] = gcand_i[(size_t) r * W + tid];
                     }
-                    sycl::group_barrier(grp);
-                    ncand = ctr[0];
                 } else {
-                    uint32_t lo = 0u, hi = flt_key(M);
-                    while (lo < hi) {
-                        const uint32_t mid = lo + (hi - lo + 1u) / 2u;
-                        int c = 0;
-                        for (int i = tid; i < V; i += W) c += (flt_key(l[i]) >= mid) ? 1 : 0;
-                        c = sycl::reduce_over_group(grp, c, sycl::plus<int>());
-                        if (c >= K) lo = mid;
-                        else hi = mid - 1u;
-                    }
-                    const uint32_t thr = lo;
-                    int lgt = 0;
-                    for (int i = tid; i < V; i += W) lgt += (flt_key(l[i]) > thr) ? 1 : 0;
-                    const int gt = sycl::reduce_over_group(grp, lgt, sycl::plus<int>());
-                    if (tid == 0) {
-                        ctr[0] = 0;
-                        ctr[1] = 0;
-                    }
-                    sycl::group_barrier(grp);
-                    for (int i = tid; i < V; i += W) {
-                        const float v = l[i];
-                        const uint32_t fk = flt_key(v);
-                        if (fk > thr || (fk == thr && a1.fetch_add(1) < K - gt)) {
-                            const int slot = a0.fetch_add(1);
-                            cand_v[slot] = v;
-                            cand_i[slot] = i;
+                    float lm = -INFINITY;
+                    for (int i = tid; i < V; i += W) lm = sycl::fmax(lm, l[i]);
+                    const float M = sycl::reduce_over_group(grp, lm, sycl::maximum<float>());
+                    const float cut = M - 16.0f / inv_t;
+                    int lcnt = 0;
+                    for (int i = tid; i < V; i += W) lcnt += (l[i] >= cut) ? 1 : 0;
+                    const int total_cnt = sycl::reduce_over_group(grp, lcnt, sycl::plus<int>());
+                    if (total_cnt <= W && total_cnt >= (top_k > 0 ? Keff : 1)) {
+                        if (tid == 0) ctr[0] = 0;
+                        sycl::group_barrier(grp);
+                        for (int i = tid; i < V; i += W) {
+                            const float v = l[i];
+                            if (v >= cut) {
+                                const int slot = a0.fetch_add(1);
+                                cand_v[slot] = v;
+                                cand_i[slot] = i;
+                            }
                         }
+                        sycl::group_barrier(grp);
+                        ncand = ctr[0];
+                    } else {
+                        uint32_t lo = 0u, hi = flt_key(M);
+                        while (lo < hi) {
+                            const uint32_t mid = lo + (hi - lo + 1u) / 2u;
+                            int c = 0;
+                            for (int i = tid; i < V; i += W) c += (flt_key(l[i]) >= mid) ? 1 : 0;
+                            c = sycl::reduce_over_group(grp, c, sycl::plus<int>());
+                            if (c >= Keff) lo = mid;
+                            else hi = mid - 1u;
+                        }
+                        const uint32_t thr32 = lo;
+                        int lgt = 0, leq = 0;
+                        for (int i = tid; i < V; i += W) {
+                            const uint32_t fk = flt_key(l[i]);
+                            if (fk > thr32) ++lgt;
+                            else if (fk == thr32) ++leq;
+                        }
+                        const int gt = sycl::reduce_over_group(grp, lgt, sycl::plus<int>());
+                        const int eq = sycl::reduce_over_group(grp, leq, sycl::plus<int>());
+                        const int need = Keff - gt;
+                        int i_cut = V - 1;
+                        if (eq > need) {
+                            int ilo = 0, ihi = V - 1;
+                            while (ilo < ihi) {
+                                const int mid = ilo + (ihi - ilo) / 2;
+                                int c = 0;
+                                for (int i = tid; i <= mid; i += W)
+                                    if (flt_key(l[i]) == thr32) ++c;
+                                c = sycl::reduce_over_group(grp, c, sycl::plus<int>());
+                                if (c >= need) ihi = mid;
+                                else ilo = mid + 1;
+                            }
+                            i_cut = ilo;
+                        }
+                        if (tid == 0) ctr[0] = 0;
+                        sycl::group_barrier(grp);
+                        for (int i = tid; i < V; i += W) {
+                            const float v = l[i];
+                            const uint32_t fk = flt_key(v);
+                            if (fk > thr32 || (fk == thr32 && i <= i_cut)) {
+                                const int slot = a0.fetch_add(1);
+                                if (slot < W) {
+                                    cand_v[slot] = v;
+                                    cand_i[slot] = i;
+                                }
+                            }
+                        }
+                        sycl::group_barrier(grp);
+                        ncand = ctr[0] < W ? ctr[0] : W;
                     }
-                    sycl::group_barrier(grp);
-                    ncand = ctr[0];
                 }
                 if (tid >= ncand) {
                     cand_v[tid] = -INFINITY;
@@ -282,6 +312,146 @@ void k_topk_topp(sycl::queue & q, const float * logits, int V, int n, const int3
     });
 }
 
+void k_topk_topp(sycl::queue & q, const float * logits, int V, int n, const int32_t * toks, float inv_t, float top_p, int top_k,
+                 uint64_t seed, int32_t * io_out, uint32_t * scratch) {
+    if (!scratch || n <= 0 || n > 16) {
+        k_topk_topp_finish(q, logits, V, n, toks, inv_t, top_p, top_k, seed, nullptr, nullptr, nullptr, io_out);
+        return;
+    }
+    constexpr int NG = 128, WG_P = 256, W = 512;
+    const int K = (top_k > 0 && top_k < W) ? top_k : W;
+    const float span = std::max(32.0f, 16.0f / std::max(inv_t, 1e-6f));
+    const float inv_step = 511.0f / span;
+    float * max_part = reinterpret_cast<float *>(scratch);
+    int32_t * hist = reinterpret_cast<int32_t *>(scratch + (size_t) n * 128);
+    int32_t * meta = reinterpret_cast<int32_t *>(scratch + (size_t) n * (128 + 512));
+    float * gcand_v = reinterpret_cast<float *>(scratch + (size_t) n * (128 + 512 + 4));
+    int32_t * gcand_i = reinterpret_cast<int32_t *>(scratch + (size_t) n * (128 + 512 + 4 + 512));
+
+    // Kernel 1: parallel per-work-group max + zero histogram and metadata
+    q.parallel_for(sycl::nd_range<1>((size_t) n * NG * WG_P, WG_P), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+        const auto grp = it.get_group();
+        const int gi = (int) it.get_group(0), r = gi / NG, g = gi % NG, tid = (int) it.get_local_id(0);
+        const float * l = logits + (size_t) r * V;
+        float lm = -INFINITY;
+        for (int i = g * WG_P + tid; i < V; i += NG * WG_P) lm = sycl::fmax(lm, l[i]);
+        const float gmax = sycl::reduce_over_group(grp, lm, sycl::maximum<float>());
+        if (tid == 0) max_part[r * NG + g] = gmax;
+        if (g == 0) {
+            hist[r * 512 + tid] = 0;
+            hist[r * 512 + 256 + tid] = 0;
+            if (tid < 4) meta[r * 4 + tid] = 0;
+        }
+    });
+
+    // Kernel 2: finalize row max M and build 511-bin SLM-privatized logit histogram in [M - span, M]
+    q.submit([&](sycl::handler & cgh) {
+        sycl::local_accessor<int32_t, 1> shist(512, cgh);
+        cgh.parallel_for(sycl::nd_range<1>((size_t) n * NG * WG_P, WG_P), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            const auto grp = it.get_group();
+            const int gi = (int) it.get_group(0), r = gi / NG, g = gi % NG, tid = (int) it.get_local_id(0);
+            shist[tid] = 0;
+            shist[256 + tid] = 0;
+            const float lm = tid < NG ? max_part[r * NG + tid] : -INFINITY;
+            const float M = sycl::reduce_over_group(grp, lm, sycl::maximum<float>());
+            if (g == 0 && tid == 0) meta[r * 4 + 3] = sycl::bit_cast<int32_t>(M);
+            sycl::group_barrier(grp);
+            const float cut = M - span;
+            const float * l = logits + (size_t) r * V;
+            for (int i = g * WG_P + tid; i < V; i += NG * WG_P) {
+                const float v = l[i];
+                if (v >= cut) {
+                    const float fb = (M - v) * inv_step;
+                    int b = 510;
+                    if (fb <= 0.0f) b = 0;
+                    else if (fb < 510.0f) b = (int) fb;
+                    sycl::atomic_ref<int32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                                     sycl::access::address_space::local_space>(shist[b])
+                        .fetch_add(1);
+                }
+            }
+            sycl::group_barrier(grp);
+            if (shist[tid]) {
+                sycl::atomic_ref<int32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
+                                 sycl::access::address_space::global_space>(hist[r * 512 + tid])
+                    .fetch_add(shist[tid]);
+            }
+            if (shist[256 + tid]) {
+                sycl::atomic_ref<int32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
+                                 sycl::access::address_space::global_space>(hist[r * 512 + 256 + tid])
+                    .fetch_add(shist[256 + tid]);
+            }
+        });
+    });
+
+    // Kernel 3: prefix sum histogram and decide cut_bin or fallback mode
+    q.submit([&](sycl::handler & cgh) {
+        sycl::local_accessor<int32_t, 1> spref(W, cgh);
+        cgh.parallel_for(sycl::nd_range<1>((size_t) n * W, W), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            const auto grp = it.get_group();
+            const int r = (int) it.get_group(0), tid = (int) it.get_local_id(0);
+            const int c = tid < 511 ? hist[r * 512 + tid] : 0;
+            spref[tid] = sycl::inclusive_scan_over_group(grp, c, sycl::plus<int>());
+            sycl::group_barrier(grp);
+            if (tid == 0) {
+                const int total_in = spref[510];
+                const int min_need = top_k > 0 ? K : 1;
+                if (total_in <= W && total_in >= min_need) {
+                    meta[r * 4 + 0] = 510;
+                    meta[r * 4 + 1] = 0;
+                } else if (total_in > W) {
+                    int cb = 510;
+                    for (int b = 0; b <= 510; ++b) {
+                        if (spref[b] >= K) {
+                            cb = b;
+                            break;
+                        }
+                    }
+                    if (spref[cb] <= W) {
+                        meta[r * 4 + 0] = cb;
+                        meta[r * 4 + 1] = 0;
+                    } else {
+                        meta[r * 4 + 1] = 1;
+                    }
+                } else {
+                    meta[r * 4 + 1] = 1;
+                }
+            }
+        });
+    });
+
+    // Kernel 4: parallel gather of candidates in bins 0..cut_bin
+    q.parallel_for(sycl::nd_range<1>((size_t) n * NG * WG_P, WG_P), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+        const int gi = (int) it.get_group(0), r = gi / NG, g = gi % NG, tid = (int) it.get_local_id(0);
+        if (meta[r * 4 + 1] != 0) return;
+        const int cut_bin = meta[r * 4 + 0];
+        const float M = sycl::bit_cast<float>(meta[r * 4 + 3]);
+        const float cut = M - span;
+        const float * l = logits + (size_t) r * V;
+        sycl::atomic_ref<int32_t, sycl::memory_order::relaxed, sycl::memory_scope::device, sycl::access::address_space::global_space> cnt(
+            meta[r * 4 + 2]);
+        for (int i = g * WG_P + tid; i < V; i += NG * WG_P) {
+            const float v = l[i];
+            if (v >= cut) {
+                const float fb = (M - v) * inv_step;
+                int b = 510;
+                if (fb <= 0.0f) b = 0;
+                else if (fb < 510.0f) b = (int) fb;
+                if (b <= cut_bin) {
+                    const int slot = cnt.fetch_add(1);
+                    if (slot < W) {
+                        gcand_v[(size_t) r * W + slot] = v;
+                        gcand_i[(size_t) r * W + slot] = i;
+                    }
+                }
+            }
+        }
+    });
+
+    // Kernel 5: sort candidates, apply top-k / top-p, and execute speculative accept/sample walk
+    k_topk_topp_finish(q, logits, V, n, toks, inv_t, top_p, top_k, seed, gcand_v, gcand_i, meta, io_out);
+}
+
 }  // namespace
 
 // for the Qwen4 engine (sample.h)
@@ -295,8 +465,8 @@ void sample_gumbel(sycl::queue & q, const float * logits, int V, int n, const in
     k_gumbel(q, logits, V, n, toks, rowp, inv_t, seed, tmp_v, tmp_i, out);
 }
 void sample_topk_topp(sycl::queue & q, const float * logits, int V, int n, const int32_t * toks, float inv_t, float top_p, int top_k,
-                      uint64_t seed, int32_t * io_out) {
-    k_topk_topp(q, logits, V, n, toks, inv_t, top_p, top_k, seed, io_out);
+                      uint64_t seed, int32_t * io_out, uint32_t * scratch) {
+    k_topk_topp(q, logits, V, n, toks, inv_t, top_p, top_k, seed, io_out, scratch);
 }
 float sample_rng_u(uint64_t seed, uint32_t row, uint32_t v) { return rng_u(seed, row, v); }
 
