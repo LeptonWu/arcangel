@@ -1771,6 +1771,20 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
     kv_bits_ = getenv("Q4_KV") ? atoi(getenv("Q4_KV")) : kv_bits;
     if (kv_bits_ != 16 && kv_bits_ != 8 && kv_bits_ != 4) throw std::runtime_error("qwen4 engine: K/V bits 16, 8 or 4");
     const Hp & h = m.hp;
+    const DeviceInfo di_init = describe(q_.get_device());
+    // On Linux i915 (Alchemist), Level Zero ext_intel_free_memory stays stuck at total_bytes instead of
+    // subtracting USM device allocations. Detect that when free_bytes hasn't dropped by half of m.device_bytes,
+    // and budget against total_bytes minus our tracked device allocations + a reserve (default 768 MiB).
+    const bool stale_free = di_init.free_bytes > 0 && di_init.total_bytes > 0 && m.device_bytes > (256ull << 20) &&
+                            (di_init.total_bytes - di_init.free_bytes) < (m.device_bytes / 2);
+    uint64_t eng_dev_bytes = 0;
+    auto est_free = [&]() -> uint64_t {
+        const DeviceInfo di = describe(q_.get_device());
+        if (!stale_free && di.free_bytes > 0) return di.free_bytes;
+        const uint64_t reserve = (uint64_t) (getenv("Q4_STALE_RESERVE_MB") ? atoi(getenv("Q4_STALE_RESERVE_MB")) : 640) << 20;
+        const uint64_t used = m.device_bytes + eng_dev_bytes + reserve;
+        return di.total_bytes > used ? di.total_bytes - used : 0;
+    };
     if (chunk <= 0 && !getenv("Q4_CHUNK")) {
         // prompt chunk: 2048 (~25% faster prompts than 1024) when the hot-expert cache still gets >= 64 slots with its
         // larger scratch (~385 KB a chunk token), else 1024, else 512. Estimated from the free VRAM before the engine's
@@ -1786,7 +1800,7 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
             maxe = std::max(maxe, t);
             nattn += !h.recurrent[il];
         }
-        const double fr = (double) describe(q_.get_device()).free_bytes;
+        const double fr = (double) est_free();
         const double margin = (double) ((uint64_t) (getenv("Q4_MARGIN_MB") ? atoi(getenv("Q4_MARGIN_MB")) : 320) << 20);
         const double kv = (double) nattn * ((double) n_ctx * h.n_head_kv * kv_rb(kv_bits_) * 2 + (double) (n_ctx / h.idx_pool + 1) * h.idx_dim * 4) +
                           (double) SQ * (n_ctx / h.idx_pool + 1) * 4 + (double) n_ctx * h.n_head * 4;
@@ -1805,6 +1819,7 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
         float * p = sycl::malloc_device<float>(n, q_);
         if (!p) throw std::runtime_error("qwen4 engine: allocation failed");
         allocs_.push_back(p);
+        eng_dev_bytes += n * sizeof(float);
         return p;
     };
     const int D = h.n_embd, HD = h.hc * D;
@@ -1825,6 +1840,7 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
             if (!kc_.back() || !vc_.back()) throw std::runtime_error("qwen4 engine: KV allocation failed");
             allocs_.push_back(kc_.back());
             allocs_.push_back(vc_.back());
+            eng_dev_bytes += 2 * n;
         }
     }
     ple_hist_ = dev((size_t) (h.ple_conv - 1) * h.ple_ngram * HD);
@@ -1843,6 +1859,7 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
     if (!g_q8.q) {
         g_q8.q = sycl::malloc_device<int8_t>(16384, q_);
         allocs_.push_back(g_q8.q);
+        eng_dev_bytes += 16384;
         g_q8.d = dev(512);
         g_q8.s = dev(512);
     }
@@ -1850,6 +1867,7 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
     ids_ = sycl::malloc_device<int32_t>(16, q_);
     wts_ = dev(16);
     allocs_.push_back(ids_);
+    eng_dev_bytes += 16 * sizeof(int32_t);
     logits_host_.resize(h.n_vocab);
     att_part_ = dev((size_t) 16 * h.n_head_kv * 64 * 8 * 258);
     shb_ = dev((size_t) 16 * D);
@@ -1877,6 +1895,7 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
         sel_n_ = sycl::malloc_device<int32_t>(TBs, q_);
         allocs_.push_back(sel_);
         allocs_.push_back(sel_n_);
+        eng_dev_bytes += (TBs * SEL_MAX + TBs) * sizeof(int32_t);
         if (h.idx_top_k + h.idx_pool - 1 > SEL_MAX) throw std::runtime_error("qwen4: indexer budget");
     }
     // speculative decoding: per-token snapshots of the recurrent state for SPEC_MAX_ - 1 tokens
@@ -1916,6 +1935,7 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
         uint8_t * sb = sycl::malloc_device<uint8_t>(scratch_bytes(small_tb), q_);
         if (!b_meta_host_ || !b_ptr_host_ || !sb) throw std::runtime_error("qwen4 engine: allocation failed");
         allocs_.push_back(sb);
+        eng_dev_bytes += scratch_bytes(small_tb);
         bs_small_ = carve_scratch(sb, small_tb);
         set_scratch(bs_small_);
     }
@@ -1937,10 +1957,11 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
     ids_host_ = sycl::malloc_host<int32_t>(16 * h.n_used, q_);
     ptr_host_ = sycl::malloc_host<const uint8_t *>(3 * 128, q_);
     allocs_.insert(allocs_.end(), {(void *) stage_, (void *) ptr_dev_, (void *) ids_host_, (void *) ptr_host_});
+    eng_dev_bytes += (size_t) stage_n_ * max_expert_ + 3 * h.n_used * sizeof(void *);
     size_t per_slot = 0;
     for (const auto & es : esz_) per_slot += es.total;
     const uint64_t margin = (uint64_t) (getenv("Q4_MARGIN_MB") ? atoi(getenv("Q4_MARGIN_MB")) : 320) << 20;  // measured: a long prompt uses ~90 MB of it (GEMM scratch)
-    const uint64_t fr = describe(q_.get_device()).free_bytes;
+    const uint64_t fr = est_free();
     // the prompt staging areas (two: the next layer's uncached experts stream in while this layer runs) hold a
     // layer's uncached experts each: (n_expert - slots) of them
     const int64_t big_b = big_tb > small_tb ? (int64_t) scratch_bytes(big_tb) : 0;
@@ -2217,7 +2238,6 @@ void Engine::pull_cache() {
 void Engine::check_cache() {
     drain_fills();
     pull_cache();
-    const Hp & h = m_.hp;
     long bad = 0, n = 0;
     for (int il = 0; il < nld_; ++il) {
         const Layer & L = m_.layers[il];
@@ -2728,6 +2748,7 @@ const std::vector<float> & Engine::prefill(const std::vector<int32_t> & toks, in
     const uint32_t gk = m_.layers[0].gate_exps.ktype;
     const bool repacked = gk == IQ3_XXSR || gk == IQ3_SR || gk == IQ4_XSR;
     if (n > (repacked ? bs_small_.tb : 16)) lend_begin();
+    const bool did_lend = lent_;
     struct LendGuard {  // the region goes back to the cache also when the prompt throws
         Engine * e;
         ~LendGuard() { e->lend_end(); }
@@ -2769,7 +2790,11 @@ const std::vector<float> & Engine::prefill(const std::vector<int32_t> & toks, in
         // the experts this prompt used into the cache (~250 ms for a full refresh); with the device-managed cache a
         // short prompt (a follow-up turn) leaves the trunk layers to decode's admissions
         static const int rmin = getenv("Q4_REFRESH_MIN") ? atoi(getenv("Q4_REFRESH_MIN")) : 1024;
+#ifdef INK_XE_HPG
+        refresh_cache(!dcache_ || n >= rmin || did_lend);
+#else
         refresh_cache(!dcache_ || n >= rmin);
+#endif
         since_refresh_ = 0;
     }
     return logits_host_;

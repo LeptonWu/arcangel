@@ -250,7 +250,6 @@ private:
     std::vector<ExpertSizes> esz_;
     size_t max_expert_ = 0;
     int slots_ = 0, since_refresh_ = 0;
-    long hits_ = 0, misses_ = 0;
     std::vector<uint8_t *> cache_;  // per layer: slots [0, S1_) of the hot-expert cache
     // Lending: slots [S1_, slots_) of every layer live in one region (cache2_[il] into it) that a long prompt borrows
     // for its scratch and expert staging (they sit idle during decode); the slots are emptied first, refilled by the
