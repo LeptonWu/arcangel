@@ -337,6 +337,9 @@ private:
     uint32_t * smp_tk_ = nullptr;
     void ensure_sampler();
     std::unique_ptr<sycl::queue> fq_;  // CPU mode: the cache fills (copy engine)
+    float * cpu_b_x_ = nullptr, * cpu_b_y_ = nullptr, * cpu_b_w_ = nullptr;
+    int cpu_b_cap_ = 0;
+    void ensure_cpu_moe();
 
     void cpu_host(int il, int T, int seq, const sycl::event * rev);
     void fused_moe(int il, int T, int pos0, FGraph * rec, const std::function<void(const char *)> & MK);

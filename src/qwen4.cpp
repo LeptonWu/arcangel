@@ -3040,6 +3040,12 @@ const std::vector<float> & Engine::step(int32_t tok, int pos) {
 
 namespace ink::qwen4 {
 
+void Engine::ensure_cpu_moe() {
+    if (cpu_ || getenv("Q4_NO_CPU")) return;
+    const int nL = m_.hp.n_layer + (m_.hp.has_mtp ? 1 : 0);
+    if (supports_cpu_moe(m_, nL)) cpu_ = std::make_shared<CpuMoe>();
+}
+
 const std::vector<float> & Engine::prefill(const std::vector<int32_t> & toks, int pos0, bool all) {
     if (pos0 != (int) toks_.size()) throw std::runtime_error("qwen4 engine: prefill must continue at the end of the sequence");
     const int n = (int) toks.size();
@@ -3052,7 +3058,11 @@ const std::vector<float> & Engine::prefill(const std::vector<int32_t> & toks, in
     // tokens borrows it (the repacked IQ layouts stream well: 128)
     const uint32_t gk = m_.layers[0].gate_exps.ktype;
     const bool repacked = gk == IQ3_XXSR || gk == IQ3_SR || gk == IQ4_XSR;
-    if (n > (m_.host_pageable ? FT : (repacked ? bs_small_.tb : 16))) lend_begin();
+    static const int cpu_pmax = getenv("Q4_CPU_PREFILL_MAX") ? atoi(getenv("Q4_CPU_PREFILL_MAX")) : 128;
+    if (m_.host_pageable && cpu_pmax > 0) ensure_cpu_moe();
+    const int lend_thresh = (m_.host_pageable && cpu_pmax > 0 && cpu_) ? std::min(cpu_pmax, bs_small_.tb)
+                                                                       : (m_.host_pageable ? FT : (repacked ? bs_small_.tb : 16));
+    if (n > lend_thresh) lend_begin();
     const bool did_lend = lent_;
     struct LendGuard {  // the region goes back to the cache also when the prompt throws
         Engine * e;
@@ -4960,14 +4970,37 @@ void Engine::moe_b(int il, int T, const float * x, float * out) {
     });
     tk(0);
     // group the (token, expert) pairs by expert (host), tiles of up to NT pairs
+    static const int cpu_pmax = getenv("Q4_CPU_PREFILL_MAX") ? atoi(getenv("Q4_CPU_PREFILL_MAX")) : 128;
+    if (m_.host_pageable && cpu_pmax > 0 && !cpu_) ensure_cpu_moe();
+    const bool cpu_uncached = m_.host_pageable && cpu_pmax > 0 && cpu_ && T <= std::min(cpu_pmax, bs_small_.tb) &&
+                              (bstage_ == nullptr || T <= 64);
     int32_t * mh = b_meta_host_;
 #ifdef INK_XE_HPG
     const bool kc = !getenv("Q4_MEMCPY_META") && pf_on_;
 #else
     static const bool kc = !getenv("Q4_MEMCPY_META");
 #endif
+    if (cpu_uncached && !cpu_b_x_) {
+        const int cap = std::max(128, bs_small_.tb);
+        cpu_b_cap_ = cap;
+        cpu_b_x_ = sycl::malloc_host<float>((size_t) cap * D, q_);
+        cpu_b_y_ = sycl::malloc_host<float>((size_t) cap * D, q_);
+        cpu_b_w_ = sycl::malloc_host<float>((size_t) cap * NU, q_);
+        if (!cpu_b_x_ || !cpu_b_y_ || !cpu_b_w_) {
+            if (cpu_b_x_) sycl::free(cpu_b_x_, q_);
+            if (cpu_b_y_) sycl::free(cpu_b_y_, q_);
+            if (cpu_b_w_) sycl::free(cpu_b_w_, q_);
+            cpu_b_x_ = cpu_b_y_ = cpu_b_w_ = nullptr;
+            throw std::runtime_error("qwen4: cpu batch buffer allocation failed");
+        }
+        allocs_.insert(allocs_.end(), {(void *) cpu_b_x_, (void *) cpu_b_y_, (void *) cpu_b_w_});
+    }
     if (kc) kcopy(q_, mh, ids, (size_t) T * NU * sizeof(int32_t));
     else q_.memcpy(mh, ids, (size_t) T * NU * sizeof(int32_t));
+    if (cpu_uncached) {
+        q_.memcpy(cpu_b_w_, wts, (size_t) T * NU * sizeof(float));
+        q_.memcpy(cpu_b_x_, x, (size_t) T * D * sizeof(float));
+    }
     q_.wait();
     std::vector<int> cnt(NE, 0), off(NE + 1, 0);
     for (int i = 0; i < T * NU; ++i) ++cnt[mh[i]];
@@ -4977,11 +5010,50 @@ void Engine::moe_b(int il, int T, const float * x, float * out) {
     }
     const int NP = T * NU, maxt = NP / NT + NE;
     int32_t * ptok = mh + NP, * pinv = ptok + NP, * tp = pinv + NP;
-    std::vector<int> fill(off.begin(), off.end() - 1);
-    for (int i = 0; i < NP; ++i) {
-        const int p = fill[mh[i]]++;
-        ptok[p] = i / NU;
-        pinv[i] = p;
+    int NP_gpu = NP;
+    std::vector<CpuMoe::BatchExpert> c_exps;
+    std::vector<int32_t> c_toks;
+    std::vector<float> c_wts;
+    if (cpu_uncached) {
+        std::vector<int> gpu_off(NE + 1, 0), cpu_off(NE + 1, 0);
+        int gtot = 0, ctot = 0;
+        for (int e = 0; e < NE; ++e) {
+            gpu_off[e] = gtot;
+            cpu_off[e] = ctot;
+            if (cnt[e] > 0) {
+                if (cmap_[il][e] >= 0) {
+                    gtot += cnt[e];
+                } else {
+                    c_exps.push_back({e, ctot, cnt[e]});
+                    ctot += cnt[e];
+                }
+            }
+        }
+        NP_gpu = gtot;
+        c_toks.resize(ctot);
+        c_wts.resize(ctot);
+        std::vector<int> gfill = gpu_off, cfill = cpu_off;
+        for (int i = 0; i < NP; ++i) {
+            const int e = mh[i];
+            if (cmap_[il][e] >= 0) {
+                const int p = gfill[e]++;
+                ptok[p] = i / NU;
+                pinv[i] = p;
+            } else {
+                const int p = cfill[e]++;
+                c_toks[p] = i / NU;
+                c_wts[p] = cpu_b_w_[i];
+                pinv[i] = -1;
+            }
+        }
+        off = std::move(gpu_off);
+    } else {
+        std::vector<int> fill(off.begin(), off.end() - 1);
+        for (int i = 0; i < NP; ++i) {
+            const int p = fill[mh[i]]++;
+            ptok[p] = i / NU;
+            pinv[i] = p;
+        }
     }
     const ExpertSizes & es = esz_[il];
 #ifndef Q4_HAS_XMX
@@ -5001,6 +5073,7 @@ void Engine::moe_b(int il, int T, const float * x, float * out) {
     for (int e = 0; e < NE; ++e) {
         if (!cnt[e]) continue;
         const int sl = cmap_[il][e];
+        if (cpu_uncached && sl < 0) continue;
         const uint8_t * g, * u, * d;
         if (sl >= 0) {
             g = slot_ptr(il, sl);
@@ -5072,105 +5145,132 @@ void Engine::moe_b(int il, int T, const float * x, float * out) {
     if (pf_on_) q_.ext_oneapi_submit_barrier({pf_ev_[il % 2]});  // this layer's streamed experts are in
     tk(2);
     int32_t * md = b_meta_;
-    if (kc) {
-        kcopy(q_, md + NP, ptok, (size_t) (2 * NP + 2 * nt) * sizeof(int32_t));
-        kcopy(q_, b_ptr_, b_ptr_host_, (size_t) 3 * maxt * sizeof(void *));
-    } else {
-        q_.memcpy(md + NP, ptok, (size_t) (2 * NP + 2 * nt) * sizeof(int32_t));
-        q_.memcpy(b_ptr_, b_ptr_host_, (size_t) 3 * maxt * sizeof(void *));
-    }
     const int32_t * dpinv = md + 2 * NP, * dtp = md + 3 * NP;
     float * act = b_b_, * dn = b_c_;
+    const int n_act = cpu_uncached ? NP_gpu : NP;
+    if (nt > 0) {
+        if (kc) {
+            kcopy(q_, md + NP, ptok, (size_t) (2 * NP + 2 * nt) * sizeof(int32_t));
+            kcopy(q_, b_ptr_, b_ptr_host_, (size_t) 3 * maxt * sizeof(void *));
+        } else {
+            q_.memcpy(md + NP, ptok, (size_t) (2 * NP + 2 * nt) * sizeof(int32_t));
+            q_.memcpy(b_ptr_, b_ptr_host_, (size_t) 3 * maxt * sizeof(void *));
+        }
 #ifndef Q4_HAS_XMX
-    {
-        quant_x(q_, x, T * D, q8);
-        mm_experts<true>(q_, L.gate_exps.ktype, nt, dtp, b_ptr_, b_ptr_ + maxt, L.gate_exps.row_bytes, D, FF, md + NP, q8, act);
-        quant_x(q_, act, NP * FF, q8);
-        mm_experts<false>(q_, L.down_exps.ktype, nt, dtp, b_ptr_ + 2 * maxt, nullptr, L.down_exps.row_bytes, FF, D, nullptr, q8, dn);
-    }
-#else
-    if (getenv("Q4_NO_XMX_EXP")) {
-        quant_x(q_, x, T * D, q8);
-        mm_experts<true>(q_, L.gate_exps.ktype, nt, dtp, b_ptr_, b_ptr_ + maxt, L.gate_exps.row_bytes, D, FF, md + NP, q8, act);
-        quant_x(q_, act, NP * FF, q8);
-        mm_experts<false>(q_, L.down_exps.ktype, nt, dtp, b_ptr_ + 2 * maxt, nullptr, L.down_exps.row_bytes, FF, D, nullptr, q8, dn);
-    } else {
-        if (L.gate_exps.type != L.up_exps.type) throw std::runtime_error("qwen4: gate / up expert formats differ");
-        float * gu = b_d_;  // [NP][2 FF]: gate rows, then up rows
-        sycl::half * xh = (sycl::half *) b_q_;  // f16 copies of the activations (b_q_ holds TB * 16384 bytes)
-        auto x8fmt = [](uint32_t kt) {
-            return kt == IQ3_XXSR || kt == IQ3_SR || kt == IQ4_XSR || kt == q::IQ3_XXS || kt == q::IQ3_S || kt == q::IQ4_XS;
-        };
-        static const bool x8env = getenv("Q4_XMX16") == nullptr;
-        const bool x8_gu = x8env && x8fmt(L.gate_exps.ktype);
-        const bool x8_dn = x8env && x8fmt(L.down_exps.ktype);
-        if (!x8_gu) {
-            const size_t n4 = (size_t) T * D / 4;
-            q_.parallel_for(sycl::range<1>(n4), [=](sycl::id<1> i) {
-                const sycl::float4 v = ((const sycl::float4 *) x)[i];
-                sycl::vec<sycl::half, 4> hv;
-                for (int e = 0; e < 4; ++e) hv[e] = (sycl::half) v[e];
-                ((sycl::vec<sycl::half, 4> *) xh)[i] = hv;
-            });
-        }
-        XArgs a;
-        a.xh = xh;
-        a.base = b_ptr_;
-        a.base2 = b_ptr_ + maxt;
-        a.split = FF;
-        a.rb = L.gate_exps.row_bytes;
-        a.cols = D;
-        a.rows = 2 * FF;
-        a.tp = dtp;
-        a.x = x;
-        a.ldx = (size_t) D;
-        a.xrow = md + NP;
-        a.y = gu;
-        a.ldy = 2 * (size_t) FF;
-        if (x8_gu) {
+        {
             quant_x(q_, x, T * D, q8);
-            xmm8(q_, L.gate_exps.ktype, a, nt, q8);
-        } else {
-            xmm(q_, L.gate_exps.ktype, a, nt);
+            mm_experts<true>(q_, L.gate_exps.ktype, nt, dtp, b_ptr_, b_ptr_ + maxt, L.gate_exps.row_bytes, D, FF, md + NP, q8, act);
+            quant_x(q_, act, n_act * FF, q8);
+            mm_experts<false>(q_, L.down_exps.ktype, nt, dtp, b_ptr_ + 2 * maxt, nullptr, L.down_exps.row_bytes, FF, D, nullptr, q8, dn);
         }
-        tk(3);
-        sycl::half * acth = (sycl::half *) b_q_;  // NP * FF halves = T * 8192 bytes
-        if (x8_dn) {
-            k_act_quant_x(q_, gu, NP, FF, q8);
+#else
+        if (getenv("Q4_NO_XMX_EXP")) {
+            quant_x(q_, x, T * D, q8);
+            mm_experts<true>(q_, L.gate_exps.ktype, nt, dtp, b_ptr_, b_ptr_ + maxt, L.gate_exps.row_bytes, D, FF, md + NP, q8, act);
+            quant_x(q_, act, n_act * FF, q8);
+            mm_experts<false>(q_, L.down_exps.ktype, nt, dtp, b_ptr_ + 2 * maxt, nullptr, L.down_exps.row_bytes, FF, D, nullptr, q8, dn);
         } else {
-            q_.parallel_for(sycl::range<1>((size_t) NP * FF), [=](sycl::id<1> i) {
-                const size_t p = i[0] / FF, j = i[0] % FF;
-                acth[i] = (sycl::half) (silu(gu[p * 2 * FF + j]) * gu[p * 2 * FF + FF + j]);
-            });
+            if (L.gate_exps.type != L.up_exps.type) throw std::runtime_error("qwen4: gate / up expert formats differ");
+            float * gu = b_d_;  // [NP][2 FF]: gate rows, then up rows
+            sycl::half * xh = (sycl::half *) b_q_;  // f16 copies of the activations (b_q_ holds TB * 16384 bytes)
+            auto x8fmt = [](uint32_t kt) {
+                return kt == IQ3_XXSR || kt == IQ3_SR || kt == IQ4_XSR || kt == q::IQ3_XXS || kt == q::IQ3_S || kt == q::IQ4_XS;
+            };
+            static const bool x8env = getenv("Q4_XMX16") == nullptr;
+            const bool x8_gu = x8env && x8fmt(L.gate_exps.ktype);
+            const bool x8_dn = x8env && x8fmt(L.down_exps.ktype);
+            if (!x8_gu) {
+                const size_t n4 = (size_t) T * D / 4;
+                q_.parallel_for(sycl::range<1>(n4), [=](sycl::id<1> i) {
+                    const sycl::float4 v = ((const sycl::float4 *) x)[i];
+                    sycl::vec<sycl::half, 4> hv;
+                    for (int e = 0; e < 4; ++e) hv[e] = (sycl::half) v[e];
+                    ((sycl::vec<sycl::half, 4> *) xh)[i] = hv;
+                });
+            }
+            XArgs a;
+            a.xh = xh;
+            a.base = b_ptr_;
+            a.base2 = b_ptr_ + maxt;
+            a.split = FF;
+            a.rb = L.gate_exps.row_bytes;
+            a.cols = D;
+            a.rows = 2 * FF;
+            a.tp = dtp;
+            a.x = x;
+            a.ldx = (size_t) D;
+            a.xrow = md + NP;
+            a.y = gu;
+            a.ldy = 2 * (size_t) FF;
+            if (x8_gu) {
+                quant_x(q_, x, T * D, q8);
+                xmm8(q_, L.gate_exps.ktype, a, nt, q8);
+            } else {
+                xmm(q_, L.gate_exps.ktype, a, nt);
+            }
+            tk(3);
+            sycl::half * acth = (sycl::half *) b_q_;  // NP * FF halves = T * 8192 bytes
+            if (x8_dn) {
+                k_act_quant_x(q_, gu, n_act, FF, q8);
+            } else {
+                q_.parallel_for(sycl::range<1>((size_t) n_act * FF), [=](sycl::id<1> i) {
+                    const size_t p = i[0] / FF, j = i[0] % FF;
+                    acth[i] = (sycl::half) (silu(gu[p * 2 * FF + j]) * gu[p * 2 * FF + FF + j]);
+                });
+            }
+            XArgs b;
+            b.base = b_ptr_ + 2 * maxt;
+            b.rb = L.down_exps.row_bytes;
+            b.cols = FF;
+            b.rows = D;
+            b.tp = dtp;
+            b.xh = acth;
+            b.ldx = (size_t) FF;
+            b.y = dn;
+            b.ldy = (size_t) D;
+            tk(4);
+            if (x8_dn) {
+                b.xh = nullptr;
+                xmm8(q_, L.down_exps.ktype, b, nt, q8);
+            } else {
+                xmm(q_, L.down_exps.ktype, b, nt);
+            }
+            tk(5);
         }
-        XArgs b;
-        b.base = b_ptr_ + 2 * maxt;
-        b.rb = L.down_exps.row_bytes;
-        b.cols = FF;
-        b.rows = D;
-        b.tp = dtp;
-        b.xh = acth;
-        b.ldx = (size_t) FF;
-        b.y = dn;
-        b.ldy = (size_t) D;
-        tk(4);
-        if (x8_dn) {
-            b.xh = nullptr;
-            xmm8(q_, L.down_exps.ktype, b, nt, q8);
-        } else {
-            xmm(q_, L.down_exps.ktype, b, nt);
-        }
-        tk(5);
-    }
 #endif
-    q_.parallel_for(sycl::range<1>((size_t) T * D), [=](sycl::id<1> i) {
-        const int t = (int) i[0] / D, d = (int) i[0] % D;
-        float s = 0.0f;
-        for (int k = 0; k < NU; ++k) s += wts[t * NU + k] * dn[(size_t) dpinv[t * NU + k] * D + d];
-        out[i] = s;
-    });
+        q_.parallel_for(sycl::range<1>((size_t) T * D), [=](sycl::id<1> i) {
+            const int t = (int) i[0] / D, d = (int) i[0] % D;
+            float s = 0.0f;
+            for (int k = 0; k < NU; ++k) {
+                const int p = dpinv[t * NU + k];
+                if (p >= 0) s += wts[t * NU + k] * dn[(size_t) p * D + d];
+            }
+            out[i] = s;
+        });
+    } else {
+        tk(3);
+        tk(4);
+        tk(5);
+        q_.fill(out, 0.0f, (size_t) T * D);
+    }
     tk(6);
     moe_shared_b(il, T, x, out);
+    if (cpu_uncached && !c_exps.empty()) {
+        const CpuMoe::Layer CL{L.gate_exps.ktype, L.down_exps.ktype, L.gate_exps.p, L.up_exps.p, L.down_exps.p, es.g, es.u, es.d, D, FF};
+        cpu_->run_batch(CL, T, cpu_b_x_, (int) c_exps.size(), c_exps.data(), c_toks.data(), c_wts.data(), cpu_b_y_);
+#ifdef INK_XE_HPG
+        q_.memcpy(b_c_, cpu_b_y_, (size_t) T * D * sizeof(float));
+        const sycl::float4 * cy4 = (const sycl::float4 *) b_c_;
+#else
+        const sycl::float4 * cy4 = (const sycl::float4 *) cpu_b_y_;
+#endif
+        sycl::float4 * o4 = (sycl::float4 *) out;
+        const size_t n4 = (size_t) T * D / 4;
+        q_.parallel_for(sycl::nd_range<1>((n4 + 255) / 256 * 256, 256), [=](sycl::nd_item<1> it) {
+            const size_t i = it.get_global_id(0);
+            if (i < n4) o4[i] = o4[i] + cy4[i];
+        });
+    }
     tk(7);
     if (p2 && ++calls % 40 == 0) {
         std::fprintf(stderr, "moe_b x40 (T=%d): route %.1f group %.1f wait-copies %.1f gate-up %.1f act %.1f down %.1f combine %.1f shared %.1f ms\n", T,
@@ -8149,7 +8249,7 @@ void Engine::fused_alloc() {
         push_cache();
         const bool cpu_ok = supports_cpu_moe(m_, nld_);
         if (cpu_ok) {
-            cpu_ = std::make_shared<CpuMoe>();
+            if (!cpu_) cpu_ = std::make_shared<CpuMoe>();
             cpuj_host_ = hosti(CPUJ_INTS + 16);
             cxf_host_ = sycl::malloc_host<float>((size_t) FT * D, q_);
             cy_host_ = sycl::malloc_host<float>((size_t) FT * D, q_);
@@ -8255,7 +8355,7 @@ void Engine::fforward(int T, int pos0, bool copy_logits) {
     const bool sel = (pos0 + T) / h.idx_pool > topb && !dense;
     static const bool kprof_on = getenv("Q4_KPROF") && std::string(getenv("Q4_KPROF")) != "0";
     static const bool forcehit = getenv("Q4_DC_FORCEHIT") != nullptr;
-    const bool cpu_t = cpu_ && !forcehit && T >= q4_cpu_min_t(m_.host_pageable);
+    const bool cpu_t = cpu_ && cpuj_host_ && !forcehit && T >= q4_cpu_min_t(m_.host_pageable);
     static const bool cpu_graph = getenv("Q4_CPU_GRAPH") != nullptr;
 #ifdef INK_XE_HPG
     // Alchemist / i915: SYCL command graphs cut submission overhead (+35% decode speed on Arc A580); Q4_GRAPH=0 disables.
@@ -8297,7 +8397,7 @@ void Engine::fforward(int T, int pos0, bool copy_logits) {
             g->cur.reset();
             G = g;
         }
-        if (cpu_ && !cpu_t) {
+        if (cpu_ && cpuj_host_ && !cpu_t) {
             // Drain any deferred copy-engine fills from prior CPU passes before replaying a GPU-only graph.
             for (int il = 0; il < nld_; ++il) {
                 if (fill_pend_[il]) {
@@ -8443,7 +8543,7 @@ void Engine::fused_moe(int il, int T, int pos0, FGraph * rec, const std::functio
     static const int gate_admit = getenv("Q4_ADMIT_GATE") ? atoi(getenv("Q4_ADMIT_GATE")) : 0;
     C.gate_admit = gate_admit;
     if ((kprof && !rec) || missprof) C.stat = (uint32_t *) f_miss_;
-    const bool cpum = cpu_ && !forcehit && T >= q4_cpu_min_t(m_.host_pageable);
+    const bool cpum = cpu_ && cpuj_host_ && !forcehit && T >= q4_cpu_min_t(m_.host_pageable);
     if (cpum) {
         C.cpuj = cpuj_host_;
         C.xf = f_mixed_;
@@ -8464,7 +8564,7 @@ void Engine::fused_moe(int il, int T, int pos0, FGraph * rec, const std::functio
                 MK("moe fillwait");
             }
         }
-    } else if (cpu_ && !rec && fill_pend_[il]) {
+    } else if (cpu_ && cpuj_host_ && !rec && fill_pend_[il]) {
         // Drain deferred fill if a GPU-only eager pass (e.g. T < q4_cpu_min_t()) follows a CPU pass on this layer.
         q_.ext_oneapi_submit_barrier({fill_ev_[il]});
         fill_pend_[il] = 0;
@@ -8605,7 +8705,7 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
     const Hp & h = m_.hp;
     std::future<void> ple_fut;
     static const bool ple_async = !getenv("Q4_PLE_SYNC");
-    if (!rec && ple_async && cpu_ && T >= q4_cpu_min_t(m_.host_pageable)) ple_fut = std::async(std::launch::async, [this, pos0, T] { fple_rows(pos0, T); });
+    if (!rec && ple_async && cpu_ && cpuj_host_ && T >= q4_cpu_min_t(m_.host_pageable)) ple_fut = std::async(std::launch::async, [this, pos0, T] { fple_rows(pos0, T); });
     const int D = h.n_embd, HD = h.hc * D, V = h.n_vocab;
     const float eps = h.eps;
     // Q4_SKIP (timing experiments only, wrong output): comma list of hc, dn, qsa, moe, head

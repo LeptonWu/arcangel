@@ -359,7 +359,8 @@ bool CpuMoe::supports(uint32_t g, uint32_t d) {
 CpuMoe::CpuMoe(int threads) {
     if (threads <= 0) threads = getenv("Q4_CPU_THREADS") ? atoi(getenv("Q4_CPU_THREADS")) : 0;
     if (threads <= 0) threads = std::max(1u, std::thread::hardware_concurrency() / 2);
-    for (int i = 1; i < threads; ++i) workers_.emplace_back([this] { worker(); });
+    workers_.reserve((size_t) (threads - 1));
+    for (int i = 1; i < threads; ++i) workers_.emplace_back([this, i, threads] { worker(i, threads); });
 }
 
 CpuMoe::~CpuMoe() {
@@ -369,7 +370,7 @@ CpuMoe::~CpuMoe() {
     for (auto & t : workers_) t.join();
 }
 
-void CpuMoe::worker() {
+void CpuMoe::worker(int tid, int nth) {
     uint32_t seen = 0;
     for (;;) {
         // spin a little (the next layer's job comes within ~0.3 ms while decoding), then sleep
@@ -385,8 +386,14 @@ void CpuMoe::worker() {
         }
         seen = g;
         if (stop_.load(std::memory_order_acquire)) return;
-        for (int i; (i = next_.fetch_add(job_chunk_, std::memory_order_relaxed)) < job_n_;)
-            job_(i, std::min(job_n_, i + job_chunk_));
+        if (job_static_) {
+            const int b = (int) ((int64_t) tid * job_n_ / nth);
+            const int e = (int) ((int64_t) (tid + 1) * job_n_ / nth);
+            if (b < e) job_(b, e);
+        } else {
+            for (int i; (i = next_.fetch_add(job_chunk_, std::memory_order_relaxed)) < job_n_;)
+                job_(i, std::min(job_n_, i + job_chunk_));
+        }
         done_.fetch_add(1, std::memory_order_release);
     }
 }
@@ -400,12 +407,31 @@ void CpuMoe::parallel(int n, const std::function<void(int, int)> & fn) {
     job_ = fn;
     job_n_ = n;
     job_chunk_ = 1;
+    job_static_ = false;
     next_.store(0, std::memory_order_relaxed);
     done_.store(0, std::memory_order_relaxed);
     gen_.fetch_add(1, std::memory_order_seq_cst);
     if (sleeping_.load(std::memory_order_seq_cst) > 0) gen_.notify_all();
     for (int i; (i = next_.fetch_add(job_chunk_, std::memory_order_relaxed)) < job_n_;)
         job_(i, std::min(job_n_, i + job_chunk_));
+    while (done_.load(std::memory_order_acquire) < (int) workers_.size()) _mm_pause();
+}
+
+void CpuMoe::parallel_static(int n, const std::function<void(int, int)> & fn) {
+    if (n <= 0) return;
+    if (workers_.empty()) {
+        fn(0, n);
+        return;
+    }
+    const int nth = (int) workers_.size() + 1;
+    job_ = fn;
+    job_n_ = n;
+    job_static_ = true;
+    done_.store(0, std::memory_order_relaxed);
+    gen_.fetch_add(1, std::memory_order_seq_cst);
+    if (sleeping_.load(std::memory_order_seq_cst) > 0) gen_.notify_all();
+    const int b = 0, e = (int) ((int64_t) n / nth);
+    if (b < e) fn(b, e);
     while (done_.load(std::memory_order_acquire) < (int) workers_.size()) _mm_pause();
 }
 
@@ -520,6 +546,106 @@ void CpuMoe::run(const Layer & L, int n, const int32_t * ids, const float * w, i
             tpre = tg = tq = td = 0;
         }
     }
+}
+
+void CpuMoe::run_batch(const Layer & L, int T, const float * x, int n_exp, const BatchExpert * exps, const int32_t * toks,
+                       const float * wts, float * y) {
+    const int D = L.D, FF = L.FF;
+    if (n_exp <= 0 || T <= 0) {
+        if (T > 0) std::fill(y, y + (size_t) T * D, 0.0f);
+        return;
+    }
+    const int nth = threads();
+    xq_.resize((size_t) T * D);
+    xd_.resize((size_t) T * D / 32);
+    xb_.resize((size_t) T * D / 16);
+    xb32_.resize((size_t) T * D / 32);
+    xfs_.resize((size_t) T * D / 32);
+    xds_.resize((size_t) T * D / 16);
+    parallel_static(T, [&](int b, int e) {
+        for (int t = b; t < e; ++t)
+            quant_k(x + (size_t) t * D, D, xq_.data() + (size_t) t * D, xd_.data() + (size_t) t * D / 32,
+                    xb_.data() + (size_t) t * D / 16, xb32_.data() + (size_t) t * D / 32, xfs_.data() + (size_t) t * D / 32,
+                    xds_.data() + (size_t) t * D / 16);
+    });
+    std::vector<int> order(n_exp);
+    for (int i = 0; i < n_exp; ++i) order[i] = i;
+    std::sort(order.begin(), order.end(), [&](int a, int b) { return exps[a].cnt > exps[b].cnt; });
+
+    by_.resize((size_t) nth * T * D);
+    parallel_static(nth, [&](int tid, int) {
+        float * yt = by_.data() + (size_t) tid * T * D;
+        std::fill(yt, yt + (size_t) T * D, 0.0f);
+        alignas(32) float s_act[4 * 1024], s_ad[4 * 32], s_afs[4 * 32], s_ads[4 * 64];
+        alignas(32) int8_t s_aq[4 * 1024];
+        alignas(32) int16_t s_ab[4 * 64], s_ab32[4 * 32];
+        std::vector<float> v_act, v_ad, v_afs, v_ads;
+        std::vector<int8_t> v_aq;
+        std::vector<int16_t> v_ab, v_ab32;
+        float * act_p = s_act, * ad_p = s_ad, * afs_p = s_afs, * ads_p = s_ads;
+        int8_t * aq_p = s_aq;
+        int16_t * ab_p = s_ab, * ab32_p = s_ab32;
+        if (FF > 1024) {
+            v_act.resize((size_t) 4 * FF); act_p = v_act.data();
+            v_ad.resize((size_t) 4 * (FF / 32)); ad_p = v_ad.data();
+            v_afs.resize((size_t) 4 * (FF / 32)); afs_p = v_afs.data();
+            v_ads.resize((size_t) 4 * (FF / 16)); ads_p = v_ads.data();
+            v_aq.resize((size_t) 4 * FF); aq_p = v_aq.data();
+            v_ab.resize((size_t) 4 * (FF / 16)); ab_p = v_ab.data();
+            v_ab32.resize((size_t) 4 * (FF / 32)); ab32_p = v_ab32.data();
+        }
+        for (int blk = 0; blk * nth < n_exp; ++blk) {
+            const int oi = blk * nth + ((blk & 1) ? (nth - 1 - tid) : tid);
+            if (oi >= n_exp) break;
+            const BatchExpert & be = exps[order[oi]];
+            const uint8_t * gm = L.g + (size_t) be.expert * L.gs;
+            const uint8_t * um = L.u + (size_t) be.expert * L.us;
+            const uint8_t * dm = L.d + (size_t) be.expert * L.ds;
+            for (int b = 0; b < be.cnt; b += 4) {
+                const int nt = std::min(4, be.cnt - b);
+                int tidx[4] = {};
+                float tw[4] = {};
+                XK xk[4];
+                for (int k = 0; k < nt; ++k) {
+                    const int t = toks[be.off + b + k];
+                    tidx[k] = t;
+                    tw[k] = wts[be.off + b + k];
+                    xk[k] = {xq_.data() + (size_t) t * D, xd_.data() + (size_t) t * D / 32, xb_.data() + (size_t) t * D / 16,
+                             xb32_.data() + (size_t) t * D / 32, xfs_.data() + (size_t) t * D / 32, xds_.data() + (size_t) t * D / 16};
+                }
+                for (int r = 0; r < FF; ++r) {
+                    float gv[4] = {}, uv[4] = {};
+                    row_dot(L.gfmt, gm, FF, D, r, nt, xk, gv);
+                    row_dot(L.gfmt, um, FF, D, r, nt, xk, uv);
+                    for (int k = 0; k < nt; ++k) act_p[(size_t) k * FF + r] = (gv[k] / (1.0f + std::exp(-gv[k]))) * uv[k];
+                }
+                XK axk[4];
+                for (int k = 0; k < nt; ++k) {
+                    quant_k(act_p + (size_t) k * FF, FF, aq_p + (size_t) k * FF, ad_p + (size_t) k * (FF / 32),
+                            ab_p + (size_t) k * (FF / 16), ab32_p + (size_t) k * (FF / 32), afs_p + (size_t) k * (FF / 32),
+                            ads_p + (size_t) k * (FF / 16));
+                    axk[k] = {aq_p + (size_t) k * FF, ad_p + (size_t) k * (FF / 32), ab_p + (size_t) k * (FF / 16),
+                              ab32_p + (size_t) k * (FF / 32), afs_p + (size_t) k * (FF / 32), ads_p + (size_t) k * (FF / 16)};
+                }
+                for (int r = 0; r < D; ++r) {
+                    float dv[4] = {};
+                    row_dot(L.dfmt, dm, D, FF, r, nt, axk, dv);
+                    for (int k = 0; k < nt; ++k) yt[(size_t) tidx[k] * D + r] += tw[k] * dv[k];
+                }
+            }
+        }
+    });
+    parallel_static(T, [&](int b, int e) {
+        for (int t = b; t < e; ++t) {
+            float * dst = y + (size_t) t * D;
+            const float * src0 = by_.data() + (size_t) t * D;
+            std::copy(src0, src0 + D, dst);
+            for (int tid = 1; tid < nth; ++tid) {
+                const float * srct = by_.data() + ((size_t) tid * T + t) * D;
+                for (int i = 0; i < D; ++i) dst[i] += srct[i];
+            }
+        }
+    });
 }
 
 }  // namespace ink::qwen4
