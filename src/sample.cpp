@@ -2,7 +2,9 @@
 // and a speculative check that accepts a point-mass draft token d with probability p(d) and, at the first
 // rejection, samples from p with d removed (the exact residual, so speculation stays lossless); only token ids
 // reach the host. Gumbel-max with a counter-based hash: token = argmax(logit / T - log(-log u)).
+#ifndef INK_QWEN4_ONLY
 #include "fast.h"
+#endif
 #include "kernels.h"
 
 #include <cmath>
@@ -125,6 +127,7 @@ void sample_gumbel(sycl::queue & q, const float * logits, int V, int n, const in
 }
 float sample_rng_u(uint64_t seed, uint32_t row, uint32_t v) { return rng_u(seed, row, v); }
 
+#ifndef INK_QWEN4_ONLY
 void FastEngine::ensure_sampler() {
     if (smp_lse_) return;
     auto al = [&](size_t bytes) {
@@ -189,5 +192,6 @@ std::array<int, 2> FastEngine::verify_sample(const std::vector<int> & tokens, in
     vdone(t0, n);
     return {r[0], r[1]};
 }
+#endif
 
 }  // namespace ink

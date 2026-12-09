@@ -45,7 +45,12 @@ if(INK_AOT AND INK_AOT_TARGETS STREQUAL "lnl_m")
   # in prefill GEMMs (INK_GR=64, INK_XT=64 -> 4 work-groups/Xe-core)
   target_compile_definitions(inkcore PRIVATE INK_GUR=2 INK_GR=64 INK_XT=64)
 endif()
+set(INK_AOT_JOBS "" CACHE STRING "Parallel ocloc link jobs when INK_AOT=ON (e.g. 4 or 6; enables per_kernel split)")
 target_link_options(inkcore PUBLIC ${INK_SYCL_FLAGS})
+if(INK_AOT AND INK_AOT_JOBS AND INK_AOT_JOBS GREATER 1)
+  target_link_options(inkcore PUBLIC -fsycl-device-code-split=per_kernel -fsycl-max-parallel-link-jobs=${INK_AOT_JOBS})
+  message(STATUS "Parallel AOT link jobs: ${INK_AOT_JOBS} (per_kernel split)")
+endif()
 # int8 dot products as the packed SPIR-V instruction: sycl::ext::oneapi::dot_acc is byte-wise C++ that IGC
 # turns into dp4a plus 4 byte moves per operand (decode expert gate-up -13..27%, bit-identical results)
 option(INK_SPV_DOT "int8 dot products through SPV_KHR_integer_dot_product" ON)
@@ -92,8 +97,16 @@ endif()
 add_executable(ink-probe tools/probe.cpp)
 target_link_libraries(ink-probe PRIVATE inkcore)
 
-target_sources(inkcore PRIVATE src/qwen4.cpp src/qwen4_cpu.cpp src/engine.cpp src/fast.cpp src/prefill.cpp src/verify.cpp src/dspark.cpp src/dflash2.cpp src/sample.cpp src/cpu_experts.cpp src/tp_engine.cpp)
+option(INK_QWEN4_ONLY "Build only the Qwen4 engine (skips Inkling 2 Mini kernels for much faster AOT builds)" OFF)
+if(INK_QWEN4_ONLY)
+  target_compile_definitions(inkcore PUBLIC INK_QWEN4_ONLY)
+  target_sources(inkcore PRIVATE src/qwen4.cpp src/qwen4_cpu.cpp src/sample.cpp)
+  message(STATUS "Engine build: Qwen4 only (INK_QWEN4_ONLY=ON)")
+else()
+  target_sources(inkcore PRIVATE src/qwen4.cpp src/qwen4_cpu.cpp src/engine.cpp src/fast.cpp src/prefill.cpp src/verify.cpp src/dspark.cpp src/dflash2.cpp src/sample.cpp src/cpu_experts.cpp src/tp_engine.cpp)
+endif()
 
+if(NOT INK_QWEN4_ONLY)
 add_executable(test-forward tests/test_forward.cpp)
 target_link_libraries(test-forward PRIVATE inkcore)
 
@@ -123,12 +136,15 @@ if(INK_LLAMA_TESTS)
   set_target_properties(gguf-retype PROPERTIES BUILD_RPATH ${INK_LLAMA_LIBDIR})
 endif()
 
+endif()
+
 add_executable(bench-qwen4 tools/bench_qwen4.cpp)
 target_link_libraries(bench-qwen4 PRIVATE inkcore)
 
 add_executable(test-qwen4 tests/test_qwen4.cpp)
 target_link_libraries(test-qwen4 PRIVATE inkcore)
 
+if(NOT INK_QWEN4_ONLY)
 add_executable(test-tp tests/test_tp.cpp)
 target_link_libraries(test-tp PRIVATE inkcore)
 
@@ -161,9 +177,13 @@ target_link_libraries(bench-decode PRIVATE inkcore)
 add_executable(bench-prefill tools/bench_prefill.cpp)
 target_link_libraries(bench-prefill PRIVATE inkcore)
 
+endif()
+
 # C API for the serving layer
 add_library(inkling SHARED src/capi.cpp)
 target_link_libraries(inkling PRIVATE inkcore)
 
+if(NOT INK_QWEN4_ONLY)
 add_executable(prefill-logits tools/prefill_logits.cpp)
 target_link_libraries(prefill-logits PRIVATE inkcore)
+endif()

@@ -2,26 +2,30 @@
 // decode calls returning logits, and prompt-cache snapshots. Errors return a negative value; ink_error()
 // says why.
 #include "device.h"
+#ifndef INK_QWEN4_ONLY
 #include "dflash2.h"
 #include "dspark.h"
 #include "fast.h"
-#include "gguf_file.h"
 #include "model.h"
-#include "qwen4.h"
 #include "tp_engine.h"
+#endif
+#include "gguf_file.h"
+#include "qwen4.h"
 
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 
 namespace {
 
 struct Handle {
     std::unique_ptr<ink::GgufFile> file;
-    sycl::queue q;
+    std::optional<sycl::queue> q;
+#ifndef INK_QWEN4_ONLY
     std::unique_ptr<ink::Model> own_model;
     std::unique_ptr<ink::FastEngine> own_eng;
     // tensor parallel (ARCANGEL_TP=2, experimental): eng / model are the lead shard's, tp drives both shards
@@ -37,11 +41,13 @@ struct Handle {
     std::unique_ptr<ink::Dflash2Model> dflash2_model;
     std::unique_ptr<ink::Dflash2Engine> dflash2;
     std::map<int, ink::Dflash2Engine::Snapshot> dflash2_snaps;
+#endif
     // Qwen4 (GGUF architecture qwen4exp): its own model and engine (src/qwen4.h); eng stays null
     std::unique_ptr<ink::qwen4::Model> q4m;
     std::unique_ptr<ink::qwen4::Engine> q4;
 };
 
+#ifndef INK_QWEN4_ONLY
 int32_t argmax_of(const float * v, size_t n) {
     size_t b = 0;
     for (size_t i = 1; i < n; ++i)
@@ -62,6 +68,7 @@ struct CostTimer {
                      : n <= 4 ? ink::Dflash2Engine::CHECK4 : ink::Dflash2Engine::CHECK8, ms, pos);
     }
 };
+#endif
 
 thread_local std::string g_error;
 
@@ -86,11 +93,14 @@ void * ink_open(const char * path, int n_ctx, int prompt_chunk, int kv_bits) {
         h->file = std::make_unique<ink::GgufFile>(path);
         if (h->file->find("general.architecture") && h->file->get("general.architecture").s == "qwen4exp") {
             h->file.reset();  // the Qwen4 model maps both shards itself
-            h->q = ink::make_queue();
-            h->q4m = std::make_unique<ink::qwen4::Model>(h->q, path);
-            h->q4 = std::make_unique<ink::qwen4::Engine>(h->q, *h->q4m, n_ctx, prompt_chunk, kv_bits == 8 || kv_bits == 4 ? kv_bits : 16);
+            h->q.emplace(ink::make_queue());
+            h->q4m = std::make_unique<ink::qwen4::Model>(*h->q, path);
+            h->q4 = std::make_unique<ink::qwen4::Engine>(*h->q, *h->q4m, n_ctx, prompt_chunk, kv_bits == 8 || kv_bits == 4 ? kv_bits : 16);
             return h.release();
         }
+#ifdef INK_QWEN4_ONLY
+        throw std::runtime_error("built with INK_QWEN4_ONLY (only qwen4exp models are supported)");
+#else
         const char * tpe = getenv("ARCANGEL_TP");
         if (tpe && std::string(tpe) != "0" && std::string(tpe) != "1" && *tpe) {
             if (std::string(tpe) != "2") throw std::runtime_error("ARCANGEL_TP: only 2 cards are supported");
@@ -107,31 +117,32 @@ void * ink_open(const char * path, int n_ctx, int prompt_chunk, int kv_bits) {
                 devs = ink::tp_pick_devices();
             }
             h->tp = std::make_unique<ink::TpEngine>(*h->file, n_ctx, prompt_chunk, kv_bits, devs);
-            h->q = h->tp->lead_queue();
+            h->q.emplace(h->tp->lead_queue());
             h->model = &h->tp->lead_model();
             h->eng = &h->tp->lead();
             return h.release();
         }
-        h->q = ink::make_queue();
-        h->own_model = std::make_unique<ink::Model>(h->q, *h->file, true);
+        h->q.emplace(ink::make_queue());
+        h->own_model = std::make_unique<ink::Model>(*h->q, *h->file, true);
         if (prompt_chunk > 0) {
-            h->own_eng = std::make_unique<ink::FastEngine>(h->q, *h->own_model, n_ctx, true, prompt_chunk, kv_bits);
+            h->own_eng = std::make_unique<ink::FastEngine>(*h->q, *h->own_model, n_ctx, true, prompt_chunk, kv_bits);
         } else {
             // auto: the largest prompt chunk whose buffers fit the free VRAM (bigger chunks read the prompt faster)
             // auto: the prompt chunk whose memory plan reads prompts fastest within the free VRAM (FastEngine::plan_memory)
-            const std::vector<int> cs = ink::auto_prompt_chunks(h->q.get_device());
-            const uint64_t fr = ink::describe(h->q.get_device()).free_bytes;
+            const std::vector<int> cs = ink::auto_prompt_chunks(h->q->get_device());
+            const uint64_t fr = ink::describe(h->q->get_device()).free_bytes;
             int best = cs.back();
             double score = -1.0;
             for (int c : cs) {
                 const double sc = ink::FastEngine::prompt_score(ink::FastEngine::plan_memory(*h->own_model, n_ctx, c, kv_bits, fr), c);
                 if (sc > score) score = sc, best = c;
             }
-            h->own_eng = std::make_unique<ink::FastEngine>(h->q, *h->own_model, n_ctx, true, best, kv_bits);
+            h->own_eng = std::make_unique<ink::FastEngine>(*h->q, *h->own_model, n_ctx, true, best, kv_bits);
         }
         h->model = h->own_model.get();
         h->eng = h->own_eng.get();
         return h.release();
+#endif
     } catch (const std::exception & e) {
         g_error = e.what();
         return nullptr;
@@ -142,11 +153,19 @@ void ink_close(void * hp) { delete (Handle *) hp; }
 
 int ink_n_vocab(void * hp) {
     Handle * h = (Handle *) hp;
+#ifdef INK_QWEN4_ONLY
+    return h->q4->hp().n_vocab;
+#else
     return h->q4 ? h->q4->hp().n_vocab : h->eng->hp().n_vocab;
+#endif
 }
 int ink_chunk(void * hp) {
     Handle * h = (Handle *) hp;
+#ifdef INK_QWEN4_ONLY
+    return h->q4->batch_cap();
+#else
     return h->q4 ? h->q4->batch_cap() : h->eng->prefill_chunk();
+#endif
 }
 // 0: Inkling 2 Mini, 1: Qwen4 (qwen4exp)
 int ink_arch(void * hp) { return ((Handle *) hp)->q4 ? 1 : 0; }
@@ -161,11 +180,15 @@ int ink_mtp_draft(void * hp, int32_t token, int pos, int k, int32_t * out_toks) 
     });
 }
 // free device memory now (MiB), the whole card's (other processes included)
-int ink_free_mb(void * hp) { return (int) (ink::describe(((Handle *) hp)->q.get_device()).free_bytes >> 20); }
+int ink_free_mb(void * hp) { return (int) (ink::describe(((Handle *) hp)->q->get_device()).free_bytes >> 20); }
 // the most tokens a check runs on the fast path (longer ones go through the prompt path, far slower)
 int ink_max_check(void * hp) {
     Handle * h = (Handle *) hp;
+#ifdef INK_QWEN4_ONLY
+    return h && h->q4 ? h->q4->spec_max() : 0;
+#else
     return h && h->q4 ? h->q4->spec_max() : ink::FastEngine::VFAST;
+#endif
 }
 
 // Speculative decoding: run n tokens (<= 16) from pos0, logits after each of them into logits[n][vocab]; then
@@ -178,11 +201,15 @@ int ink_verify(void * hp, const int32_t * toks, int n, int pos0, float * logits)
             if (logits) std::memcpy(logits, l.data(), l.size() * sizeof(float));
             return 0;
         }
+#ifdef INK_QWEN4_ONLY
+        throw std::runtime_error("built with INK_QWEN4_ONLY");
+#else
         CostTimer ct{h->dflash2.get(), n, pos0};
         const std::vector<int> t(toks, toks + n);
         const auto & l = h->tp ? h->tp->verify(t, pos0) : h->eng->verify(t, pos0);
         if (logits) std::memcpy(logits, l.data(), l.size() * sizeof(float));
         return 0;
+#endif
     });
 }
 
@@ -194,22 +221,31 @@ int ink_verify_argmax(void * hp, const int32_t * toks, int n, int pos0, int32_t 
             if (out_toks) std::memcpy(out_toks, out.data(), out.size() * sizeof(int32_t));
             return 0;
         }
+#ifdef INK_QWEN4_ONLY
+        throw std::runtime_error("built with INK_QWEN4_ONLY");
+#else
         CostTimer ct{h->dflash2.get(), n, pos0};
         const std::vector<int> t(toks, toks + n);
         const auto out = h->tp ? h->tp->verify_argmax(t, pos0) : h->eng->verify_argmax(t, pos0);
         if (out_toks) std::memcpy(out_toks, out.data(), out.size() * sizeof(int32_t));
         return 0;
+#endif
     });
 }
 
 // Early-exit logits (n_pass loop passes) for the token at pos, state left unchanged; then call ink_step.
 int ink_draft(void * hp, int32_t token, int pos, int n_pass, float * logits) {
-    return guarded([&] {
+    return guarded([&]() -> int {
+#ifdef INK_QWEN4_ONLY
+        (void) hp; (void) token; (void) pos; (void) n_pass; (void) logits;
+        throw std::runtime_error("early-exit drafts are an Inkling feature (built with INK_QWEN4_ONLY)");
+#else
         if (((Handle *) hp)->tp) throw std::runtime_error("early-exit drafts are not supported with tensor parallel");
         if (((Handle *) hp)->q4) throw std::runtime_error("early-exit drafts are an Inkling feature");
         const auto & l = ((Handle *) hp)->eng->draft(token, pos, n_pass);
         if (logits) std::memcpy(logits, l.data(), l.size() * sizeof(float));
         return 0;
+#endif
     });
 }
 
@@ -220,20 +256,28 @@ int ink_commit(void * hp, int keep) {
             h->q4->commit(keep);
             return 0;
         }
+#ifdef INK_QWEN4_ONLY
+        throw std::runtime_error("built with INK_QWEN4_ONLY");
+#else
         if (h->tp) h->tp->commit(keep);
         else h->eng->commit(keep);
         return 0;
+#endif
     });
 }
 
 int ink_dspark_open(void * hp, const char * path) {
-    return guarded([&] {
+    return guarded([&]() -> int {
+#ifdef INK_QWEN4_ONLY
+        (void) hp; (void) path;
+        throw std::runtime_error("DSpark is an Inkling drafter (built with INK_QWEN4_ONLY)");
+#else
         auto * h = (Handle *) hp;
         if (h->q4) throw std::runtime_error("DSpark is an Inkling drafter (Qwen4 drafts with its MTP block)");
         if (h->tp) throw std::runtime_error("DSpark is not supported with tensor parallel (copy drafting and DFlash2 are)");
         h->dspark_file = std::make_unique<ink::GgufFile>(path);
-        h->dspark_model = std::make_unique<ink::DsparkModel>(h->q, *h->dspark_file, *h->model);
-        h->dspark = std::make_unique<ink::DsparkEngine>(h->q, *h->model, *h->dspark_model,
+        h->dspark_model = std::make_unique<ink::DsparkModel>(*h->q, *h->dspark_file, *h->model);
+        h->dspark = std::make_unique<ink::DsparkEngine>(*h->q, *h->model, *h->dspark_model,
                                                         h->eng->n_ctx(), h->eng->kv_bits());
         h->eng->enable_taps([d = h->dspark.get()](const float * feats, int cap, int n, int pos0, int) {
             d->inject(feats, cap, n, pos0);
@@ -241,38 +285,59 @@ int ink_dspark_open(void * hp, const char * path) {
         for (const auto & [id, snap] : h->snaps)
             if (snap.pos == 0) h->dspark->save(h->dspark_snaps[id], 0);
         return 0;
+#endif
     });
 }
 
 int ink_dspark_inject(void * hp, int n, int pos0) {
     return guarded([&] {
+#ifdef INK_QWEN4_ONLY
+        (void) hp; (void) n; (void) pos0;
+        return 0;
+#else
         auto * h = (Handle *) hp;
         if (h->dspark) h->dspark->inject(h->eng->tap_feats(), h->eng->tap_cap(), n, pos0);
         return 0;
+#endif
     });
 }
 
 int ink_dspark_draft_greedy(void * hp, int32_t last_tok, int pos0, int k, int32_t * out_toks) {
-    return guarded([&] {
+    return guarded([&]() -> int {
+#ifdef INK_QWEN4_ONLY
+        (void) hp; (void) last_tok; (void) pos0; (void) k; (void) out_toks;
+        throw std::runtime_error("built with INK_QWEN4_ONLY");
+#else
         auto * h = (Handle *) hp;
         h->dspark->draft_greedy(last_tok, pos0, k, out_toks);
         return 0;
+#endif
     });
 }
 
 int ink_dspark_backbone(void * hp, int32_t last_tok, int pos0, int k) {
-    return guarded([&] {
+    return guarded([&]() -> int {
+#ifdef INK_QWEN4_ONLY
+        (void) hp; (void) last_tok; (void) pos0; (void) k;
+        throw std::runtime_error("built with INK_QWEN4_ONLY");
+#else
         auto * h = (Handle *) hp;
         h->dspark->draft_backbone(last_tok, pos0, k);
         return 0;
+#endif
     });
 }
 
 int ink_dspark_markov_step(void * hp, int slot, int32_t prev_tok, float * out_logits) {
-    return guarded([&] {
+    return guarded([&]() -> int {
+#ifdef INK_QWEN4_ONLY
+        (void) hp; (void) slot; (void) prev_tok; (void) out_logits;
+        throw std::runtime_error("built with INK_QWEN4_ONLY");
+#else
         auto * h = (Handle *) hp;
         h->dspark->draft_markov_step(slot, prev_tok, out_logits);
         return 0;
+#endif
     });
 }
 
@@ -284,10 +349,14 @@ int ink_prefill(void * hp, const int32_t * toks, int n, int pos0, float * logits
             if (logits) std::memcpy(logits, l.data(), (size_t) h->q4->hp().n_vocab * sizeof(float));
             return 0;
         }
+#ifdef INK_QWEN4_ONLY
+        throw std::runtime_error("built with INK_QWEN4_ONLY");
+#else
         const std::vector<int> t(toks, toks + n);
         const auto & l = h->tp ? h->tp->prefill(t, pos0) : h->eng->prefill(t, pos0);
         if (logits) std::memcpy(logits, l.data(), l.size() * sizeof(float));
         return 0;
+#endif
     });
 }
 
@@ -299,10 +368,14 @@ int ink_step(void * hp, int32_t tok, int pos, float * logits) {
             if (logits) std::memcpy(logits, l.data(), l.size() * sizeof(float));
             return 0;
         }
+#ifdef INK_QWEN4_ONLY
+        throw std::runtime_error("built with INK_QWEN4_ONLY");
+#else
         CostTimer ct{h->dflash2.get(), 1, pos};
         const auto & l = h->tp ? h->tp->step(tok, pos) : h->eng->step(tok, pos);
         if (logits) std::memcpy(logits, l.data(), l.size() * sizeof(float));
         return 0;
+#endif
     });
 }
 
@@ -310,8 +383,12 @@ int ink_step_argmax(void * hp, int32_t tok, int pos) {
     return guarded([&] {
         auto * h = (Handle *) hp;
         if (h->q4) return (int) h->q4->step_argmax(tok, pos);
+#ifdef INK_QWEN4_ONLY
+        throw std::runtime_error("built with INK_QWEN4_ONLY");
+#else
         CostTimer ct{h->dflash2.get(), 1, pos};
         return h->tp ? h->tp->step_argmax(tok, pos) : h->eng->step_argmax(tok, pos);
+#endif
     });
 }
 
@@ -321,8 +398,12 @@ int ink_step_sample(void * hp, int32_t tok, int pos, float temp, uint64_t seed) 
     return guarded([&] {
         auto * h = (Handle *) hp;
         if (h->q4) return (int) h->q4->step_sample(tok, pos, temp, seed);
+#ifdef INK_QWEN4_ONLY
+        throw std::runtime_error("built with INK_QWEN4_ONLY");
+#else
         CostTimer ct{h->dflash2.get(), 1, pos};
         return h->tp ? h->tp->step_sample(tok, pos, temp, seed) : h->eng->step_sample(tok, pos, temp, seed);
+#endif
     });
 }
 
@@ -334,23 +415,32 @@ int ink_verify_sample(void * hp, const int32_t * toks, int n, int pos0, float te
             *next = r[1];
             return r[0];
         }
+#ifdef INK_QWEN4_ONLY
+        throw std::runtime_error("built with INK_QWEN4_ONLY");
+#else
         CostTimer ct{h->dflash2.get(), n, pos0};
         const std::vector<int> t(toks, toks + n);
         const auto r = h->tp ? h->tp->verify_sample(t, pos0, temp, seed) : h->eng->verify_sample(t, pos0, temp, seed);
         *next = r[1];
         return r[0];
+#endif
     });
 }
 
+
 // DFlash2 drafter (a folder with config.json + model.safetensors). Mutually exclusive with DSpark (one tap consumer).
 int ink_dflash2_open(void * hp, const char * dir) {
-    return guarded([&] {
+    return guarded([&]() -> int {
+#ifdef INK_QWEN4_ONLY
+        (void) hp; (void) dir;
+        throw std::runtime_error("DFlash2 is an Inkling drafter (built with INK_QWEN4_ONLY)");
+#else
         auto * h = (Handle *) hp;
         if (h->q4) throw std::runtime_error("DFlash2 is an Inkling drafter (Qwen4 drafts with its MTP block)");
         if (h->dspark) throw std::runtime_error("DFlash2 and DSpark cannot both be open");
         try {
-            h->dflash2_model = std::make_unique<ink::Dflash2Model>(h->q, dir, *h->model);
-            h->dflash2 = std::make_unique<ink::Dflash2Engine>(h->q, *h->model, *h->dflash2_model);
+            h->dflash2_model = std::make_unique<ink::Dflash2Model>(*h->q, dir, *h->model);
+            h->dflash2 = std::make_unique<ink::Dflash2Engine>(*h->q, *h->model, *h->dflash2_model);
         } catch (...) {  // leave the engine as it was (no drafter), e.g. when it does not fit in VRAM
             h->dflash2.reset();
             h->dflash2_model.reset();
@@ -363,18 +453,24 @@ int ink_dflash2_open(void * hp, const char * dir) {
         for (const auto & [id, snap] : h->snaps)
             if (snap.pos == 0) h->dflash2->save(h->dflash2_snaps[id], 0);
         return (int) (h->dflash2_model->weight_bytes >> 20);
+#endif
     });
 }
 
 // the drafter's context: the target taps of the n tokens just committed at pos0.. (after ink_step / ink_commit)
 int ink_dflash2_inject(void * hp, int n, int pos0) {
     return guarded([&] {
+#ifdef INK_QWEN4_ONLY
+        (void) hp; (void) n; (void) pos0;
+        return 0;
+#else
         auto * h = (Handle *) hp;
         if (h->dflash2) {
             h->dflash2->note_kept(n - 1);  // n = accepted + 1 after a check of its draft
             h->dflash2->inject(h->eng->tap_feats(), h->eng->tap_cap(), n, pos0);
         }
         return 0;
+#endif
     });
 }
 
@@ -383,13 +479,18 @@ int ink_dflash2_inject(void * hp, int n, int pos0) {
 // recent: the tokens at pos - n_recent .. pos - 1 (lets the engine reuse the rest of its previous draft).
 int ink_dflash2_draft(void * hp, int32_t last_tok, int pos, int max_k, const int32_t * recent, int n_recent, int32_t * out_toks,
                       float * out_conf) {
-    return guarded([&] {
+    return guarded([&]() -> int {
+#ifdef INK_QWEN4_ONLY
+        (void) hp; (void) last_tok; (void) pos; (void) max_k; (void) recent; (void) n_recent; (void) out_toks; (void) out_conf;
+        throw std::runtime_error("built with INK_QWEN4_ONLY");
+#else
         auto * h = (Handle *) hp;
         const int avail = h->dflash2->next_draft(last_tok, pos, recent, n_recent, out_toks);
         if (out_conf) std::memcpy(out_conf, h->dflash2->last_conf(), 7 * sizeof(float));
         const int k = avail > 0 ? h->dflash2->pick(std::min(max_k, avail), pos) : 0;
         if (avail > 0) h->dflash2->note_pick(k);
         return k;
+#endif
     });
 }
 
@@ -401,6 +502,9 @@ int ink_save(void * hp, int id, int pos) {
             h->q4->save(id);
             return 0;
         }
+#ifdef INK_QWEN4_ONLY
+        throw std::runtime_error("built with INK_QWEN4_ONLY");
+#else
         if (h->tp) {
             ink::TpEngine::Snapshot s;
             h->tp->save(s, pos);
@@ -412,6 +516,7 @@ int ink_save(void * hp, int id, int pos) {
         if (h->dspark) h->dspark->save(h->dspark_snaps[id], pos);
         if (h->dflash2) h->dflash2->save(h->dflash2_snaps[id], pos);
         return 0;
+#endif
     });
 }
 
@@ -420,6 +525,9 @@ int ink_restore(void * hp, int id) {
     return guarded([&] {
         auto * h = (Handle *) hp;
         if (h->q4) return h->q4->restore(id);
+#ifdef INK_QWEN4_ONLY
+        throw std::runtime_error("built with INK_QWEN4_ONLY");
+#else
         auto it = h->snaps.find(id);
         if (it == h->snaps.end() || it->second.pos < 0) return -1;
         if (h->tp) {
@@ -447,14 +555,19 @@ int ink_restore(void * hp, int id) {
             if (dit != h->dflash2_snaps.end() && dit->second.pos >= 0) h->dflash2->restore(dit->second);
         }
         return it->second.pos;
+#endif
     });
 }
 
 // dst = snapshot src plus the full-attention KV up to src's position (the whole conversation at that point)
 int ink_stash(void * hp, int src, int dst) {
-    return guarded([&] {
+    return guarded([&]() -> int {
         auto * h = (Handle *) hp;
         if (h->q4) throw std::runtime_error("qwen4: stashing conversations is not implemented");
+#ifdef INK_QWEN4_ONLY
+        (void) src; (void) dst;
+        throw std::runtime_error("built with INK_QWEN4_ONLY");
+#else
         auto it = h->snaps.find(src);
         if (it == h->snaps.end() || it->second.pos < 0) return -1;
         if (h->tp) {
@@ -490,6 +603,7 @@ int ink_stash(void * hp, int src, int dst) {
             if (dit != h->dflash2_snaps.end() && dit->second.pos >= 0) h->dflash2_snaps[dst] = dit->second;  // rings only
         }
         return 0;
+#endif
     });
 }
 
@@ -500,11 +614,15 @@ int ink_drop(void * hp, int id) {
             h->q4->drop(id);
             return 0;
         }
+#ifdef INK_QWEN4_ONLY
+        throw std::runtime_error("built with INK_QWEN4_ONLY");
+#else
         h->snaps.erase(id);
         h->snaps1.erase(id);
         h->dspark_snaps.erase(id);
         h->dflash2_snaps.erase(id);
         return 0;
+#endif
     });
 }
 
