@@ -5,10 +5,15 @@
 #include <dlfcn.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <vector>
+#ifdef __linux__
+#include <unistd.h>
+#endif
 
 // the two Level Zero calls the engine makes directly, looked up at run time in the loader the SYCL runtime already
 // uses (linking -lze_loader needs the unversioned libze_loader.so, which runtime-only installs such as the Docker
@@ -29,11 +34,29 @@ static void * ze_sym(const char * name) {
     return lib ? dlsym(lib, name) : nullptr;
 }
 
+#ifdef INK_XE_HPG
+static bool intel_gpu_uses_xe() {
+#ifdef __linux__
+    for (int i = 128; i <= 135; ++i) {
+        char path[64], target[256];
+        std::snprintf(path, sizeof(path), "/sys/class/drm/renderD%d/device/driver", i);
+        ssize_t n = readlink(path, target, sizeof(target) - 1);
+        if (n <= 0) continue;
+        target[n] = '\0';
+        const char * base = std::strrchr(target, '/');
+        base = base ? base + 1 : target;
+        if (std::strcmp(base, "xe") == 0) return true;
+    }
+#endif
+    return false;
+}
+#endif
+
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((constructor)) static void ink_init_l0_env() {
     setenv("ZES_ENABLE_SYSMAN", "1", 0);
 #ifdef INK_XE_HPG
-    setenv("UR_L0_USE_IMMEDIATE_COMMANDLISTS", "0", 0);
+    if (!intel_gpu_uses_xe()) setenv("UR_L0_USE_IMMEDIATE_COMMANDLISTS", "0", 0);
 #endif
 }
 #endif
@@ -64,8 +87,8 @@ std::vector<sycl::device> level_zero_gpus() {
     setenv("ZES_ENABLE_SYSMAN", "1", 0);
 #ifdef INK_XE_HPG
     // oneAPI 2026 UR Level Zero immediate command lists cause 10-12s stalls on multi-queue barriers & non-graph
-    // calls on Alchemist/i915; regular command lists restore full prompt/draft speed while keeping 56 tok/s graph decode.
-    setenv("UR_L0_USE_IMMEDIATE_COMMANDLISTS", "0", 0);
+    // calls on Alchemist/i915; xe supports immediate command lists without stalls, so only disable on i915.
+    if (!intel_gpu_uses_xe()) setenv("UR_L0_USE_IMMEDIATE_COMMANDLISTS", "0", 0);
 #endif
     std::vector<sycl::device> gpus;
     for (const auto & dev : sycl::device::get_devices(sycl::info::device_type::gpu))
