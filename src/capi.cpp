@@ -427,6 +427,43 @@ int ink_verify_sample(void * hp, const int32_t * toks, int n, int pos0, float te
     });
 }
 
+// GPU sampling with top-p / top-k (0 <= top_k <= 512, 0 < top_p <= 1; Qwen4 engine)
+int ink_step_sample_ex(void * hp, int32_t tok, int pos, float temp, float top_p, int top_k, uint64_t seed) {
+    return guarded([&] {
+        auto * h = (Handle *) hp;
+        if (h->q4) return (int) h->q4->step_sample(tok, pos, temp, seed, top_p, top_k);
+        if (top_k > 0 || (top_p > 0.0f && top_p < 1.0f))
+            throw std::runtime_error("top_p/top_k GPU sampling is only implemented for qwen4exp");
+#ifdef INK_QWEN4_ONLY
+        throw std::runtime_error("built with INK_QWEN4_ONLY");
+#else
+        CostTimer ct{h->dflash2.get(), 1, pos};
+        return h->tp ? h->tp->step_sample(tok, pos, temp, seed) : h->eng->step_sample(tok, pos, temp, seed);
+#endif
+    });
+}
+
+int ink_verify_sample_ex(void * hp, const int32_t * toks, int n, int pos0, float temp, float top_p, int top_k, uint64_t seed, int32_t * next) {
+    return guarded([&] {
+        auto * h = (Handle *) hp;
+        if (h->q4) {
+            const auto r = h->q4->verify_sample(std::vector<int32_t>(toks, toks + n), pos0, temp, seed, top_p, top_k);
+            *next = r[1];
+            return r[0];
+        }
+        if (top_k > 0 || (top_p > 0.0f && top_p < 1.0f))
+            throw std::runtime_error("top_p/top_k GPU sampling is only implemented for qwen4exp");
+#ifdef INK_QWEN4_ONLY
+        throw std::runtime_error("built with INK_QWEN4_ONLY");
+#else
+        CostTimer ct{h->dflash2.get(), n, pos0};
+        const std::vector<int> t(toks, toks + n);
+        const auto r = h->tp ? h->tp->verify_sample(t, pos0, temp, seed) : h->eng->verify_sample(t, pos0, temp, seed);
+        *next = r[1];
+        return r[0];
+#endif
+    });
+}
 
 // DFlash2 drafter (a folder with config.json + model.safetensors). Mutually exclusive with DSpark (one tap consumer).
 int ink_dflash2_open(void * hp, const char * dir) {

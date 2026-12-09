@@ -3000,10 +3000,12 @@ void Engine::ensure_sampler() {
     smp_io_ = (int32_t *) al(4 * sizeof(int32_t));  // [0] row, [1] token
 }
 
-int32_t Engine::step_sample(int32_t tok, int pos, float temp, uint64_t seed) {
+int32_t Engine::step_sample(int32_t tok, int pos, float temp, uint64_t seed, float top_p, int top_k) {
     static const bool fast = fused_on();
     const int V = m_.hp.n_vocab;
+    const bool use_ex = top_k > 0 || (top_p > 0.0f && top_p < 1.0f);
     if (!fast || hook) {  // the host: the same Gumbel-max sample
+        if (use_ex) throw std::runtime_error("qwen4: top_k/top_p GPU sampling requires fused path");
         const auto & l = step(tok, pos);
         float bv = -INFINITY;
         int bi = 0;
@@ -3023,19 +3025,25 @@ int32_t Engine::step_sample(int32_t tok, int pos, float temp, uint64_t seed) {
         refresh_cache(false);
         since_refresh_ = 0;
     }
-    q_.fill(smp_io_, (int32_t) 0, 1);
-    sample_gumbel(q_, f_logits_, V, 1, nullptr, smp_io_, 1.0f / temp, seed, smp_tv_, smp_ti_, smp_io_ + 1);
+    if (use_ex) {
+        sample_topk_topp(q_, f_logits_, V, 1, nullptr, 1.0f / temp, top_p, top_k, seed, smp_io_);
+    } else {
+        q_.fill(smp_io_, (int32_t) 0, 1);
+        sample_gumbel(q_, f_logits_, V, 1, nullptr, smp_io_, 1.0f / temp, seed, smp_tv_, smp_ti_, smp_io_ + 1);
+    }
     int32_t t = 0;
     q_.memcpy(&t, smp_io_ + 1, sizeof(int32_t)).wait();
     return t;
 }
 
-std::array<int, 2> Engine::verify_sample(const std::vector<int32_t> & toks, int pos0, float temp, uint64_t seed) {
+std::array<int, 2> Engine::verify_sample(const std::vector<int32_t> & toks, int pos0, float temp, uint64_t seed, float top_p, int top_k) {
     static const bool fast = fused_on() && !getenv("Q4_OLD_VERIFY");
     const int n = (int) toks.size();
     const int V = m_.hp.n_vocab;
     const float inv_t = 1.0f / temp;
+    const bool use_ex = top_k > 0 || (top_p > 0.0f && top_p < 1.0f);
     if (!(fast && !hook && n <= FT)) {  // the host: the same rule on the copied logits
+        if (use_ex) throw std::runtime_error("qwen4: top_k/top_p GPU sampling requires fused path");
         const auto & vl = verify(toks, pos0);
         auto lse = [&](int r) {
             const float * l = vl.data() + (size_t) r * V;
@@ -3069,9 +3077,13 @@ std::array<int, 2> Engine::verify_sample(const std::vector<int32_t> & toks, int 
         throw;
     }
     verify_logits_ = true;
-    sample_lse(q_, f_logits_, V, n, inv_t, smp_lse_);
-    sample_accept(q_, f_logits_, V, n, f_tok_, smp_lse_, inv_t, seed, smp_io_);
-    sample_gumbel(q_, f_logits_, V, n, f_tok_, smp_io_, inv_t, seed, smp_tv_, smp_ti_, smp_io_ + 1);
+    if (use_ex) {
+        sample_topk_topp(q_, f_logits_, V, n, f_tok_, inv_t, top_p, top_k, seed, smp_io_);
+    } else {
+        sample_lse(q_, f_logits_, V, n, inv_t, smp_lse_);
+        sample_accept(q_, f_logits_, V, n, f_tok_, smp_lse_, inv_t, seed, smp_io_);
+        sample_gumbel(q_, f_logits_, V, n, f_tok_, smp_io_, inv_t, seed, smp_tv_, smp_ti_, smp_io_ + 1);
+    }
     int32_t r[2];
     q_.memcpy(r, smp_io_, sizeof(r)).wait();
     return {r[0], r[1]};

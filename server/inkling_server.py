@@ -92,7 +92,11 @@ class Engine:
         if hasattr(L, "ink_step_sample"):
             L.ink_step_sample.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.c_int, ctypes.c_float, ctypes.c_uint64]
             L.ink_verify_sample.argtypes = [ctypes.c_void_p, i32p, ctypes.c_int, ctypes.c_int, ctypes.c_float, ctypes.c_uint64, i32p]
+        if hasattr(L, "ink_step_sample_ex"):
+            L.ink_step_sample_ex.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.c_int, ctypes.c_float, ctypes.c_float, ctypes.c_int, ctypes.c_uint64]
+            L.ink_verify_sample_ex.argtypes = [ctypes.c_void_p, i32p, ctypes.c_int, ctypes.c_int, ctypes.c_float, ctypes.c_float, ctypes.c_int, ctypes.c_uint64, i32p]
         self.gpu_sample = hasattr(L, "ink_step_sample") and os.environ.get("ARCANGEL_GPU_SAMPLE", "1") != "0"
+        self.gpu_sample_ex = hasattr(L, "ink_step_sample_ex") and os.environ.get("ARCANGEL_GPU_SAMPLE", "1") != "0"
         if hasattr(L, "ink_dflash2_open"):
             L.ink_dflash2_open.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
             L.ink_dflash2_inject.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
@@ -208,6 +212,16 @@ class Engine:
         arr = (ctypes.c_int32 * len(toks))(*toks)
         nxt = ctypes.c_int32(0)
         a = self.check(self.lib.ink_verify_sample(self.h, arr, len(toks), pos0, temp, seed, ctypes.byref(nxt)))
+        return a, int(nxt.value)
+
+    def step_sample_ex(self, tok, pos, temp, top_p, top_k, seed):
+        return self.check(self.lib.ink_step_sample_ex(self.h, tok, pos, temp, top_p, top_k, seed))
+
+    def verify_sample_ex(self, toks, pos0, temp, top_p, top_k, seed):
+        """Check toks[1:] as drafts with top-p/top-k GPU sampling: (accepted count, next token)."""
+        arr = (ctypes.c_int32 * len(toks))(*toks)
+        nxt = ctypes.c_int32(0)
+        a = self.check(self.lib.ink_verify_sample_ex(self.h, arr, len(toks), pos0, temp, top_p, top_k, seed, ctypes.byref(nxt)))
         return a, int(nxt.value)
 
     def dflash2_draft(self, last_tok, pos, max_k):
@@ -900,8 +914,9 @@ class Server:
         n_gen, finish = 0, "length"
         gen = []
         next_tok = sample(self.eng.logits, temp, top_p, top_k, rng)
-        # sampling on the GPU (temperature only): only token ids cross to the host
+        # sampling on the GPU (temperature only, or exact top_k/top_p on Qwen4): only token ids cross to the host
         gpu = temp > 0 and not (0 < top_p < 1) and top_k <= 0 and getattr(self.eng, "gpu_sample", False) and not spec_dspark
+        gpu_ex = self.qwen4 and temp > 0 and getattr(self.eng, "gpu_sample_ex", False) and not spec_dspark and top_k <= 512 and (0 < top_p < 1 or top_k > 0)
         _prof = {"copy": 0.0, "mtp": 0.0, "verify": 0.0, "commit": 0.0}
         while n_gen < max_new:
             t = next_tok
@@ -958,6 +973,8 @@ class Server:
             if not draft:
                 if temp <= 0:
                     next_tok = self.eng.step_argmax(t, pos)
+                elif gpu_ex:
+                    next_tok = self.eng.step_sample_ex(t, pos, temp, top_p, top_k, int(rng.integers(1 << 63)))
                 elif gpu:
                     next_tok = self.eng.step_sample(t, pos, temp, int(rng.integers(1 << 63)))
                 else:
@@ -973,6 +990,10 @@ class Server:
                     pred = self.eng.verify_argmax(batch, pos)
                     _prof["verify"] += time.perf_counter() - _p2
                     a, next_tok = verify_accept_greedy(draft, pred)
+                elif gpu_ex:
+                    _p2 = time.perf_counter()
+                    a, next_tok = self.eng.verify_sample_ex(batch, pos, temp, top_p, top_k, int(rng.integers(1 << 63)))
+                    _prof["verify"] += time.perf_counter() - _p2
                 elif gpu:
                     _p2 = time.perf_counter()
                     a, next_tok = self.eng.verify_sample(batch, pos, temp, int(rng.integers(1 << 63)))

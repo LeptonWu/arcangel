@@ -113,6 +113,175 @@ void k_gumbel(sycl::queue & q, const float * logits, int V, int n, const int32_t
     });
 }
 
+inline uint32_t flt_key(float x) {
+    const uint32_t u = sycl::bit_cast<uint32_t>(x);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+// Exact top-k / top-p GPU sampling (0 <= top_k <= 512, 0 < top_p <= 1) across rows [0, n).
+void k_topk_topp(sycl::queue & q, const float * logits, int V, int n, const int32_t * toks, float inv_t, float top_p, int top_k,
+                 uint64_t seed, int32_t * io_out) {
+    constexpr int W = 512;
+    q.submit([&](sycl::handler & cgh) {
+        sycl::local_accessor<float, 1> cand_v(W, cgh);
+        sycl::local_accessor<int32_t, 1> cand_i(W, cgh);
+        sycl::local_accessor<int32_t, 1> ctr(4, cgh);
+        cgh.parallel_for(sycl::nd_range<1>(W, W), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            const auto grp = it.get_group();
+            const int tid = (int) it.get_local_id(0);
+            sycl::atomic_ref<int32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group, sycl::access::address_space::local_space> a0(ctr[0]), a1(ctr[1]);
+            for (int r = 0; r < n; ++r) {
+                const float * l = logits + (size_t) r * V;
+                float lm = -INFINITY;
+                for (int i = tid; i < V; i += W) lm = sycl::fmax(lm, l[i]);
+                const float M = sycl::reduce_over_group(grp, lm, sycl::maximum<float>());
+                const int K = (top_k > 0 && top_k < W) ? top_k : W;
+                const float cut = M - 16.0f / inv_t;
+                int lcnt = 0;
+                for (int i = tid; i < V; i += W) lcnt += (l[i] >= cut) ? 1 : 0;
+                const int total_cnt = sycl::reduce_over_group(grp, lcnt, sycl::plus<int>());
+                int ncand = 0;
+                if (total_cnt <= W && total_cnt >= (top_k > 0 ? K : 1)) {
+                    if (tid == 0) ctr[0] = 0;
+                    sycl::group_barrier(grp);
+                    for (int i = tid; i < V; i += W) {
+                        const float v = l[i];
+                        if (v >= cut) {
+                            const int slot = a0.fetch_add(1);
+                            cand_v[slot] = v;
+                            cand_i[slot] = i;
+                        }
+                    }
+                    sycl::group_barrier(grp);
+                    ncand = ctr[0];
+                } else {
+                    uint32_t lo = 0u, hi = flt_key(M);
+                    while (lo < hi) {
+                        const uint32_t mid = lo + (hi - lo + 1u) / 2u;
+                        int c = 0;
+                        for (int i = tid; i < V; i += W) c += (flt_key(l[i]) >= mid) ? 1 : 0;
+                        c = sycl::reduce_over_group(grp, c, sycl::plus<int>());
+                        if (c >= K) lo = mid;
+                        else hi = mid - 1u;
+                    }
+                    const uint32_t thr = lo;
+                    int lgt = 0;
+                    for (int i = tid; i < V; i += W) lgt += (flt_key(l[i]) > thr) ? 1 : 0;
+                    const int gt = sycl::reduce_over_group(grp, lgt, sycl::plus<int>());
+                    if (tid == 0) {
+                        ctr[0] = 0;
+                        ctr[1] = 0;
+                    }
+                    sycl::group_barrier(grp);
+                    for (int i = tid; i < V; i += W) {
+                        const float v = l[i];
+                        const uint32_t fk = flt_key(v);
+                        if (fk > thr || (fk == thr && a1.fetch_add(1) < K - gt)) {
+                            const int slot = a0.fetch_add(1);
+                            cand_v[slot] = v;
+                            cand_i[slot] = i;
+                        }
+                    }
+                    sycl::group_barrier(grp);
+                    ncand = ctr[0];
+                }
+                if (tid >= ncand) {
+                    cand_v[tid] = -INFINITY;
+                    cand_i[tid] = -1;
+                }
+                sycl::group_barrier(grp);
+                for (int k = 2; k <= W; k <<= 1) {
+                    for (int j = k >> 1; j > 0; j >>= 1) {
+                        const int ixj = tid ^ j;
+                        if (ixj > tid) {
+                            const float va = cand_v[tid], vb = cand_v[ixj];
+                            const int32_t ia = cand_i[tid], ib = cand_i[ixj];
+                            const bool a_lt_b = (va < vb) || (va == vb && ia > ib);
+                            const bool desc = (tid & k) == 0;
+                            if (desc ? a_lt_b : !a_lt_b) {
+                                cand_v[tid] = vb;
+                                cand_i[tid] = ib;
+                                cand_v[ixj] = va;
+                                cand_i[ixj] = ia;
+                            }
+                        }
+                        sycl::group_barrier(grp);
+                    }
+                }
+                if (tid == 0) {
+                    ctr[2] = 0;
+                    int keep = (top_k > 0 && top_k < ncand) ? top_k : ncand;
+                    if (keep < 1) keep = 1;
+                    const float v0 = cand_v[0];
+                    float su = 0.0f;
+                    for (int j = 0; j < keep; ++j) {
+                        const float w = sycl::exp((cand_v[j] - v0) * inv_t);
+                        cand_v[j] = w;
+                        su += w;
+                    }
+                    const float inv_su = su > 0.0f ? 1.0f / su : 0.0f;
+                    for (int j = 0; j < keep; ++j) cand_v[j] *= inv_su;
+                    if (top_p > 0.0f && top_p < 1.0f) {
+                        float cum = 0.0f;
+                        int pk = keep;
+                        for (int j = 0; j < keep; ++j) {
+                            cum += cand_v[j];
+                            if (cum >= top_p) {
+                                pk = j + 1;
+                                break;
+                            }
+                        }
+                        keep = pk;
+                        const float inv_cum = cum > 0.0f ? 1.0f / cum : 0.0f;
+                        for (int j = 0; j < keep; ++j) cand_v[j] *= inv_cum;
+                    }
+                    auto sample_cand = [&](float u) {
+                        float acc = 0.0f;
+                        int32_t res = cand_i[0];
+                        for (int j = 0; j < keep; ++j) {
+                            if (cand_v[j] > 0.0f) res = cand_i[j];
+                            acc += cand_v[j];
+                            if (acc >= u) return cand_i[j];
+                        }
+                        return res;
+                    };
+                    if (r + 1 < n) {
+                        const int32_t d = toks[r + 1];
+                        int dpos = -1;
+                        for (int j = 0; j < keep; ++j) {
+                            if (cand_i[j] == d) {
+                                dpos = j;
+                                break;
+                            }
+                        }
+                        const float pd = dpos >= 0 ? cand_v[dpos] : 0.0f;
+                        if (!(rng_u(seed, (uint32_t) r, 0xFFFFFFFFu) < pd)) {
+                            if (dpos >= 0) cand_v[dpos] = 0.0f;
+                            float rem = 0.0f;
+                            for (int j = 0; j < keep; ++j) rem += cand_v[j];
+                            int32_t sampled = cand_i[0];
+                            if (rem > 0.0f) {
+                                const float inv_rem = 1.0f / rem;
+                                for (int j = 0; j < keep; ++j) cand_v[j] *= inv_rem;
+                                sampled = sample_cand(rng_u(seed, (uint32_t) r, 0xFFFFFFFEu));
+                            }
+                            io_out[0] = r;
+                            io_out[1] = sampled;
+                            ctr[2] = 1;
+                        }
+                    } else {
+                        io_out[0] = n - 1;
+                        io_out[1] = sample_cand(rng_u(seed, (uint32_t) r, 0xFFFFFFFEu));
+                        ctr[2] = 1;
+                    }
+                }
+                sycl::group_barrier(grp);
+                if (ctr[2]) break;
+            }
+        });
+    });
+}
+
 }  // namespace
 
 // for the Qwen4 engine (sample.h)
@@ -124,6 +293,10 @@ void sample_accept(sycl::queue & q, const float * logits, int V, int n, const in
 void sample_gumbel(sycl::queue & q, const float * logits, int V, int n, const int32_t * toks, const int32_t * rowp, float inv_t, uint64_t seed,
                    float * tmp_v, int32_t * tmp_i, int32_t * out) {
     k_gumbel(q, logits, V, n, toks, rowp, inv_t, seed, tmp_v, tmp_i, out);
+}
+void sample_topk_topp(sycl::queue & q, const float * logits, int V, int n, const int32_t * toks, float inv_t, float top_p, int top_k,
+                      uint64_t seed, int32_t * io_out) {
+    k_topk_topp(q, logits, V, n, toks, inv_t, top_p, top_k, seed, io_out);
 }
 float sample_rng_u(uint64_t seed, uint32_t row, uint32_t v) { return rng_u(seed, row, v); }
 

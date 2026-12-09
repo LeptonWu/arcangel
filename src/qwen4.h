@@ -123,8 +123,8 @@ public:
     std::vector<int32_t> draft(int32_t y, int pos, int k);
     // GPU sampling at temperature temp (full vocabulary; sample.h): a decode step returning a sampled token, and a
     // check of toks[1..n) as point-mass drafts returning {accepted, next token}
-    int32_t step_sample(int32_t tok, int pos, float temp, uint64_t seed);
-    std::array<int, 2> verify_sample(const std::vector<int32_t> & toks, int pos0, float temp, uint64_t seed);
+    int32_t step_sample(int32_t tok, int pos, float temp, uint64_t seed, float top_p = 1.0f, int top_k = 0);
+    std::array<int, 2> verify_sample(const std::vector<int32_t> & toks, int pos0, float temp, uint64_t seed, float top_p = 1.0f, int top_k = 0);
     int spec_max() const { return SPEC_MAX_; }
     bool has_mtp() const { return m_.hp.has_mtp; }
 
