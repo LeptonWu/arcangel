@@ -1208,7 +1208,7 @@ def make_handler(server):
                         return
                 except Exception as e:
                     return self._json(500, {"error": {"message": str(e)}})
-                msg = {"role": "assistant", "content": "".join(parts["content"]) or None}
+                msg = {"role": "assistant", "content": "".join(parts["content"]) or (None if res["tool_calls"] else "")}
                 if parts["reasoning"]:
                     msg["reasoning_content"] = "".join(parts["reasoning"])
                 if res["tool_calls"]:
