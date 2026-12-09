@@ -4,21 +4,22 @@
     inkling_server.py --model MODEL.gguf [--n-ctx 32768] [--port 8082] [--reasoning-effort low]
 
 Endpoints: GET / (web chat UI), GET /health, GET /v1/models, POST /v1/chat/completions (streaming and not, reasoning in
-`reasoning_content`, OpenAI tool calls). One request at a time; the engine keeps the last conversation, so a
+`reasoning_content`, OpenAI tool calls), POST /exit (localhost-only clean shutdown). One request at a time; the engine keeps the last conversation, so a
 request that extends it only processes the new tokens. When a request diverges from what the engine holds
 (for example the previous answer re-sent without its reasoning), the engine rolls back to the snapshot taken
 at the end of the last prompt and continues from there.
 """
 import argparse
-import subprocess
 import ctypes
 import hashlib
+import ipaddress
 import json
 import os
 import re
 import select
 import socket
 import struct
+import subprocess
 import tempfile
 import sys
 import threading
@@ -166,6 +167,13 @@ class Engine:
                 stash_ram_gb = 4.0
         self.stash_budget = stash_ram_gb * 2**30
         self.check(L.ink_save(self.h, self.SNAP_ZERO, 0))  # the empty state (zero convolution history)
+
+    def close(self):
+        if getattr(self, "h", None):
+            if hasattr(self.lib, "ink_close"):
+                self.lib.ink_close.argtypes = [ctypes.c_void_p]
+                self.lib.ink_close(self.h)
+            self.h = None
 
     def check(self, rc):
         if rc < 0:
@@ -1075,6 +1083,16 @@ class Server:
         return {"finish": finish, "tool_calls": parser.tool_calls, "timing": timing}
 
 
+def _is_localhost(addr):
+    try:
+        ip = ipaddress.ip_address(addr)
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+            ip = ip.ipv4_mapped
+        return ip.is_loopback
+    except ValueError:
+        return False
+
+
 def make_handler(server):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -1090,11 +1108,14 @@ def make_handler(server):
             except OSError:
                 return True
 
-        def _json(self, code, obj):
+        def _json(self, code, obj, close=False):
             data = json.dumps(obj).encode()
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
+            if close:
+                self.send_header("Connection", "close")
+                self.close_connection = True
             self.end_headers()
             self.wfile.write(data)
 
@@ -1125,7 +1146,18 @@ def make_handler(server):
             self._json(404, {"error": {"message": "not found"}})
 
         def do_POST(self):
-            path = self.path.rstrip("/")
+            path = self.path.split("?", 1)[0].rstrip("/")
+            if path == "/exit":
+                if not _is_localhost(self.client_address[0]):
+                    return self._json(403, {"error": {"message": "forbidden: /exit is restricted to localhost"}})
+                n = int(self.headers.get("Content-Length", 0) or 0)
+                if n > 0:
+                    self.rfile.read(min(n, 4096))
+                self._json(200, {"status": "shutting_down"}, close=True)
+                self.wfile.flush()
+                print("shutdown requested via /exit", flush=True)
+                threading.Thread(target=self.server.shutdown, daemon=True).start()
+                return
             if path not in ("/v1/chat/completions", "/tokenize", "/v1/tokenize"):
                 return self._json(404, {"error": {"message": "not found"}})
             try:
@@ -1264,7 +1296,14 @@ def main():
 
     httpd = Quiet((args.host, args.port), make_handler(server))
     print(f"listening on http://{args.host}:{args.port}", flush=True)
-    httpd.serve_forever()
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        httpd.server_close()
+        with server.lock:
+            server.eng.close()
 
 
 if __name__ == "__main__":
