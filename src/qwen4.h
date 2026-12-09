@@ -158,7 +158,9 @@ private:
     void attend(int il, int T, int pos0, const float * qf, float * att);
     void attend_dec(int il, int T, int pos0, const float * qf, float * att, int toff = 0);
     void attend_prefill(int il, int T, int pos0, const float * qf, float * att);
+#ifndef INK_NO_XMX
     void attend_xmx(int il, int T, int pos0, const float * qf, float * att);
+#endif
     float * att_part_ = nullptr;
     // QSA indexer: raw keys [n_ctx][idx_dim] and pooled block keys [n_ctx / pool][idx_dim] per attention layer; the
     // per-query key lists when the selection is on (some query sees more than top_k / pool complete blocks)
@@ -284,6 +286,7 @@ private:
     int stage_n_ = 8;
     uint8_t * bstage_ = nullptr;  // prompt staging: a layer's uncached experts
     int bstage_n_ = 0;
+    int32_t * bstage_ids_ = nullptr, * bstage_ids_host_ = nullptr;
     void * rjobs_ = nullptr;
     size_t rjobs_cap_ = 0;
     // prompt: the next layer's uncached experts stream in on a second (copy) queue

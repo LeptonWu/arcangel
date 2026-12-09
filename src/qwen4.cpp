@@ -919,11 +919,20 @@ void k_mmf(sycl::queue & q, const Wt & w, int cols, int rows, int ntok, const fl
 // values the activations go to local memory as f16 and the weight tile is decoded (load_blk) into the packed f16
 // B layout. Tiles: dense = consecutive tokens; experts = (first pair, count) of one expert with its own base pointer,
 // the activation row of pair p at xrow[p]. Rows >= split read base2 (the up half of a gate-up pair).
+#if !defined(INK_NO_XMX) || defined(INK_XE_HPG)
+#define Q4_HAS_XMX 1
+#endif
+#ifdef Q4_HAS_XMX
 namespace xmx = sycl::ext::oneapi::experimental::matrix;
 #ifndef Q4_XMT
 #define Q4_XMT 2
 #endif
-constexpr int XMT = Q4_XMT, XT = 32 * XMT, XR = 64, XK = 128;
+#ifdef INK_XE_HPG
+constexpr int XSG = 8, XN = 8;    // Alchemist (Xe-HPG): SIMD8, 8x8 accumulator tiles
+#else
+constexpr int XSG = 16, XN = 16;  // Battlemage (Xe2): SIMD16, 8x16 accumulator tiles
+#endif
+constexpr int XMT = Q4_XMT, XT = 32 * XMT, XR = 64, XK = 128, NSN = XR / XN;
 constexpr int ETILE = XT;  // pairs per expert tile
 
 struct XArgs {
@@ -947,15 +956,23 @@ struct XArgs {
 
 template <uint32_t T> void k_xmm(sycl::queue & q, const XArgs a, int ntiles) {
     const int rtiles = (a.rows + XR - 1) / XR;
+#ifndef INK_XE_HPG
     constexpr bool cbk = T == q::IQ3_XXS || T == q::IQ3_S || T == IQ3_XXSR || T == IQ3_SR;
+#endif
     q.submit([&](sycl::handler & cgh) {
         sycl::local_accessor<sycl::half, 1> sA(XT * XK, cgh);
         constexpr int SB = XK * XR > XT * XR * 2 ? XK * XR : XT * XR * 2;  // halves: the B tile, then the float C tile
         using Half2 = sycl::vec<sycl::half, 2>;
         sycl::local_accessor<Half2, 1> sB(SB / 2, cgh);
+#ifndef INK_XE_HPG
         sycl::local_accessor<uint32_t, 1> g(cbk ? 512 : 1, cgh);
-        cgh.parallel_for(sycl::nd_range<1>((size_t) rtiles * ntiles * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+#endif
+        cgh.parallel_for(sycl::nd_range<1>((size_t) rtiles * ntiles * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(XSG)]] {
+#ifdef INK_XE_HPG
+            const Cb cb{tables::iq3xxs_grid, tables::iq3s_grid};
+#else
             const Cb cb = stage_cb<T>(it, &g[0]);
+#endif
             const auto sg = it.get_sub_group();
             const int gi = (int) it.get_group(0), t = (int) it.get_local_id(0), sgid = (int) sg.get_group_id()[0];
             const int rt = gi % rtiles, ti = gi / rtiles;
@@ -968,8 +985,8 @@ template <uint32_t T> void k_xmm(sycl::queue & q, const XArgs a, int ntiles) {
                 p0 = ti * XT;
                 cnt = sycl::min(XT, a.ntok - p0);
             }
-            const int sm = sgid / 4, sn = sgid % 4;  // tokens [sm * 8 * XMT, ...), rows [sn * 16, sn * 16 + 16)
-            xmx::joint_matrix<sycl::sub_group, float, xmx::use::accumulator, 8, 16> acc[XMT];
+            const int sm = sgid / NSN, sn = sgid % NSN;  // tokens [sm * 8 * XMT, ...), rows [sn * XN, sn * XN + XN)
+            xmx::joint_matrix<sycl::sub_group, float, xmx::use::accumulator, 8, XN> acc[XMT];
             for (int m = 0; m < XMT; ++m) xmx::joint_matrix_fill(sg, acc[m], 0.0f);
             auto pA = sA.template get_multi_ptr<sycl::access::decorated::no>();
             auto * sb_h = reinterpret_cast<sycl::half *>(sB.template get_multi_ptr<sycl::access::decorated::no>().get());
@@ -1025,8 +1042,8 @@ template <uint32_t T> void k_xmm(sycl::queue & q, const XArgs a, int ntiles) {
                 }
                 sycl::group_barrier(it.get_group());
                 for (int kk = 0; kk < XK; kk += 16) {
-                    xmx::joint_matrix<sycl::sub_group, sycl::half, xmx::use::b, 16, 16, xmx::layout::ext_intel_packed> mb;
-                    xmx::joint_matrix_load(sg, mb, pB + kk * XR + sn * 32, 2 * XR);
+                    xmx::joint_matrix<sycl::sub_group, sycl::half, xmx::use::b, 16, XN, xmx::layout::ext_intel_packed> mb;
+                    xmx::joint_matrix_load(sg, mb, pB + kk * XR + sn * (2 * XN), 2 * XR);
                     for (int m = 0; m < XMT; ++m) {
                         xmx::joint_matrix<sycl::sub_group, sycl::half, xmx::use::a, 8, 16, xmx::layout::row_major> ma;
                         xmx::joint_matrix_load(sg, ma, pA + (sm * XMT + m) * 8 * XK + kk, XK);
@@ -1037,13 +1054,13 @@ template <uint32_t T> void k_xmm(sycl::queue & q, const XArgs a, int ntiles) {
             }
             float * sCg = reinterpret_cast<float *>(sb_h);
             auto pC = sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(sCg);
-            for (int m = 0; m < XMT; ++m) xmx::joint_matrix_store(sg, acc[m], pC + (sgid * XMT + m) * 128, 16, xmx::layout::row_major);
+            for (int m = 0; m < XMT; ++m) xmx::joint_matrix_store(sg, acc[m], pC + (sgid * XMT + m) * (8 * XN), XN, xmx::layout::row_major);
             sycl::group_barrier(it.get_group());
             for (int i = t; i < XT * XR; i += WG) {
                 const int u = i / XR, nn = i % XR;
                 const int rr2 = row_base + nn;
-                const int sgo = (u / (8 * XMT)) * 4 + nn / 16, m = (u / 8) % XMT;
-                if (u < cnt && rr2 < a.rows) a.y[(size_t) (p0 + u) * a.ldy + rr2] = a.alpha * sCg[(sgo * XMT + m) * 128 + (u % 8) * 16 + nn % 16];
+                const int sgo = (u / (8 * XMT)) * NSN + nn / XN, m = (u / 8) % XMT;
+                if (u < cnt && rr2 < a.rows) a.y[(size_t) (p0 + u) * a.ldy + rr2] = a.alpha * sCg[(sgo * XMT + m) * (8 * XN) + (u % 8) * XN + nn % XN];
             }
         });
     });
@@ -1052,6 +1069,7 @@ template <uint32_t T> void k_xmm(sycl::queue & q, const XArgs a, int ntiles) {
 void xmm(sycl::queue & q, uint32_t kt, const XArgs & a, int ntiles) {
     dispatch_q8(kt, [&](auto tag) { k_xmm<decltype(tag)::value>(q, a, ntiles); });
 }
+#endif
 
 
 #ifdef INK_MKL
@@ -1143,6 +1161,10 @@ void mm_lib(sycl::queue & q, const Wt & w, const float * x, int ntok, float * y,
 #endif
 
 
+#ifdef Q4_HAS_XMX
+#if defined(INK_XE_HPG) && defined(__INTEL_LLVM_COMPILER) && __INTEL_LLVM_COMPILER < 20250000
+#define Q4_XMM8_STMP 1
+#endif
 // int8 XMX for the expert formats (IQ3_XXS, IQ3_S, IQ4_XS: one scale per 32 values, no min): the decoded weight words are
 // already 4 int8 values along k, the packed B layout; activations int8 per 32-value block (quant_x). Per block: an
 // int32 product, rescaled by (activation scale x weight scale) into the float accumulator.
@@ -1150,20 +1172,39 @@ template <uint32_t T> void k_xmm8(sycl::queue & q, const XArgs a, int ntiles, co
     static_assert(T == q::IQ3_XXS || T == q::IQ3_S || T == q::IQ4_XS || T == q::Q8_0R || T == IQ3_XXSR || T == IQ3_SR || T == IQ4_XSR,
                   "int8 XMX: single-scale formats");
     const int rtiles = (a.rows + XR - 1) / XR;
+#ifndef INK_XE_HPG
     constexpr bool cbk = T == q::IQ3_XXS || T == q::IQ3_S || T == IQ3_XXSR || T == IQ3_SR;
+#endif
     const int8_t * xq = x8.q;
     const float * xd = x8.d;
     q.submit([&](sycl::handler & cgh) {
+#ifdef Q4_XMM8_STMP
         sycl::local_accessor<int8_t, 1> sA(XT * XK, cgh);
         sycl::local_accessor<float, 1> sD(XT * 4, cgh);
         sycl::local_accessor<uint32_t, 1> sB(XK / 4 * XR, cgh);
         sycl::local_accessor<float, 1> sW(4 * XR, cgh);
         sycl::local_accessor<float, 1> sC(XT * XR, cgh);
+        sycl::local_accessor<int32_t, 1> sTmp((WG / XSG) * 8 * XN, cgh);
+#else
+        constexpr size_t SMEM_U32 = ((size_t) XT * XK / 4 + (size_t) (XK / 4) * XR) > (size_t) XT * XR
+                                        ? ((size_t) XT * XK / 4 + (size_t) (XK / 4) * XR)
+                                        : (size_t) XT * XR;
+        sycl::local_accessor<uint32_t, 1> sMem(SMEM_U32, cgh);
+        sycl::local_accessor<float, 1> sD(XT * 4, cgh);
+        sycl::local_accessor<float, 1> sW(4 * XR, cgh);
+#endif
+#ifndef INK_XE_HPG
         sycl::local_accessor<uint32_t, 1> g(cbk ? 512 : 1, cgh);
-        cgh.parallel_for(sycl::nd_range<1>((size_t) rtiles * ntiles * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+#endif
+        cgh.parallel_for(sycl::nd_range<1>((size_t) rtiles * ntiles * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(XSG)]] {
+#ifdef INK_XE_HPG
+            const Cb cb{tables::iq3xxs_grid, tables::iq3s_grid};
+#else
             const Cb cb = stage_cb<T>(it, &g[0]);
+#endif
             const auto sg = it.get_sub_group();
-            const int gi = (int) it.get_group(0), t = (int) it.get_local_id(0), sgid = (int) sg.get_group_id()[0];
+            const int t = (int) it.get_local_id(0), sgid = (int) sg.get_group_id()[0];
+            const int gi = (int) it.get_group(0);
             const int rt = gi % rtiles, ti = gi / rtiles;
             const int row_base = rt * XR;
             int p0, cnt;
@@ -1174,9 +1215,26 @@ template <uint32_t T> void k_xmm8(sycl::queue & q, const XArgs a, int ntiles, co
                 p0 = ti * XT;
                 cnt = sycl::min(XT, a.ntok - p0);
             }
-            const int sm = sgid / 4, sn = sgid % 4;
-            xmx::joint_matrix<sycl::sub_group, float, xmx::use::accumulator, 8, 16> acc[XMT];
+            const int sm = sgid / NSN, sn = sgid % NSN;
+#ifdef Q4_XMM8_STMP
+            const int lane = (int) sg.get_local_id()[0];
+            auto pTmp = sTmp.template get_multi_ptr<sycl::access::decorated::no>();
+            for (int i = t; i < XT * XR; i += WG) sC[i] = 0.0f;
+            auto pA = sA.template get_multi_ptr<sycl::access::decorated::no>();
+            auto pB = sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(
+                reinterpret_cast<int8_t *>(sB.template get_multi_ptr<sycl::access::decorated::no>().get()));
+#else
+            xmx::joint_matrix<sycl::sub_group, float, xmx::use::accumulator, 8, XN> acc[XMT];
             for (int m = 0; m < XMT; ++m) xmx::joint_matrix_fill(sg, acc[m], 0.0f);
+            auto smem_raw = sMem.template get_multi_ptr<sycl::access::decorated::no>().get();
+            auto sA = reinterpret_cast<int8_t *>(smem_raw);
+            auto sB = smem_raw + (size_t) XT * XK / 4;
+            auto sC = reinterpret_cast<float *>(smem_raw);
+            auto pA = sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(sA);
+            auto pB = sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(
+                reinterpret_cast<int8_t *>(sB));
+            auto pC = sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(sC);
+#endif
             const int n = t % XR, stp = t / XR;
             const int r = row_base + n;
             RowRef rr{nullptr, nullptr, nullptr};
@@ -1188,9 +1246,6 @@ template <uint32_t T> void k_xmm8(sycl::queue & q, const XArgs a, int ntiles, co
                     rr = {a.w + (size_t) r * a.rb, a.wa ? a.wa + (size_t) r * a.arb : nullptr, nullptr};
                 }
             }
-            auto pA = sA.template get_multi_ptr<sycl::access::decorated::no>();
-            auto pB = sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(
-                reinterpret_cast<int8_t *>(sB.template get_multi_ptr<sycl::access::decorated::no>().get()));
             const int nb = a.cols / 32;
             for (int k0 = 0; k0 < a.cols; k0 += XK) {
                 // activations: XT rows x XK int8 (16 bytes an item) and their block scales
@@ -1226,35 +1281,52 @@ template <uint32_t T> void k_xmm8(sycl::queue & q, const XArgs a, int ntiles, co
                 sycl::group_barrier(it.get_group());
 #pragma unroll
                 for (int kb = 0; kb < XK / 32; ++kb) {
-                    xmx::joint_matrix<sycl::sub_group, int8_t, xmx::use::b, 32, 16, xmx::layout::ext_intel_packed> mb;
-                    xmx::joint_matrix_load(sg, mb, pB + (size_t) kb * 8 * XR * 4 + sn * 64, 4 * XR);
+                    xmx::joint_matrix<sycl::sub_group, int8_t, xmx::use::b, 32, XN, xmx::layout::ext_intel_packed> mb;
+                    xmx::joint_matrix_load(sg, mb, pB + (size_t) kb * 8 * XR * 4 + sn * (4 * XN), 4 * XR);
 #pragma unroll
                     for (int m = 0; m < XMT; ++m) {
                         const int tok0 = (sm * XMT + m) * 8;
-                        xmx::joint_matrix<sycl::sub_group, int8_t, xmx::use::a, 8, 32, xmx::layout::row_major> ma;
-                        xmx::joint_matrix_load(sg, ma, pA + tok0 * XK + kb * 32, XK);
-                        xmx::joint_matrix<sycl::sub_group, int32_t, xmx::use::accumulator, 8, 16> ai;
-                        xmx::joint_matrix_fill(sg, ai, 0);
-                        xmx::joint_matrix_mad(sg, ai, ma, mb, ai);
-                        float tmp[8];
-                        int j = 0;
-                        sycl::ext::intel::experimental::matrix::joint_matrix_apply(sg, ai, [&](int32_t & v, size_t row, size_t col) {
-                            tmp[j++] = (float) v * sD[(tok0 + (int) row) * 4 + kb] * sW[kb * XR + sn * 16 + (int) col];
-                        });
-                        j = 0;
-                        xmx::joint_matrix_apply(sg, acc[m], [&](float & f) { f += tmp[j++]; });
+                        if (tok0 < cnt) {
+                            xmx::joint_matrix<sycl::sub_group, int8_t, xmx::use::a, 8, 32, xmx::layout::row_major> ma;
+                            xmx::joint_matrix_load(sg, ma, pA + tok0 * XK + kb * 32, XK);
+                            xmx::joint_matrix<sycl::sub_group, int32_t, xmx::use::accumulator, 8, XN> ai;
+                            xmx::joint_matrix_fill(sg, ai, 0);
+                            xmx::joint_matrix_mad(sg, ai, ma, mb, ai);
+#ifdef Q4_XMM8_STMP
+                            xmx::joint_matrix_store(sg, ai, pTmp + sgid * (8 * XN), XN, xmx::layout::row_major);
+                            sycl::group_barrier(sg);
+                            const float sw = sW[kb * XR + sn * XN + lane];
+                            float * sc_tile = &sC[(sgid * XMT + m) * (8 * XN)];
+                            const int32_t * st_tile = &sTmp[sgid * (8 * XN)];
+#pragma unroll
+                            for (int ri = 0; ri < 8; ++ri)
+                                sc_tile[ri * XN + lane] += (float) st_tile[ri * XN + lane] * sD[(tok0 + ri) * 4 + kb] * sw;
+                            sycl::group_barrier(sg);
+#else
+                            float tmp[8];
+                            int j = 0;
+                            sycl::ext::intel::experimental::matrix::joint_matrix_apply(sg, ai, [&](int32_t & v, size_t row, size_t col) {
+                                tmp[j++] = (float) v * sD[(tok0 + (int) row) * 4 + kb] * sW[kb * XR + sn * XN + (int) col];
+                            });
+                            j = 0;
+                            xmx::joint_matrix_apply(sg, acc[m], [&](float & f) { f += tmp[j++]; });
+#endif
+                        }
                     }
                 }
                 sycl::group_barrier(it.get_group());
             }
-            auto pC = sC.template get_multi_ptr<sycl::access::decorated::no>();
-            for (int m = 0; m < XMT; ++m) xmx::joint_matrix_store(sg, acc[m], pC + (sgid * XMT + m) * 128, 16, xmx::layout::row_major);
+#ifndef Q4_XMM8_STMP
+            for (int m = 0; m < XMT; ++m)
+                if ((sm * XMT + m) * 8 < cnt)
+                    xmx::joint_matrix_store(sg, acc[m], pC + (sgid * XMT + m) * (8 * XN), XN, xmx::layout::row_major);
             sycl::group_barrier(it.get_group());
+#endif
             for (int i = t; i < XT * XR; i += WG) {
                 const int u = i / XR, nn = i % XR;
                 const int rr2 = row_base + nn;
-                const int sgo = (u / (8 * XMT)) * 4 + nn / 16, m = (u / 8) % XMT;
-                if (u < cnt && rr2 < a.rows) a.y[(size_t) (p0 + u) * a.ldy + rr2] = a.alpha * sC[(sgo * XMT + m) * 128 + (u % 8) * 16 + nn % 16];
+                const int sgo = (u / (8 * XMT)) * NSN + nn / XN, m = (u / 8) % XMT;
+                if (u < cnt && rr2 < a.rows) a.y[(size_t) (p0 + u) * a.ldy + rr2] = a.alpha * sC[(sgo * XMT + m) * (8 * XN) + (u % 8) * XN + nn % XN];
             }
         });
     });
@@ -1271,11 +1343,14 @@ void xmm8(sycl::queue & q, uint32_t kt, const XArgs & a, int ntiles, const Q8 & 
         default: throw std::runtime_error("qwen4: int8 XMX format " + std::to_string(kt));
     }
 }
+#endif
 
 // Y = W . X for ntok tokens (X [ntok][ne0] contiguous); q8: scratch for the quantized X (ntok * ne0 values)
 void mm(sycl::queue & q, const Wt & w, const float * x, int ntok, float * y, size_t ldy, const Q8 & q8, float alpha = 1.0f) {
     const int cols = (int) w.ne[0], rows = (int) w.ne[1];
+#ifdef Q4_HAS_XMX
     static const int xmin = getenv("Q4_XMIN") ? atoi(getenv("Q4_XMIN")) : 8;
+#endif
 #ifdef INK_MKL
     static const int lmin = getenv("Q4_MKL_MIN") ? atoi(getenv("Q4_MKL_MIN")) : 256;
     if (w.ktype == q::F16 && lmin > 0 && ntok >= lmin && w.ne[1] > 1) {
@@ -1297,6 +1372,7 @@ void mm(sycl::queue & q, const Wt & w, const float * x, int ntok, float * y, siz
         return;
     }
 #endif
+#ifdef Q4_HAS_XMX
     if (is_q8(w.ktype) && ntok >= xmin && cols % XK == 0) {
         XArgs a;
         a.w = w.p;
@@ -1314,7 +1390,9 @@ void mm(sycl::queue & q, const Wt & w, const float * x, int ntok, float * y, siz
         a.ldy = ldy;
         a.alpha = alpha;
         xmm(q, w.ktype, a, (ntok + XT - 1) / XT);
-    } else if (is_q8(w.ktype)) {
+    } else
+#endif
+    if (is_q8(w.ktype)) {
         quant_x(q, x, ntok * cols, q8);
         dispatch_q8(w.ktype, [&](auto tag) { k_mmq<decltype(tag)::value>(q, w, cols, rows, ntok, q8, y, ldy, alpha); });
     } else if (w.ktype == q::F32) {
@@ -1809,7 +1887,12 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
         for (int tb : {2048, 1024}) {
             const double avail = fr - margin - kv - other - (double) tb * 385 * 1024;
             const double S = (avail - 2.0 * h.n_expert * maxe) / ((double) per_slot - 2.0 * maxe);
-            if (S >= 64 || S >= h.n_expert) {
+#ifdef INK_XE_HPG
+            const double min_s = tb == 1024 ? 48.0 : 64.0;
+#else
+            const double min_s = 64.0;
+#endif
+            if (S >= min_s || S >= h.n_expert) {
                 chunk = tb;
                 break;
             }
@@ -1963,15 +2046,24 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
     const uint64_t margin = (uint64_t) (getenv("Q4_MARGIN_MB") ? atoi(getenv("Q4_MARGIN_MB")) : 320) << 20;  // measured: a long prompt uses ~90 MB of it (GEMM scratch)
     const uint64_t fr = est_free();
     // the prompt staging areas (two: the next layer's uncached experts stream in while this layer runs) hold a
-    // layer's uncached experts each: (n_expert - slots) of them
+    // layer's uncached experts each: (n_expert - slots) of them. Skip reserving staging when zerocopy is active
+    // and prompt streaming prefetch won't engage.
     const int64_t big_b = big_tb > small_tb ? (int64_t) scratch_bytes(big_tb) : 0;
-    // without lending: the big scratch and the staging areas allocated beside the cache
-    const int64_t avail = (int64_t) fr - (int64_t) margin - big_b - 2 * (int64_t) h.n_expert * (int64_t) max_expert_;
-    const int64_t nolend = avail > 0 ? avail / (int64_t) (per_slot - 2 * max_expert_) : 0;
-    // lending: every byte above the margin is cache; the last V slots of each layer double as the prompt's scratch and
-    // staging (big_b + two areas for the experts outside slots [0, S1))
+#ifdef INK_XE_HPG
+    const bool zc_on = getenv("Q4_ZEROCOPY") ? atoi(getenv("Q4_ZEROCOPY")) != 0 : true;
+    const int pf_min_est = getenv("Q4_PF_MIN") ? atoi(getenv("Q4_PF_MIN")) : (1 << 20);
+#else
+    const bool zc_on = getenv("Q4_ZEROCOPY") ? atoi(getenv("Q4_ZEROCOPY")) != 0 : false;
+    const int pf_min_est = getenv("Q4_PF_MIN") ? atoi(getenv("Q4_PF_MIN")) : 128;
+#endif
+    const bool need_bstage = !zc_on || big_tb >= pf_min_est;
+    // without lending: the big scratch and (when staging is used) the staging areas allocated beside the cache
+    const int64_t avail = (int64_t) fr - (int64_t) margin - big_b - (need_bstage ? 2 * (int64_t) h.n_expert * (int64_t) max_expert_ : 0);
+    const int64_t nolend = avail > 0 ? avail / (int64_t) (per_slot - (need_bstage ? 2 * max_expert_ : 0)) : 0;
+    // lending: every byte above the margin is cache; the last V slots of each layer double as the prompt's scratch
+    // (and staging when needed)
     int64_t S_total = std::min<int64_t>(h.n_expert, ((int64_t) fr - (int64_t) margin) / (int64_t) per_slot), V = 0;
-    while (V < S_total && (int64_t) V * (int64_t) per_slot < big_b + 2 * (int64_t) (h.n_expert - (S_total - V)) * (int64_t) max_expert_) ++V;
+    while (V < S_total && (int64_t) V * (int64_t) per_slot < big_b + (need_bstage ? 2 * (int64_t) (h.n_expert - (S_total - V)) * (int64_t) max_expert_ : 0)) ++V;
     lend_ = big_b > 0 && !getenv("Q4_NO_LEND") && !getenv("Q4_CACHE_SLOTS") && nolend < h.n_expert && S_total - V >= 16 &&
             S_total > nolend;
     if (lend_) {
@@ -1981,8 +2073,8 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
         if (!lend_base_) throw std::runtime_error("qwen4 engine: expert cache allocation failed");
         allocs_.push_back(lend_base_);
         bs_big_ = carve_scratch(lend_base_, big_tb);
-        bstage_big_ = lend_base_ + (scratch_bytes(big_tb) + 255) / 256 * 256;
-        bstage_big_n_ = h.n_expert - S1_;
+        bstage_big_ = need_bstage ? lend_base_ + (scratch_bytes(big_tb) + 255) / 256 * 256 : nullptr;
+        bstage_big_n_ = need_bstage ? (h.n_expert - S1_) : 0;
         bstage_n_ = 0;  // outside a lent prompt: no staging (short prompts read uncached experts from host memory)
     } else {
         slots_ = getenv("Q4_CACHE_SLOTS") ? atoi(getenv("Q4_CACHE_SLOTS")) : (int) nolend;
@@ -1995,7 +2087,7 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
             bs_big_ = carve_scratch(bb, big_tb);
             set_scratch(bs_big_);  // permanent
         }
-        bstage_n_ = h.n_expert - slots_;
+        bstage_n_ = need_bstage ? (h.n_expert - slots_) : 0;
         if (bstage_n_) {
             bstage_ = sycl::malloc_device<uint8_t>((size_t) 2 * bstage_n_ * max_expert_, q_);
             if (!bstage_) throw std::runtime_error("qwen4 engine: staging allocation failed");
@@ -2106,6 +2198,31 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
     std::fprintf(stderr, "qwen4: hot-expert cache %d of %d experts per layer (%.2f GiB), prompt chunk %d%s\n", slots_, h.n_expert,
                  (double) slots_ * per_slot / 1073741824.0, big_tb,
                  lend_ ? (", " + std::to_string(slots_ - S1_) + " slots lent to long prompts").c_str() : "");
+#ifdef INK_XE_HPG
+    const char * arch_s = "Xe-HPG";
+#else
+    const char * arch_s = "Xe2";
+#endif
+#ifdef Q4_HAS_XMX
+#ifdef INK_XE_HPG
+#ifdef Q4_XMM8_STMP
+    const char * xmx_s = "SIMD8 8x8 (xmm8=slm)";
+#else
+    const char * xmx_s = "SIMD8 8x8 (xmm8=reg)";
+#endif
+#else
+    const char * xmx_s = "SIMD16 8x16";
+#endif
+#else
+    const char * xmx_s = "off";
+#endif
+#ifdef INK_MKL
+    const char * mkl_s = "on";
+#else
+    const char * mkl_s = "off";
+#endif
+    const char * l0_imm = getenv("UR_L0_USE_IMMEDIATE_COMMANDLISTS");
+    std::fprintf(stderr, "qwen4: build [%s] XMX=%s, MKL=%s, L0_IMM=%s\n", arch_s, xmx_s, mkl_s, l0_imm ? l0_imm : "unset");
     reset();
 }
 
@@ -2349,7 +2466,11 @@ void Engine::refresh_cache(bool trunk) {
                 ++loads;
             }
         if (!dcache_ || il >= nld_) for (double & v : cnt_[il]) v *= 0.8;
+#ifdef INK_XE_HPG
+        static const double snorm = getenv("Q4_SCORE_NORM") ? atof(getenv("Q4_SCORE_NORM")) : 1.0;
+#else
         static const double snorm = getenv("Q4_SCORE_NORM") ? atof(getenv("Q4_SCORE_NORM")) : 0.0;
+#endif
         if (dcache_ && il < nld_ && snorm > 0.0) {
             // Prompt routing accumulates huge raw counts (hundreds/thousands); rescale so the slot boundary stays
             // on the decode decay scale (~2.0) and gate_admit=1 admits decode experts immediately instead of stalling.
@@ -2888,7 +3009,12 @@ void Engine::forward_b(const int32_t * toks, int T, int pos0, bool all) {
         if (E.type != q::IQ4_NL) throw std::runtime_error("qwen4: embedding format");
     }
     tick(0);
+#ifdef INK_XE_HPG
+    // Under L0_IMM=0, cross-queue async prefetch barriers cost more than in-order DMA staging on q_
+    static const int pf_min = getenv("Q4_PF_MIN") ? atoi(getenv("Q4_PF_MIN")) : (1 << 20);
+#else
     static const int pf_min = getenv("Q4_PF_MIN") ? atoi(getenv("Q4_PF_MIN")) : 128;
+#endif
     pf_on_ = bstage_n_ > 0 && T >= pf_min;
     // stream layer `l`'s uncached experts into staging buffer l % 2 (after the kernels that read it two layers ago)
     auto prefetch = [&](int l) {
@@ -4247,6 +4373,7 @@ void Engine::attend_xmx(int il, int T, int pos0, const float * qf, float * att) 
         });
     });
 }
+#endif
 
 void fmvf_one(sycl::queue & q, const Wt & w, float * y, int ldy, int cols, int T, const float * x, int ldx);
 
@@ -4543,9 +4670,12 @@ void Engine::qsa_b(int il, int T, int pos0, const float * x, float * out) {
     index_step(il, T, pos0, x);
     tm.tick(3);
     float * att = b_d_;
+#ifndef INK_NO_XMX
     if (T > 16 && getenv("Q4_XATT") && kv_bits_ == 16) {
         attend_xmx(il, T, pos0, qf, att);
-    } else if (T > 16 && !getenv("Q4_OLD_ATT")) {
+    } else
+#endif
+    if (T > 16 && !getenv("Q4_OLD_ATT")) {
         attend_prefill(il, T, pos0, qf, att);
     } else if (T <= 16 || !getenv("Q4_OLD_ATT")) {
         const int NH = h.n_head, HDm = h.head_dim;
@@ -4644,9 +4774,20 @@ void Engine::moe_b(int il, int T, const float * x, float * out) {
         pinv[i] = p;
     }
     const ExpertSizes & es = esz_[il];
+#ifndef Q4_HAS_XMX
+    const int tile = NT;
+#else
     const int tile = getenv("Q4_NO_XMX_EXP") ? NT : ETILE;
+#endif
     int nt = 0, nstage = 0;
     const uint8_t ** pg = b_ptr_host_, ** pu = pg + maxt, ** pd = pu + maxt;
+    static const bool stage_kern = getenv("Q4_STAGE_KERN") ? atoi(getenv("Q4_STAGE_KERN")) != 0 : false;
+#ifdef INK_XE_HPG
+    static const bool zerocopy = getenv("Q4_ZEROCOPY") ? atoi(getenv("Q4_ZEROCOPY")) != 0 : true;
+#else
+    static const bool zerocopy = getenv("Q4_ZEROCOPY") ? atoi(getenv("Q4_ZEROCOPY")) != 0 : false;
+#endif
+    const bool use_sk = stage_kern && hptr_dev_ != nullptr && ((es.g | es.u | es.d) % 16 == 0);
     for (int e = 0; e < NE; ++e) {
         if (!cnt[e]) continue;
         const int sl = cmap_[il][e];
@@ -4659,12 +4800,24 @@ void Engine::moe_b(int il, int T, const float * x, float * out) {
             g = bstage_ + ((size_t) (il % 2) * bstage_n_ + pf_idx_[il % 2][e]) * max_expert_;
             u = g + es.g;
             d = u + es.u;
-        } else if (!pf_on_ && nstage < bstage_n_ && !getenv("Q4_ZEROCOPY")) {
-            // copied (DMA) into the prompt staging area: the matrix kernels read scattered blocks, which PCIe serves badly
-            uint8_t * st = bstage_ + (size_t) nstage++ * max_expert_;
-            q_.memcpy(st, L.gate_exps.p + (size_t) e * es.g, es.g);
-            q_.memcpy(st + es.g, L.up_exps.p + (size_t) e * es.u, es.u);
-            q_.memcpy(st + es.g + es.u, L.down_exps.p + (size_t) e * es.d, es.d);
+        } else if (!pf_on_ && nstage < bstage_n_ && !zerocopy) {
+            // staged into VRAM: batched coalesced kernel avoids hundreds of serial memcpy calls per layer
+            uint8_t * st = bstage_ + (size_t) nstage * max_expert_;
+            if (use_sk) {
+                if (!bstage_ids_) {
+                    bstage_ids_ = sycl::malloc_device<int32_t>(256, q_);
+                    bstage_ids_host_ = sycl::malloc_host<int32_t>(256, q_);
+                    if (!bstage_ids_ || !bstage_ids_host_) throw std::runtime_error("qwen4: stage id alloc failed");
+                    allocs_.push_back(bstage_ids_);
+                    allocs_.push_back(bstage_ids_host_);
+                }
+                bstage_ids_host_[nstage] = e;
+            } else {
+                q_.memcpy(st, L.gate_exps.p + (size_t) e * es.g, es.g);
+                q_.memcpy(st + es.g, L.up_exps.p + (size_t) e * es.u, es.u);
+                q_.memcpy(st + es.g + es.u, L.down_exps.p + (size_t) e * es.d, es.d);
+            }
+            ++nstage;
             g = st;
             u = g + es.g;
             d = u + es.u;
@@ -4682,6 +4835,27 @@ void Engine::moe_b(int il, int T, const float * x, float * out) {
             ++nt;
         }
     }
+    if (use_sk && nstage > 0) {
+        if (kc) kcopy(q_, bstage_ids_, bstage_ids_host_, (size_t) nstage * sizeof(int32_t));
+        else q_.memcpy(bstage_ids_, bstage_ids_host_, (size_t) nstage * sizeof(int32_t));
+        const size_t eg = es.g, eu = es.u, ed = es.d, etot = eg + eu + ed, U = etot / 16;
+        const size_t G = std::min<size_t>((size_t) nstage * 4, 512);
+        const int32_t * ids_d = bstage_ids_;
+        const uint8_t * const * hp = hptr_dev_ + (size_t) il * h.n_expert * 3;
+        uint8_t * dst_base = bstage_;
+        const size_t max_e = max_expert_;
+        const int ns = nstage;
+        q_.parallel_for(sycl::nd_range<1>(G * 256, 256), [=](sycl::nd_item<1> it) {
+            const size_t tot = (size_t) ns * U, stride = (size_t) G * 256;
+            for (size_t gi = it.get_global_id(0); gi < tot; gi += stride) {
+                const int j = (int) (gi / U);
+                const size_t o = (gi % U) * 16;
+                const int e = ids_d[j];
+                const uint8_t * src = o < eg ? hp[3 * e] + o : o < eg + eu ? hp[3 * e + 1] + (o - eg) : hp[3 * e + 2] + (o - eg - eu);
+                *(sycl::uint4 *) (dst_base + (size_t) j * max_e + o) = *(const sycl::uint4 *) src;
+            }
+        });
+    }
     tk(1);
     if (pf_on_) q_.ext_oneapi_submit_barrier({pf_ev_[il % 2]});  // this layer's streamed experts are in
     tk(2);
@@ -4695,6 +4869,14 @@ void Engine::moe_b(int il, int T, const float * x, float * out) {
     }
     const int32_t * dpinv = md + 2 * NP, * dtp = md + 3 * NP;
     float * act = b_b_, * dn = b_c_;
+#ifndef Q4_HAS_XMX
+    {
+        quant_x(q_, x, T * D, q8);
+        mm_experts<true>(q_, L.gate_exps.ktype, nt, dtp, b_ptr_, b_ptr_ + maxt, L.gate_exps.row_bytes, D, FF, md + NP, q8, act);
+        quant_x(q_, act, NP * FF, q8);
+        mm_experts<false>(q_, L.down_exps.ktype, nt, dtp, b_ptr_ + 2 * maxt, nullptr, L.down_exps.row_bytes, FF, D, nullptr, q8, dn);
+    }
+#else
     if (getenv("Q4_NO_XMX_EXP")) {
         quant_x(q_, x, T * D, q8);
         mm_experts<true>(q_, L.gate_exps.ktype, nt, dtp, b_ptr_, b_ptr_ + maxt, L.gate_exps.row_bytes, D, FF, md + NP, q8, act);
@@ -4769,6 +4951,7 @@ void Engine::moe_b(int il, int T, const float * x, float * out) {
         }
         tk(5);
     }
+#endif
     q_.parallel_for(sycl::range<1>((size_t) T * D), [=](sycl::id<1> i) {
         const int t = (int) i[0] / D, d = (int) i[0] % D;
         float s = 0.0f;
