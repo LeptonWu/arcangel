@@ -3987,12 +3987,100 @@ void Engine::attend_dec(int il, int T, int pos0, const float * qf, float * att, 
     });
 }
 
+// Prompt attention without chunk-split partials: 1 work-group of 256 per (query, KV head), handling all G=8 query heads
+// together so each quantized K/V row is decoded once per 64-key tile.
+void Engine::attend_prefill(int il, int T, int pos0, const float * qf, float * att) {
+    const Hp & h = m_.hp;
+    const int NH = h.n_head, NKV = h.n_head_kv, HDm = h.head_dim;
+    constexpr int G = 8, BK = 64;
+    if (NH / NKV != G || HDm != 256) throw std::runtime_error("qwen4: attention shape");
+    const uint8_t * Kc = kc_[il], * Vc = vc_[il];
+    const int bits = kv_bits_;
+    const size_t rb = kv_rb(bits);
+    const int32_t * sel_arr = sel_on_ ? sel_ : nullptr, * seln = sel_n_;
+    const int LM = SEL_MAX;
+    const float scale = 1.0f / sycl::sqrt((float) HDm);
+    q_.submit([&](sycl::handler & cgh) {
+        sycl::local_accessor<float, 1> qs(G * 256, cgh), ps(G * BK, cgh), sred(G * 4, cgh), scorr(G, cgh), sm(G, cgh), slsum(G, cgh);
+        sycl::local_accessor<int32_t, 1> skey(BK, cgh);
+        cgh.parallel_for(sycl::nd_range<1>((size_t) T * NKV * 256, 256), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            const auto sg = it.get_sub_group();
+            const int gi = (int) it.get_group(0), l = (int) it.get_local_id(0);
+            const int sgid = (int) sg.get_group_id()[0], lane = (int) sg.get_local_id()[0];
+            const int kvh = gi % NKV, t = gi / NKV;
+            const int n = sel_arr ? seln[t] : pos0 + t + 1;
+            const int32_t * sl = sel_arr ? sel_arr + (size_t) t * LM : nullptr;
+            for (int i = l; i < G * 256; i += 256) {
+                const int hq = i / 256, d = i % 256;
+                qs[i] = qf[(size_t) t * NH * 512 + (size_t) (kvh * G + hq) * 512 + d] * scale;
+            }
+            if (l < G) {
+                sm[l] = -INFINITY;
+                slsum[l] = 0.0f;
+            }
+            float acc[G] = {};
+            sycl::group_barrier(it.get_group());
+            for (int k0 = 0; k0 < n; k0 += BK) {
+                const int kn = sycl::min(BK, n - k0);
+                if (l < kn) skey[l] = sl ? sl[k0 + l] : k0 + l;
+                sycl::group_barrier(it.get_group());
+                for (int kk = sgid; kk < kn; kk += 16) {
+                    float kv[16];
+                    kv_get16(Kc + ((size_t) skey[kk] * NKV + kvh) * rb, bits, lane * 16, kv);
+                    for (int hq = 0; hq < G; ++hq) {
+                        float d = 0.0f;
+                        for (int e = 0; e < 16; ++e) d += qs[hq * 256 + lane * 16 + e] * kv[e];
+                        d = sycl::reduce_over_group(sg, d, sycl::plus<float>());
+                        if (lane == 0) ps[hq * BK + kk] = d;
+                    }
+                }
+                sycl::group_barrier(it.get_group());
+                const int hq_s = sgid / 2, sub = sgid % 2;
+                const int k_a = sub * 32 + lane, k_b = sub * 32 + 16 + lane;
+                const float s_a = k_a < kn ? ps[hq_s * BK + k_a] : -INFINITY;
+                const float s_b = k_b < kn ? ps[hq_s * BK + k_b] : -INFINITY;
+                const float sg_max = sycl::reduce_over_group(sg, sycl::fmax(s_a, s_b), sycl::maximum<float>());
+                if (lane == 0) sred[hq_s * 4 + sub] = sg_max;
+                sycl::group_barrier(it.get_group());
+                const float cm = sycl::fmax(sred[hq_s * 4 + 0], sred[hq_s * 4 + 1]);
+                const float mn = sycl::fmax(sm[hq_s], cm);
+                const float p_a = k_a < kn ? sycl::exp(s_a - mn) : 0.0f;
+                const float p_b = k_b < kn ? sycl::exp(s_b - mn) : 0.0f;
+                if (k_a < kn) ps[hq_s * BK + k_a] = p_a;
+                if (k_b < kn) ps[hq_s * BK + k_b] = p_b;
+                const float sg_sum = sycl::reduce_over_group(sg, p_a + p_b, sycl::plus<float>());
+                if (lane == 0) sred[hq_s * 4 + 2 + sub] = sg_sum;
+                sycl::group_barrier(it.get_group());
+                if (sub == 0 && lane == 0) {
+                    const float corr = sycl::exp(sm[hq_s] - mn);
+                    scorr[hq_s] = corr;
+                    slsum[hq_s] = slsum[hq_s] * corr + sred[hq_s * 4 + 2] + sred[hq_s * 4 + 3];
+                    sm[hq_s] = mn;
+                }
+                sycl::group_barrier(it.get_group());
+                float a[G] = {};
+                for (int kk = 0; kk < kn; ++kk) {
+                    const float v = kv_get(Vc + ((size_t) skey[kk] * NKV + kvh) * rb, bits, l);
+                    for (int hq = 0; hq < G; ++hq) a[hq] += ps[hq * BK + kk] * v;
+                }
+                for (int hq = 0; hq < G; ++hq) acc[hq] = acc[hq] * scorr[hq] + a[hq];
+                sycl::group_barrier(it.get_group());
+            }
+            for (int hq = 0; hq < G; ++hq) {
+                const float gt = qf[(size_t) t * NH * 512 + (size_t) (kvh * G + hq) * 512 + 256 + l];
+                att[((size_t) t * NH + (size_t) (kvh * G + hq)) * 256 + l] = acc[hq] / slsum[hq] * sigm(gt);
+            }
+        });
+    });
+}
+
 // QSA indexer for T tokens at pos0 (x: their attention input [T][n_embd]): caches the raw keys, pools the blocks these
 // tokens complete, and when some query sees more than top_k / pool complete blocks, builds every query's key list
 // (the top blocks by score + the incomplete tail) and turns the list mode on (sel_on_)
 // prompt attention on the matrix units: a work-group (2 sub-groups) per (query, KV head); the 8 query heads of the KV
 // head are the 8 rows of the XMX tiles. Keys in tiles of 16 (the query's list or 0..pos), gathered into local memory
 // as packed f16 (K for the scores, V for the values); online softmax; each sub-group owns 128 of the 256 value dims.
+#ifndef INK_NO_XMX
 void Engine::attend_xmx(int il, int T, int pos0, const float * qf, float * att) {
     const Hp & h = m_.hp;
     const int NH = h.n_head, NKV = h.n_head_kv;
@@ -4401,6 +4489,8 @@ void Engine::qsa_b(int il, int T, int pos0, const float * x, float * out) {
     float * att = b_d_;
     if (T > 16 && getenv("Q4_XATT") && kv_bits_ == 16) {
         attend_xmx(il, T, pos0, qf, att);
+    } else if (T > 16 && !getenv("Q4_OLD_ATT")) {
+        attend_prefill(il, T, pos0, qf, att);
     } else if (T <= 16 || !getenv("Q4_OLD_ATT")) {
         const int NH = h.n_head, HDm = h.head_dim;
         for (int t0 = 0; t0 < T; t0 += 16)

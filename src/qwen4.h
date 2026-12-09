@@ -157,6 +157,7 @@ private:
     void moe_b(int il, int T, const float * x, float * out);
     void attend(int il, int T, int pos0, const float * qf, float * att);
     void attend_dec(int il, int T, int pos0, const float * qf, float * att, int toff = 0);
+    void attend_prefill(int il, int T, int pos0, const float * qf, float * att);
     void attend_xmx(int il, int T, int pos0, const float * qf, float * att);
     float * att_part_ = nullptr;
     // QSA indexer: raw keys [n_ctx][idx_dim] and pooled block keys [n_ctx / pool][idx_dim] per attention layer; the
