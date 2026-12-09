@@ -39,9 +39,11 @@ private:
     std::vector<std::thread> workers_;
     std::function<void(int, int)> job_;
     int job_n_ = 0, job_chunk_ = 1;
-    std::atomic<int> next_{0}, done_{0};
-    std::atomic<uint32_t> gen_{0};
-    std::atomic<bool> stop_{false};
+    alignas(64) std::atomic<uint32_t> gen_{0};
+    alignas(64) std::atomic<int> sleeping_{0};
+    alignas(64) std::atomic<int> next_{0};
+    alignas(64) std::atomic<int> done_{0};
+    alignas(64) std::atomic<bool> stop_{false};
     std::vector<float> act_, xd_, ad_, xfs_, afs_, xds_, ads_;
     std::vector<int8_t> xq_, aq_;
     std::vector<int16_t> xb_, ab_, xb32_, ab32_;

@@ -363,8 +363,8 @@ CpuMoe::CpuMoe(int threads) {
 }
 
 CpuMoe::~CpuMoe() {
-    stop_ = true;
-    gen_.fetch_add(1);
+    stop_.store(true, std::memory_order_seq_cst);
+    gen_.fetch_add(1, std::memory_order_seq_cst);
     gen_.notify_all();
     for (auto & t : workers_) t.join();
 }
@@ -377,37 +377,59 @@ void CpuMoe::worker() {
         int spins = 0;
         while ((g = gen_.load(std::memory_order_acquire)) == seen) {
             if (++spins < 400000) _mm_pause();  // ~several ms: decode layers come every ~0.3 ms
-            else gen_.wait(seen);
+            else {
+                sleeping_.fetch_add(1, std::memory_order_seq_cst);
+                if (gen_.load(std::memory_order_seq_cst) == seen) gen_.wait(seen, std::memory_order_acquire);
+                sleeping_.fetch_sub(1, std::memory_order_relaxed);
+            }
         }
         seen = g;
-        if (stop_) return;
-        for (int i; (i = next_.fetch_add(job_chunk_)) < job_n_;) job_(i, std::min(job_n_, i + job_chunk_));
+        if (stop_.load(std::memory_order_acquire)) return;
+        for (int i; (i = next_.fetch_add(job_chunk_, std::memory_order_relaxed)) < job_n_;)
+            job_(i, std::min(job_n_, i + job_chunk_));
         done_.fetch_add(1, std::memory_order_release);
     }
 }
 
 void CpuMoe::parallel(int n, const std::function<void(int, int)> & fn) {
+    if (n <= 0) return;
+    if (workers_.empty()) {
+        fn(0, n);
+        return;
+    }
     job_ = fn;
     job_n_ = n;
     job_chunk_ = 1;
-    next_ = 0;
-    done_ = 0;
-    gen_.fetch_add(1, std::memory_order_release);
-    gen_.notify_all();
-    for (int i; (i = next_.fetch_add(job_chunk_)) < job_n_;) job_(i, std::min(job_n_, i + job_chunk_));
+    next_.store(0, std::memory_order_relaxed);
+    done_.store(0, std::memory_order_relaxed);
+    gen_.fetch_add(1, std::memory_order_seq_cst);
+    if (sleeping_.load(std::memory_order_seq_cst) > 0) gen_.notify_all();
+    for (int i; (i = next_.fetch_add(job_chunk_, std::memory_order_relaxed)) < job_n_;)
+        job_(i, std::min(job_n_, i + job_chunk_));
     while (done_.load(std::memory_order_acquire) < (int) workers_.size()) _mm_pause();
 }
 
 void CpuMoe::run(const Layer & L, int n, const int32_t * ids, const float * w, int ldw, int T, const float * x, float * y) {
     const int D = L.D, FF = L.FF;
-    std::fill(y, y + (size_t) T * D, 0.0f);
-    if (n <= 0) return;
-    // the tokens each expert serves
+    if (n <= 0) {
+        std::fill(y, y + (size_t) T * D, 0.0f);
+        return;
+    }
+    if (n > 64) throw std::runtime_error("CpuMoe: too many experts in batch");
+    static const bool tprof = getenv("Q4_CPU_TPROF") != nullptr;
+    const auto t_entry = std::chrono::steady_clock::now();
+    // Copy routing metadata once out of pinned host memory into L1 stack arrays.
+    int32_t lid[64];
+    float lw[64][4];
     int tl[64][4], ntl[64];
     for (int j = 0; j < n; ++j) {
+        lid[j] = ids[j];
         ntl[j] = 0;
-        for (int t = 0; t < T; ++t)
-            if (w[j * ldw + t] != 0.0f) tl[j][ntl[j]++] = t;
+        for (int t = 0; t < T; ++t) {
+            const float wt = w[j * ldw + t];
+            lw[j][t] = wt;
+            if (wt != 0.0f) tl[j][ntl[j]++] = t;
+        }
     }
     xq_.resize((size_t) T * D);
     xd_.resize((size_t) T * D / 32);
@@ -416,19 +438,19 @@ void CpuMoe::run(const Layer & L, int n, const int32_t * ids, const float * w, i
     xfs_.resize((size_t) T * D / 32);
     xds_.resize((size_t) T * D / 16);
     for (int t = 0; t < T; ++t)
-        quant_k(x + (size_t) t * D, D, xq_.data() + (size_t) t * D, xd_.data() + (size_t) t * D / 32, xb_.data() + (size_t) t * D / 16,
-                xb32_.data() + (size_t) t * D / 32, xfs_.data() + (size_t) t * D / 32, xds_.data() + (size_t) t * D / 16);
+        quant_k(x + (size_t) t * D, D, xq_.data() + (size_t) t * D, xd_.data() + (size_t) t * D / 32,
+                xb_.data() + (size_t) t * D / 16, xb32_.data() + (size_t) t * D / 32, xfs_.data() + (size_t) t * D / 32,
+                xds_.data() + (size_t) t * D / 16);
     act_.resize((size_t) n * T * FF);
-    static const bool tprof = getenv("Q4_CPU_TPROF") != nullptr;
-    static double tg = 0, td = 0;
+    static double tpre = 0, tg = 0, tq = 0, td = 0;
     static int np = 0;
     const auto p0 = std::chrono::steady_clock::now();
-    // gate-up: (expert, 16 rows) chunks
+    // gate-up: dynamic (expert, 16 rows) chunks for contiguous DRAM streaming and load balance
     constexpr int RC = 16;
     const int gch = FF / RC;
     parallel(n * gch, [&](int b, int e) {
         for (int c = b; c < e; ++c) {
-            const int j = c / gch, r0 = (c % gch) * RC, ex = ids[j], nt = ntl[j];
+            const int j = c / gch, r0 = (c % gch) * RC, ex = lid[j], nt = ntl[j];
             const uint8_t * g = L.g + (size_t) ex * L.gs, * u = L.u + (size_t) ex * L.us;
             XK xk[4];
             for (int k = 0; k < nt; ++k) {
@@ -457,34 +479,45 @@ void CpuMoe::run(const Layer & L, int n, const int32_t * ids, const float * w, i
             quant_k(act_.data() + row * FF, FF, aq_.data() + row * FF, ad_.data() + row * FF / 32, ab_.data() + row * FF / 16,
                     ab32_.data() + row * FF / 32, afs_.data() + row * FF / 32, ads_.data() + row * FF / 16);
         }
-    // down: 32-row chunks of the output, every expert's row for every token it serves
+    const auto p15 = std::chrono::steady_clock::now();
+    // down: 32-row chunks of the output, expert loop outside rows to reuse XK metadata across 32 rows
     constexpr int DC = 32;
     parallel(D / DC, [&](int b, int e) {
-        for (int c = b; c < e; ++c)
-            for (int i = c * DC; i < (c + 1) * DC; ++i) {
-                float acc[4] = {};
-                for (int j = 0; j < n; ++j) {
-                    const int nt = ntl[j];
-                    XK xk[4];
-                    for (int k = 0; k < nt; ++k) {
-                        const size_t row = (size_t) j * T + tl[j][k];
-                        xk[k] = {aq_.data() + row * FF, ad_.data() + row * FF / 32, ab_.data() + row * FF / 16, ab32_.data() + row * FF / 32,
-                                 afs_.data() + row * FF / 32, ads_.data() + row * FF / 16};
-                    }
-                    float v[4] = {};
-                    row_dot(L.dfmt, L.d + (size_t) ids[j] * L.ds, D, FF, i, nt, xk, v);
-                    for (int k = 0; k < nt; ++k) acc[tl[j][k]] += w[j * ldw + tl[j][k]] * v[k];
+        for (int c = b; c < e; ++c) {
+            const int i0 = c * DC;
+            float acc[DC][4] = {};
+            for (int j = 0; j < n; ++j) {
+                const int nt = ntl[j];
+                XK xk[4];
+                for (int k = 0; k < nt; ++k) {
+                    const size_t row = (size_t) j * T + tl[j][k];
+                    xk[k] = {aq_.data() + row * FF, ad_.data() + row * FF / 32, ab_.data() + row * FF / 16,
+                             ab32_.data() + row * FF / 32, afs_.data() + row * FF / 32, ads_.data() + row * FF / 16};
                 }
-                for (int t = 0; t < T; ++t) y[(size_t) t * D + i] = acc[t];
+                const uint8_t * dm = L.d + (size_t) lid[j] * L.ds;
+                for (int ii = 0; ii < DC; ++ii) {
+                    float v[4] = {};
+                    row_dot(L.dfmt, dm, D, FF, i0 + ii, nt, xk, v);
+                    for (int k = 0; k < nt; ++k) {
+                        const int t = tl[j][k];
+                        acc[ii][t] += lw[j][t] * v[k];
+                    }
+                }
             }
+            for (int ii = 0; ii < DC; ++ii)
+                for (int t = 0; t < T; ++t) y[(size_t) t * D + i0 + ii] = acc[ii][t];
+        }
     });
     if (tprof) {
         const auto p2 = std::chrono::steady_clock::now();
+        tpre += std::chrono::duration<double, std::micro>(p0 - t_entry).count();
         tg += std::chrono::duration<double, std::micro>(p1 - p0).count();
-        td += std::chrono::duration<double, std::micro>(p2 - p1).count();
+        tq += std::chrono::duration<double, std::micro>(p15 - p1).count();
+        td += std::chrono::duration<double, std::micro>(p2 - p15).count();
         if (++np % 200 == 0) {
-            std::fprintf(stderr, "cpu moe phases: gate-up %.1f us, down %.1f us\n", tg / 200, td / 200);
-            tg = td = 0;
+            std::fprintf(stderr, "cpu moe phases: pre %.1f us, gate-up %.1f us, qact %.1f us, down %.1f us\n",
+                         tpre / 200, tg / 200, tq / 200, td / 200);
+            tpre = tg = tq = td = 0;
         }
     }
 }
