@@ -359,20 +359,25 @@ template <uint32_t T, bool SGN = false> inline BlkW load_blk(const RowRef rr, in
         o.s0 = o.s1 = h2f_bits(*(const uint16_t *) (rr.a + 2 * ib));
     } else if constexpr (T == q::Q4_KR) {
         const int b = ib / 8, j = ib % 8, g = j / 2, sh = (j & 1) ? 4 : 0;
-        const uint32_t * wp = (const uint32_t *) (rr.p + b * 128 + g * 32);
+        const sycl::uint4 * wv = (const sycl::uint4 *) (rr.p + b * 128 + g * 32);
+        const sycl::uint4 v0 = wv[0], v1 = wv[1];
         const uint16_t sm = *(const uint16_t *) (rr.a + ib * 2);
         const uint32_t dd = *(const uint32_t *) (rr.a2 + b * 4);
-        for (int k = 0; k < 8; ++k) o.w[k] = (int32_t) ((wp[k] >> sh) & 0x0F0F0F0Fu);
+        for (int k = 0; k < 4; ++k) {
+            o.w[k] = (int32_t) ((v0[k] >> sh) & 0x0F0F0F0Fu);
+            o.w[4 + k] = (int32_t) ((v1[k] >> sh) & 0x0F0F0F0Fu);
+        }
         o.s0 = o.s1 = h2f_bits((uint16_t) (dd & 0xFFFFu)) * (float) (sm & 0xFFu);
         o.mn = h2f_bits((uint16_t) (dd >> 16)) * (float) (sm >> 8);
     } else if constexpr (T == q::Q5_KR) {
-        const uint32_t * wp = (const uint32_t *) (rr.p + 16 * ib);
-        const uint32_t qh = *(const uint32_t *) (rr.a + 8 * ib);
-        const uint16_t sm = *(const uint16_t *) (rr.a + 8 * ib + 4);
+        const sycl::uint4 wv = *(const sycl::uint4 *) (rr.p + 16 * ib);
+        const sycl::uint2 av = *(const sycl::uint2 *) (rr.a + 8 * ib);
+        const uint32_t qh = av[0];
+        const uint16_t sm = (uint16_t) av[1];
         const uint32_t dd = *(const uint32_t *) (rr.a2 + (ib / 8) * 4);
         for (int k = 0; k < 4; ++k) {
-            o.w[k] = (int32_t) ((wp[k] & 0x0F0F0F0Fu) | hi16x4((qh >> (4 * k)) & 0xFu));
-            o.w[4 + k] = (int32_t) (((wp[k] >> 4) & 0x0F0F0F0Fu) | hi16x4((qh >> (16 + 4 * k)) & 0xFu));
+            o.w[k] = (int32_t) ((wv[k] & 0x0F0F0F0Fu) | hi16x4((qh >> (4 * k)) & 0xFu));
+            o.w[4 + k] = (int32_t) (((wv[k] >> 4) & 0x0F0F0F0Fu) | hi16x4((qh >> (16 + 4 * k)) & 0xFu));
         }
         o.s0 = o.s1 = h2f_bits((uint16_t) (dd & 0xFFFFu)) * (float) (sm & 0xFFu);
         o.mn = h2f_bits((uint16_t) (dd >> 16)) * (float) (sm >> 8);
@@ -753,7 +758,7 @@ void mv(sycl::queue & q, const Wt & w, const float * x, float * y, float alpha =
 }
 
 // the experts eid[0..n) of an expert tensor [cols, rows_e, n_expert]; x per slot (xs) or shared (xs = 0)
-void mv_experts(sycl::queue & q, const Wt & w, const int32_t * eid, int n, const float * x, size_t xs, float * y) {
+[[maybe_unused]] void mv_experts(sycl::queue & q, const Wt & w, const int32_t * eid, int n, const float * x, size_t xs, float * y) {
     const int rows_e = (int) w.ne[1];
     const float * xr = act_round(q, w.type, x, (int) (xs ? xs * n : w.ne[0]));
     dispatch(w.type, [&](auto tag) {
@@ -763,7 +768,7 @@ void mv_experts(sycl::queue & q, const Wt & w, const int32_t * eid, int n, const
 }
 
 // the same with each slot's expert at its own base pointer (a hot-expert cache slot or a staging buffer)
-void mv_slots(sycl::queue & q, const Wt & w, const uint8_t * const * base, int n, const float * x, size_t xs, float * y) {
+[[maybe_unused]] void mv_slots(sycl::queue & q, const Wt & w, const uint8_t * const * base, int n, const float * x, size_t xs, float * y) {
     const int rows_e = (int) w.ne[1];
     if (!getenv("Q4_FLOAT_MV")) {
         quant_x(q, x, (int) (xs ? xs * n : w.ne[0]), g_q8);
@@ -5177,6 +5182,38 @@ void k_fmv4(sycl::queue & q, const FSegs S, int cols, int T, const int8_t * xq, 
                 auto loop = [&](auto ftag) {
                     constexpr uint32_t FX = decltype(ftag)::value;
                     for (int ib = ks * SG + lane; ib < nb; ib += SG * KS) {
+#ifdef INK_XE_HPG
+                        // Alchemist (128 GRF/EU): stream 1 BlkW at a time instead of holding NR BlkWs live (~44 GRFs)
+                        if constexpr (NT == 1) {
+                            const sycl::int4 * xv = (const sycl::int4 *) (xq + 32 * ib);
+                            const sycl::int4 x0 = xv[0], x1 = xv[1];
+                            const float xdb = xd[ib], xsb = xs[ib];
+#pragma unroll
+                            for (int j = 0; j < NR; ++j) {
+                                const BlkW b = load_blk<FX>(rr[j], ib, cb);
+                                int32_t i0 = 0, i1 = 0;
+                                for (int k = 0; k < 4; ++k) i0 = dp4a(b.w[k], x0[k], i0);
+                                for (int k = 0; k < 4; ++k) i1 = dp4a(b.w[4 + k], x1[k], i1);
+                                acc[j][0] += xdb * (b.s0 * (float) i0 + b.s1 * (float) i1) - b.mn * xsb;
+                            }
+                        } else {
+#pragma unroll
+                            for (int j = 0; j < NR; ++j) {
+                                const BlkW b = load_blk<FX>(rr[j], ib, cb);
+#pragma unroll
+                                for (int t = 0; t < NT; ++t)
+                                    if (t < T) {
+                                        const sycl::int4 * xv = (const sycl::int4 *) (xq + (size_t) t * cols + 32 * ib);
+                                        const sycl::int4 x0 = xv[0], x1 = xv[1];
+                                        const float xdb = xd[t * nb + ib], xsb = xs[t * nb + ib];
+                                        int32_t i0 = 0, i1 = 0;
+                                        for (int k = 0; k < 4; ++k) i0 = dp4a(b.w[k], x0[k], i0);
+                                        for (int k = 0; k < 4; ++k) i1 = dp4a(b.w[4 + k], x1[k], i1);
+                                        acc[j][t] += xdb * (b.s0 * (float) i0 + b.s1 * (float) i1) - b.mn * xsb;
+                                    }
+                            }
+                        }
+#else
                         BlkW b[NR];
 #pragma unroll
                         for (int j = 0; j < NR; ++j) b[j] = load_blk<FX>(rr[j], ib, cb);
@@ -5194,6 +5231,7 @@ void k_fmv4(sycl::queue & q, const FSegs S, int cols, int T, const int8_t * xq, 
                                     acc[j][t] += xdb * (b[j].s0 * (float) i0 + b[j].s1 * (float) i1) - b[j].mn * xsb;
                                 }
                             }
+#endif
                     }
                 };
                 if constexpr (F2 != F) {
@@ -5243,6 +5281,14 @@ template <uint32_t F, int NR, int KS> void fmv_t(sycl::queue & q, const FSegs & 
 template <uint32_t F> void fmv_v(sycl::queue & q, const FSegs & S, int cols, int T, const int8_t * xq, const float * xd, const float * xs) {
     static const int v = getenv("Q4_FMV") ? atoi(getenv("Q4_FMV")) : -1;
     if (v < 0) {  // measured on the B580 (Q4_FTEST)
+#ifdef INK_XE_HPG
+        // Alchemist (128 GRF/EU): NT-specialized k_fmv4 with NR=2, KS=1 (no SLM/barrier) avoids register spills
+        // and gives both T=1 (35.2 tok/s vs 32.4) and T=2/4 MTP verify compile-time token specialization.
+        bool ev2 = true;
+        for (int i = 0; i < S.n; ++i) ev2 = ev2 && S.s[i].rows % 2 == 0;
+        if (ev2) return fmv_t<F, 2, 1>(q, S, cols, T, xq, xd, xs);
+        return fmv_t<F, 1, 1>(q, S, cols, T, xq, xd, xs);
+#else
         bool ev2 = true, ev4 = true;
         for (int i = 0; i < S.n; ++i) {
             ev2 = ev2 && S.s[i].rows % 2 == 0;
@@ -5252,6 +5298,7 @@ template <uint32_t F> void fmv_v(sycl::queue & q, const FSegs & S, int cols, int
         if (!ev2) return fmv_t<F, 1, 2>(q, S, cols, T, xq, xd, xs);
         if (cols >= 4096) return fmv_t<F, 2, 4>(q, S, cols, T, xq, xd, xs);
         return fmv_t<F, 2, 2>(q, S, cols, T, xq, xd, xs);
+#endif
     }
     bool even = true;
     for (int i = 0; i < S.n; ++i) even = even && S.s[i].rows % 4 == 0;
@@ -5741,26 +5788,50 @@ void k_hcupmix2(sycl::queue & q, int T, const float * lo, int lo_stride, const W
                 sc[e] = h2f_bits(*(const uint16_t *) (wa + (size_t) row * arb + 2 * (lane / 2)));
             }
             sycl::group_barrier(it.get_group());
-            float xv[NT][16];
-#pragma unroll
-            for (int t = 0; t < NT; ++t)
-#pragma unroll
-                for (int k = 0; k < 16; ++k) xv[t][k] = sx[t * RK + lane * 16 + k];
             float pm[NT] = {};
-#pragma unroll
-            for (int e = 0; e < 2; ++e) {
-                const int c = 2 * (sgid % 2) + e;
-                float dt[NT] = {};
-#pragma unroll
-                for (int k = 0; k < 16; ++k) {
-                    const float wk = (float) wv[e][k];
-#pragma unroll
-                    for (int t = 0; t < NT; ++t) dt[t] += wk * xv[t][k];
-                }
+#if defined(INK_XE_HPG)
+            if constexpr (NT > 1) {
+                // Alchemist (128 GRF/EU): keep only 1 token's 16 floats live at a time instead of NT*16 (avoids 172-reg spill)
 #pragma unroll
                 for (int t = 0; t < NT; ++t) {
-                    const float gt = sycl::reduce_over_group(sg, dt[t] * sc[e], sycl::plus<float>());
-                    if (NT == 1 || t < T) pm[t] += xn[(size_t) t * HD + c * D + i] / (1.0f + sycl::exp(-gt));
+                    if (t < T) {
+                        float xv[16];
+#pragma unroll
+                        for (int k = 0; k < 16; ++k) xv[k] = sx[t * RK + lane * 16 + k];
+#pragma unroll
+                        for (int e = 0; e < 2; ++e) {
+                            const int c = 2 * (sgid % 2) + e;
+                            float dt = 0.0f;
+#pragma unroll
+                            for (int k = 0; k < 16; ++k) dt += (float) wv[e][k] * xv[k];
+                            const float gt = sycl::reduce_over_group(sg, dt * sc[e], sycl::plus<float>());
+                            pm[t] += xn[(size_t) t * HD + c * D + i] / (1.0f + sycl::exp(-gt));
+                        }
+                    }
+                }
+            } else
+#endif
+            {
+                float xv[NT][16];
+#pragma unroll
+                for (int t = 0; t < NT; ++t)
+#pragma unroll
+                    for (int k = 0; k < 16; ++k) xv[t][k] = sx[t * RK + lane * 16 + k];
+#pragma unroll
+                for (int e = 0; e < 2; ++e) {
+                    const int c = 2 * (sgid % 2) + e;
+                    float dt[NT] = {};
+#pragma unroll
+                    for (int k = 0; k < 16; ++k) {
+                        const float wk = (float) wv[e][k];
+#pragma unroll
+                        for (int t = 0; t < NT; ++t) dt[t] += wk * xv[t][k];
+                    }
+#pragma unroll
+                    for (int t = 0; t < NT; ++t) {
+                        const float gt = sycl::reduce_over_group(sg, dt[t] * sc[e], sycl::plus<float>());
+                        if (NT == 1 || t < T) pm[t] += xn[(size_t) t * HD + c * D + i] / (1.0f + sycl::exp(-gt));
+                    }
                 }
             }
             if (lane == 0)
@@ -6615,11 +6686,10 @@ sycl::event k_fill(sycl::queue & q, const DCache C, int T, uint32_t * stats, siz
 }
 
 struct TopkSlm {
-    float * p, * scs;
-    int * cm, * se, * used, * prot, * sid, * nj;
-    float * wsel = nullptr;  // [FT * NUF] each selection's weight (unique mode)
-    int * ml = nullptr;      // [FT * NUF] the missing experts
-    int * upos = nullptr, * ul = nullptr;  // [256] unique index of a selected expert, [FT * NUF] expert of a unique index
+    sycl::local_accessor<float, 1> p, scs;
+    sycl::local_accessor<int, 1> cm, se, used, prot, sid, nj;
+    sycl::local_accessor<float, 1> wsel;
+    sycl::local_accessor<int, 1> ml, upos, ul;
 };
 
 // unique mode of topk_body: the batch's distinct experts u < nu (one decode serves every token), uw[u * FT + t] the
@@ -6838,13 +6908,13 @@ inline void topk_body(const sycl::nd_item<1> & it, int T, const float * lg, bool
     }
 }
 
-// router (256 expert rows F32 + the shared expert's gate row, 4 sub-groups a row) and, in the last work-group to
+// router (256 expert rows F32 + the shared expert's gate row, KS sub-groups a row) and, in the last work-group to
 // finish, the top-k / cache selection of topk_body
-template <int NT>
+template <int NT, int KS = 4>
 sycl::event k_router_topk(sycl::queue & q, int T, const float * x, int ldx, const Wt & gi, const Wt & gsh, float * lg, int32_t * ids, float * wts,
                    const uint8_t ** pg, const uint8_t ** pu, const uint8_t ** pd, float * sgate, const DCache C, uint32_t * counter,
                    const UOut U = UOut{}) {
-    constexpr int NE = 256, KS = 4, RPG = 16 / KS;
+    constexpr int NE = 256, RPG = 16 / KS;
     constexpr int ROWS = NE + 1, GROUPS = (ROWS + RPG - 1) / RPG;
     const uint8_t * wp = gi.p, * sp = gsh.p;
     const size_t rb = gi.row_bytes;
@@ -6853,7 +6923,7 @@ sycl::event k_router_topk(sycl::queue & q, int T, const float * x, int ldx, cons
     static const bool cohs = getenv("Q4_PLAIN_LG") == nullptr;
     const bool coh = cohs;
     return q.submit([&](sycl::handler & cgh) {
-        sycl::local_accessor<float, 1> part(16 * NT, cgh), p(NE, cgh), scs(NE, cgh);
+        sycl::local_accessor<float, 1> part(KS > 1 ? 16 * NT : 1, cgh), p(NE, cgh), scs(NE, cgh);
         sycl::local_accessor<int, 1> cm(NE, cgh), se(NE, cgh), used(NE, cgh), prot(NE, cgh), sid(FT * NUF, cgh), nj(1, cgh), last(1, cgh);
         sycl::local_accessor<float, 1> wsel(FT * NUF, cgh);
         sycl::local_accessor<int, 1> upos(NE, cgh), ul(FT * NUF, cgh), ml(FT * NUF, cgh);
@@ -6890,14 +6960,23 @@ sycl::event k_router_topk(sycl::queue & q, int T, const float * x, int ldx, cons
 #pragma unroll
             for (int t = 0; t < NT; ++t) {
                 const float v = sycl::reduce_over_group(sg, acc[t], sycl::plus<float>());
-                if (lane == 0) part[sgid * NT + t] = v;
+                if constexpr (KS == 1) {
+                    if (r < ROWS && lane == 0 && (NT == 1 || t < T)) {
+                        sycl::atomic_ref<float, sycl::memory_order::relaxed, sycl::memory_scope::device> a(lg[(size_t) t * LGS + r]);
+                        a.store(v);
+                    }
+                } else {
+                    if (lane == 0) part[sgid * NT + t] = v;
+                }
             }
-            sycl::group_barrier(it.get_group());
-            if (r < ROWS && ks == 0 && lane < NT && (NT == 1 || lane < T)) {
-                float v = 0.0f;
-                for (int k = 0; k < KS; ++k) v += part[(sgid + k) * NT + lane];
-                sycl::atomic_ref<float, sycl::memory_order::relaxed, sycl::memory_scope::device> a(lg[(size_t) lane * LGS + r]);
-                a.store(v);
+            if constexpr (KS > 1) {
+                sycl::group_barrier(it.get_group());
+                if (r < ROWS && ks == 0 && lane < NT && (NT == 1 || lane < T)) {
+                    float v = 0.0f;
+                    for (int k = 0; k < KS; ++k) v += part[(sgid + k) * NT + lane];
+                    sycl::atomic_ref<float, sycl::memory_order::relaxed, sycl::memory_scope::device> a(lg[(size_t) lane * LGS + r]);
+                    a.store(v);
+                }
             }
             sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::device);
             sycl::group_barrier(it.get_group());
@@ -6909,10 +6988,32 @@ sycl::event k_router_topk(sycl::queue & q, int T, const float * x, int ldx, cons
             if (!last[0]) return;  // uniform
             sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::device);
             if (it.get_local_id(0) == 0) *counter = 0u;
-            const TopkSlm S{&p[0], &scs[0], &cm[0], &se[0], &used[0], &prot[0], &sid[0], &nj[0], &wsel[0], &ml[0], &upos[0], &ul[0]};
+            const TopkSlm S{p, scs, cm, se, used, prot, sid, nj, wsel, ml, upos, ul};
             topk_body(it, T, lg, coh, ids, wts, pg, pu, pd, sgate, C, S, U);
         });
     });
+}
+
+template <int KS>
+sycl::event router_topk_ks(sycl::queue & q, int T, const float * x, int ldx, const Wt & gi, const Wt & gsh, float * lg, int32_t * ids,
+                           float * wts, const uint8_t ** pg, const uint8_t ** pu, const uint8_t ** pd, float * sgate, const DCache & C,
+                           uint32_t * counter, const UOut & U) {
+    if (T == 1) return k_router_topk<1, KS>(q, T, x, ldx, gi, gsh, lg, ids, wts, pg, pu, pd, sgate, C, counter, U);
+    if (T == 2) return k_router_topk<2, KS>(q, T, x, ldx, gi, gsh, lg, ids, wts, pg, pu, pd, sgate, C, counter, U);
+    if (T <= 4) return k_router_topk<4, KS>(q, T, x, ldx, gi, gsh, lg, ids, wts, pg, pu, pd, sgate, C, counter, U);
+    return k_router_topk<FT, KS>(q, T, x, ldx, gi, gsh, lg, ids, wts, pg, pu, pd, sgate, C, counter, U);
+}
+
+sycl::event router_topk(sycl::queue & q, int T, const float * x, int ldx, const Wt & gi, const Wt & gsh, float * lg, int32_t * ids, float * wts,
+                        const uint8_t ** pg, const uint8_t ** pu, const uint8_t ** pd, float * sgate, const DCache & C, uint32_t * counter,
+                        const UOut & U) {
+#ifdef INK_XE_HPG
+    static const int rks = getenv("Q4_RKS") ? atoi(getenv("Q4_RKS")) : 2;  // Alchemist: 33 WGs fits 24 Xe-cores with half SLM/atomic traffic
+#else
+    static const int rks = getenv("Q4_RKS") ? atoi(getenv("Q4_RKS")) : 4;
+#endif
+    if (rks == 2) return router_topk_ks<2>(q, T, x, ldx, gi, gsh, lg, ids, wts, pg, pu, pd, sgate, C, counter, U);
+    return router_topk_ks<4>(q, T, x, ldx, gi, gsh, lg, ids, wts, pg, pu, pd, sgate, C, counter, U);
 }
 
 // the byte ranges of rows [r0, r0 + nr) of a repacked expert matrix (exp_row's planes): copied 4 bytes a work-item
@@ -7047,11 +7148,15 @@ template <uint32_t F, uint32_t FS, int NT>
 void k_fgu5(sycl::queue & q, int T, int FF, int D, const uint8_t * const * pg, const uint8_t * const * pu, const uint8_t * const * pd,
             const uint8_t * const * csrc, const int32_t * nup, const float * uw, size_t dbytes, size_t rb, const Wt wg, const Wt wu,
             const int8_t * xq, const float * xd, const float * xs, int8_t * aq, float * ad, float * as, int8_t * sq, float * sd, float * ss) {
+#ifndef INK_XE_HPG
     constexpr bool cbk = F == q::IQ3_XXS || F == q::IQ3_S || F == IQ3_XXSR || F == IQ3_SR;
+#endif
     constexpr int NDC = 8;
     const int nrb = FF / 32, nb = D / 32, nrout = T * NUF * nrb, nsh = nrb, ndc = T * NUF * NDC;
     q.submit([&](sycl::handler & cgh) {
+#ifndef INK_XE_HPG
         sycl::local_accessor<uint32_t, 1> gcb(cbk ? 512 : 1, cgh);
+#endif
         sycl::local_accessor<float, 1> sa(NT * 32, cgh);
         cgh.parallel_for(sycl::nd_range<1>((size_t) (nrout + nsh + ndc) * 256, 256), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
             const int gi0 = (int) it.get_group(0), l = (int) it.get_local_id(0);
@@ -7087,10 +7192,16 @@ void k_fgu5(sycl::queue & q, int T, int FF, int D, const uint8_t * const * pg, c
                     exp_copy_rows<F>(csrc[3 * u], (uint8_t *) pg[u], rbk * 32, 32, FF, D, l, 256, rb);
                     exp_copy_rows<F>(csrc[3 * u + 1], (uint8_t *) pu[u], rbk * 32, 32, FF, D, l, 256, rb);
                 }
+#ifdef INK_XE_HPG
+                // Alchemist: global L1 codebook avoids SLM staging + barrier overhead (48.5 -> 70.9 GB/s in ftest)
+                cb = Cb{tables::iq3xxs_grid, tables::iq3s_grid};
+                if (cp) sycl::group_barrier(it.get_group());
+#else
                 cb = stage_cb<F>(it, &gcb[0]);
                 if constexpr (!cbk) {
                     if (cp) sycl::group_barrier(it.get_group());  // the copies before the reads (none in CPU mode)
                 }
+#endif
             }
             const auto sg = it.get_sub_group();
             const int lane = (int) sg.get_local_id()[0], sgid = (int) sg.get_group_id()[0];
@@ -7101,6 +7212,39 @@ void k_fgu5(sycl::queue & q, int T, int FF, int D, const uint8_t * const * pg, c
                 auto run = [&](auto ftag, const RowRef (&rg_)[2], const RowRef (&ru)[2], const Cb & c) {
                     constexpr uint32_t FX = decltype(ftag)::value;
                     for (int ib = lane; ib < nb; ib += SG) {
+#ifdef INK_XE_HPG
+                        // Alchemist (128 GRF/EU): stream 1 BlkW at a time instead of holding 4 BlkW live (~44 GRFs)
+                        if constexpr (NT == 1) {
+                            const sycl::int4 * xv = (const sycl::int4 *) (xq + 32 * ib);
+                            const sycl::int4 x0 = xv[0], x1 = xv[1];
+                            const float xdb = xd[ib], xsb = xs[ib];
+                            auto dotx = [&](const BlkW & b) {
+                                int32_t i0 = 0, i1 = 0;
+                                for (int k = 0; k < 4; ++k) i0 = dp4a(b.w[k], x0[k], i0);
+                                for (int k = 0; k < 4; ++k) i1 = dp4a(b.w[4 + k], x1[k], i1);
+                                return xdb * (b.s0 * (float) i0 + b.s1 * (float) i1) - b.mn * xsb;
+                            };
+#pragma unroll
+                            for (int e = 0; e < 2; ++e) {
+                                ag[e][0] += dotx(load_blk<FX>(rg_[e], ib, c));
+                                au[e][0] += dotx(load_blk<FX>(ru[e], ib, c));
+                            }
+                        } else {
+#pragma unroll
+                            for (int e = 0; e < 2; ++e) {
+                                const BlkW bg = load_blk<FX>(rg_[e], ib, c);
+#pragma unroll
+                                for (int t = 0; t < NT; ++t)
+                                    if (t < T && (tmask & (1u << t)))
+                                        ag[e][t] += blk_dot(bg, xq + (size_t) t * D + 32 * ib, xd[t * nb + ib], xs[t * nb + ib]);
+                                const BlkW bu = load_blk<FX>(ru[e], ib, c);
+#pragma unroll
+                                for (int t = 0; t < NT; ++t)
+                                    if (t < T && (tmask & (1u << t)))
+                                        au[e][t] += blk_dot(bu, xq + (size_t) t * D + 32 * ib, xd[t * nb + ib], xs[t * nb + ib]);
+                            }
+                        }
+#else
                         BlkW bg[2], bu[2];
 #pragma unroll
                         for (int e = 0; e < 2; ++e) {
@@ -7118,6 +7262,7 @@ void k_fgu5(sycl::queue & q, int T, int FF, int D, const uint8_t * const * pg, c
                                     au[e][t] += blk_dot(bu[e], xqt, xdb, xsb);
                                 }
                             }
+#endif
                     }
                 };
                 if (shared) {
@@ -7173,12 +7318,20 @@ template <uint32_t FD, uint32_t FS, int NT>
 void k_fdown5(sycl::queue & q, int T, int D, int FF, const uint8_t * const * pd, const int32_t * nup, const float * uw, size_t rb,
               const int8_t * aq, const float * ad, const float * as, const Wt ws, const int8_t * sq, const float * sd, const float * ssum,
               const float * sgate, float * out) {
+#ifndef INK_XE_HPG
     constexpr bool cbk = FD == q::IQ3_XXS || FD == q::IQ3_S || FD == IQ3_XXSR || FD == IQ3_SR;
+#endif
     const int nb = FF / 32;
     q.submit([&](sycl::handler & cgh) {
+#ifndef INK_XE_HPG
         sycl::local_accessor<uint32_t, 1> gcb(cbk ? 512 : 1, cgh);
+#endif
         cgh.parallel_for(sycl::nd_range<1>((size_t) D / 16 * 256, 256), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+#ifdef INK_XE_HPG
+            const Cb cb{tables::iq3xxs_grid, tables::iq3s_grid};
+#else
             const Cb cb = stage_cb<FD>(it, &gcb[0]);
+#endif
             const auto sg = it.get_sub_group();
             const int d = (int) (it.get_group(0) * 16 + sg.get_group_id()[0]);
             const int lane = (int) sg.get_local_id()[0];
@@ -8037,11 +8190,7 @@ void Engine::fused_moe(int il, int T, int pos0, FGraph * rec, const std::functio
     uint32_t * ctr = (uint32_t *) f_ctr_;
     static const bool uq = !getenv("Q4_NO_UNIQ");  // each distinct expert of the batch decoded once
     const UOut U = uq ? UOut{f_uw_, f_nu_} : UOut{};
-    sycl::event rev;
-    if (T == 1) rev = k_router_topk<1>(q_, T, f_mixed_, D, L.gate_inp, L.gate_inp_shexp, f_lg_, f_ids_, f_wts_, pg, pu, pd, f_sg_, C, ctr, U);
-    else if (T == 2) rev = k_router_topk<2>(q_, T, f_mixed_, D, L.gate_inp, L.gate_inp_shexp, f_lg_, f_ids_, f_wts_, pg, pu, pd, f_sg_, C, ctr, U);
-    else if (T <= 4) rev = k_router_topk<4>(q_, T, f_mixed_, D, L.gate_inp, L.gate_inp_shexp, f_lg_, f_ids_, f_wts_, pg, pu, pd, f_sg_, C, ctr, U);
-    else rev = k_router_topk<FT>(q_, T, f_mixed_, D, L.gate_inp, L.gate_inp_shexp, f_lg_, f_ids_, f_wts_, pg, pu, pd, f_sg_, C, ctr, U);
+    sycl::event rev = router_topk(q_, T, f_mixed_, D, L.gate_inp, L.gate_inp_shexp, f_lg_, f_ids_, f_wts_, pg, pu, pd, f_sg_, C, ctr, U);
     MK("moe router");
 
     {  // Q4_ROUTE_LOG: the routed experts of each token and layer (developer aid; syncs every layer)
@@ -8293,11 +8442,16 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
             s1.add(L.qkv_gate, f_qkvz_, QW);
             static const bool mrg = !getenv("Q4_NO_BAMERGE");
             if (mrg && L.qkv_gate.ktype == q::Q5_KR && L.beta_alpha.ktype == q::Q8_0R && QW % 16 == 0) {
-                // one launch: qkvz rows (Q5_KR) then the 64 beta / alpha rows (Q8_0R); 16 rows a work-group
+                // one launch: qkvz rows (Q5_KR) then the 64 beta / alpha rows (Q8_0R)
                 s1.add(L.beta_alpha, f_ba_, 64);
-                if (T == 1) k_fmv4<q::Q5_KR, 1, 2, 2, q::Q8_0R>(q_, s1, D, T, xq, xd, xs);
-                else if (T == 2) k_fmv4<q::Q5_KR, 2, 2, 2, q::Q8_0R>(q_, s1, D, T, xq, xd, xs);
-                else k_fmv4<q::Q5_KR, FT, 2, 2, q::Q8_0R>(q_, s1, D, T, xq, xd, xs);
+#ifdef INK_XE_HPG
+                constexpr int DN_KS = 1;  // Alchemist: no SLM / barrier avoids KS=2 stall on dn qkvz
+#else
+                constexpr int DN_KS = 2;
+#endif
+                if (T == 1) k_fmv4<q::Q5_KR, 1, 2, DN_KS, q::Q8_0R>(q_, s1, D, T, xq, xd, xs);
+                else if (T == 2) k_fmv4<q::Q5_KR, 2, 2, DN_KS, q::Q8_0R>(q_, s1, D, T, xq, xd, xs);
+                else k_fmv4<q::Q5_KR, FT, 2, DN_KS, q::Q8_0R>(q_, s1, D, T, xq, xd, xs);
                 MK("dn qkvz");
             } else {
                 s2.add(L.beta_alpha, f_ba_, 64);
