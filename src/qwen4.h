@@ -284,6 +284,8 @@ private:
     int stage_n_ = 8;
     uint8_t * bstage_ = nullptr;  // prompt staging: a layer's uncached experts
     int bstage_n_ = 0;
+    void * rjobs_ = nullptr;
+    size_t rjobs_cap_ = 0;
     // prompt: the next layer's uncached experts stream in on a second (copy) queue
     std::unique_ptr<sycl::queue> cq_;
     bool pf_on_ = false;

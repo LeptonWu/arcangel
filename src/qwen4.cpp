@@ -2288,8 +2288,8 @@ void Engine::push_cache() {
 void Engine::refresh_cache(bool trunk) {
     const Hp & h = m_.hp;
     if (!slots_) return;
-    pull_cache();
     if (dcache_ && !trunk && nld_ == h.n_layer + (h.has_mtp ? 1 : 0)) return;  // every layer device-managed
+    pull_cache();
     int loads = 0;
     const auto t0 = std::chrono::steady_clock::now();
     {
@@ -2300,6 +2300,21 @@ void Engine::refresh_cache(bool trunk) {
         for (int il = 0; il < nL; ++il)
             for (int e = 0; e < h.n_expert; ++e) cnt_[il][e] += c[(size_t) il * h.n_expert + e];
     }
+    struct RefreshJob {
+        uint8_t * dst;
+        const uint8_t * sg, * su, * sd;
+        uint32_t eg, eu, ed;
+    };
+    const size_t max_jobs = cmap_.size() * (size_t) slots_;
+    if (max_jobs > rjobs_cap_) {
+        RefreshJob * p = sycl::malloc_host<RefreshJob>(max_jobs, q_);
+        if (!p) throw std::runtime_error("qwen4: refresh job alloc failed");
+        allocs_.push_back(p);
+        rjobs_ = p;
+        rjobs_cap_ = max_jobs;
+    }
+    RefreshJob * rjobs = (RefreshJob *) rjobs_;
+    size_t njobs = 0;
     for (int il = 0; il < h.n_layer + (h.has_mtp ? 1 : 0); ++il) {
         if (dcache_ && !trunk && il < nld_) continue;  // the device manages these layers between prompts
         std::vector<int> order(h.n_expert);
@@ -2312,12 +2327,53 @@ void Engine::refresh_cache(bool trunk) {
         for (int sl = 0; sl < slots_; ++sl)
             if (slot_e_[il][sl] < 0 || !want[slot_e_[il][sl]]) free_slots.push_back(sl);
         size_t f = 0;
+        const Layer & L = m_.layers[il];
+        const ExpertSizes & es = esz_[il];
         for (int i = 0; i < slots_ && f < free_slots.size(); ++i)
             if (cmap_[il][order[i]] < 0) {
-                load_slot(il, free_slots[f++], order[i]);
+                const int sl = free_slots[f++], e = order[i];
+                uint8_t * dst = slot_ptr(il, sl);
+                const uint8_t * sg = L.gate_exps.p + (size_t) e * es.g;
+                const uint8_t * su = L.up_exps.p + (size_t) e * es.u;
+                const uint8_t * sd = L.down_exps.p + (size_t) e * es.d;
+                if (((es.g | es.u | es.d) & 15) == 0 &&
+                    ((((uintptr_t) dst | (uintptr_t) sg | (uintptr_t) su | (uintptr_t) sd) & 15) == 0) &&
+                    es.g + es.u + es.d <= UINT32_MAX) {
+                    rjobs[njobs++] = {dst, sg, su, sd, (uint32_t) es.g, (uint32_t) es.u, (uint32_t) es.d};
+                    if (slot_e_[il][sl] >= 0) cmap_[il][slot_e_[il][sl]] = -1;
+                    slot_e_[il][sl] = e;
+                    cmap_[il][e] = sl;
+                } else {
+                    load_slot(il, sl, e);
+                }
                 ++loads;
             }
         if (!dcache_ || il >= nld_) for (double & v : cnt_[il]) v *= 0.8;
+        static const double snorm = getenv("Q4_SCORE_NORM") ? atof(getenv("Q4_SCORE_NORM")) : 0.0;
+        if (dcache_ && il < nld_ && snorm > 0.0) {
+            // Prompt routing accumulates huge raw counts (hundreds/thousands); rescale so the slot boundary stays
+            // on the decode decay scale (~2.0) and gate_admit=1 admits decode experts immediately instead of stalling.
+            const double boundary = cnt_[il][order[slots_ - 1]];
+            const double peak = cnt_[il][order[0]];
+            double scale = 1.0;
+            if (boundary > snorm) scale = snorm / boundary;
+            else if (peak > snorm * 8.0) scale = (snorm * 8.0) / peak;
+            if (scale < 1.0)
+                for (double & v : cnt_[il]) v *= scale;
+        }
+    }
+    if (njobs > 0) {
+        const RefreshJob * jr = rjobs;
+        q_.parallel_for(sycl::nd_range<1>(njobs * 256, 256), [=](sycl::nd_item<1> it) {
+            const RefreshJob & jb = jr[it.get_group(0)];
+            const size_t g16 = jb.eg / 16, u16 = jb.eu / 16, tot = g16 + u16 + jb.ed / 16;
+            sycl::uint4 * d4 = (sycl::uint4 *) jb.dst;
+            const sycl::uint4 * s0 = (const sycl::uint4 *) jb.sg;
+            const sycl::uint4 * s1 = (const sycl::uint4 *) jb.su;
+            const sycl::uint4 * s2 = (const sycl::uint4 *) jb.sd;
+            for (size_t i = it.get_local_id(0); i < tot; i += 256)
+                d4[i] = i < g16 ? s0[i] : i < g16 + u16 ? s1[i - g16] : s2[i - g16 - u16];
+        });
     }
     push_cache();
     if (getenv("Q4_PROF")) {
