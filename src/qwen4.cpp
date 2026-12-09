@@ -2603,9 +2603,11 @@ void Engine::refresh_cache(bool trunk) {
 }
 
 Engine::~Engine() {
+    drain_fills();
     q_.wait();
     if (cq_) cq_->wait();
     if (cq2_) cq2_->wait();
+    if (fq_) fq_->wait();
     for (void * p : allocs_) sycl::free(p, q_);
 }
 
@@ -4931,7 +4933,11 @@ void Engine::moe_b(int il, int T, const float * x, float * out) {
     tk(0);
     // group the (token, expert) pairs by expert (host), tiles of up to NT pairs
     int32_t * mh = b_meta_host_;
+#ifdef INK_XE_HPG
+    const bool kc = !getenv("Q4_MEMCPY_META") && pf_on_;
+#else
     static const bool kc = !getenv("Q4_MEMCPY_META");
+#endif
     if (kc) kcopy(q_, mh, ids, (size_t) T * NU * sizeof(int32_t));
     else q_.memcpy(mh, ids, (size_t) T * NU * sizeof(int32_t));
     q_.wait();
@@ -7059,12 +7065,12 @@ inline void topk_body(const sycl::nd_item<1> & it, int T, const float * lg, bool
             if (up >= 0) U.uw[up * FT + e / NUF] = S.wsel[e];
             else cw[(-1 - up) * FT + e / NUF] = S.wsel[e];
         }
-        if (cpu) {  // the sequence number the host spins on (the activations went to host memory at the kernel's start)
+        if (cpu) {  // the sequence number the host spins on (the activations went to host memory in this work-group)
             sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::system);
             sycl::group_barrier(grp);
             if (e == 0) {
-                sycl::atomic_ref<int32_t, sycl::memory_order::relaxed, sycl::memory_scope::system> a(C.cpuj[CPUJ_INTS]);
-                a.store(C.seq);
+                sycl::atomic_ref<int32_t, sycl::memory_order::acq_rel, sycl::memory_scope::system> a(C.cpuj[CPUJ_INTS]);
+                a.store(C.seq, sycl::memory_order::release);
             }
         }
     }
@@ -7117,12 +7123,6 @@ sycl::event k_router_topk(sycl::queue & q, int T, const float * x, int ldx, cons
                     xs4[i] = *(const sycl::float4 *) (x + (size_t) (i / 512) * ldx + (i % 512) * 4);
                 sycl::group_barrier(it.get_group());
             }
-            if (C.cpuj && it.get_group(0) == 0) {  // CPU mode: the activations into pinned host memory, early (the writes
-                                                   // cross PCIe while the router runs; the tail's fence then finds them done)
-                const int nx = T * C.D / 4;
-                for (int i = (int) it.get_local_id(0); i < nx; i += 256) ((sycl::float4 *) C.cxf)[i] = ((const sycl::float4 *) C.xf)[i];
-                sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::system);
-            }
             float acc[NT] = {};
             if (r < ROWS) {
                 const uint8_t * row = r < NE ? wp + (size_t) r * rb : sp;
@@ -7167,6 +7167,10 @@ sycl::event k_router_topk(sycl::queue & q, int T, const float * x, int ldx, cons
             if (!last[0]) return;  // uniform
             sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::device);
             if (it.get_local_id(0) == 0) *counter = 0u;
+            if (C.cpuj) {  // same work-group as the seq release below: overlaps topk_body and is fenced before seq
+                const int nx = T * C.D / 4;
+                for (int i = (int) it.get_local_id(0); i < nx; i += 256) ((sycl::float4 *) C.cxf)[i] = ((const sycl::float4 *) C.xf)[i];
+            }
             const TopkSlm S{p, scs, cm, se, used, prot, sid, nj, wsel, ml, upos, ul};
             topk_body(it, T, lg, coh, ids, wts, pg, pu, pd, sgate, C, S, U);
         });
@@ -8068,6 +8072,7 @@ void Engine::fused_alloc() {
     f_lo_f_ = dev(FT * 264);
     f_mixed_ = dev(FT * D);
     f_out_ = dev(FT * D);
+    f_cy_ = dev(FT * D);
     f_qkvz_ = dev(FT * 12288);
     f_ba_ = dev(FT * 64);
     f_cv_ = dev(FT * 8192);
@@ -8118,13 +8123,18 @@ void Engine::fused_alloc() {
         const bool cpu_ok = supports_cpu_moe(m_, nld_);
         if (cpu_ok) {
             cpu_ = std::make_shared<CpuMoe>();
-            cpuj_host_ = sycl::malloc_host<int32_t>(CPUJ_INTS + 16, q_);
-            cpuj_host_[CPUJ_INTS] = 0;
+            cpuj_host_ = hosti(CPUJ_INTS + 16);
             cxf_host_ = sycl::malloc_host<float>((size_t) FT * D, q_);
             cy_host_ = sycl::malloc_host<float>((size_t) FT * D, q_);
-            allocs_.insert(allocs_.end(), {(void *) cpuj_host_, (void *) cxf_host_, (void *) cy_host_});
-            jobsl_dev_ = sycl::malloc_host<int32_t>((size_t) nld_ * (1 + 2 * FT * NUF), q_);  // pinned: the host copies
-            allocs_.push_back(jobsl_dev_);
+            jobsl_dev_ = hosti((size_t) nld_ * (1 + 2 * FT * NUF));
+            if (!cxf_host_ || !cy_host_) {
+                if (cxf_host_) sycl::free(cxf_host_, q_);
+                if (cy_host_) sycl::free(cy_host_, q_);
+                cxf_host_ = cy_host_ = nullptr;
+                throw std::runtime_error("qwen4 fused: allocation failed");
+            }
+            allocs_.insert(allocs_.end(), {(void *) cxf_host_, (void *) cy_host_});
+            cpuj_host_[CPUJ_INTS] = 0;
             std::fill(jobsl_dev_, jobsl_dev_ + (size_t) nld_ * (1 + 2 * FT * NUF), 0);
             fq_ = std::make_unique<sycl::queue>(make_queue_in(q_.get_context(), q_.get_device()));
 
@@ -8278,11 +8288,11 @@ void Engine::fforward(int T, int pos0, bool copy_logits) {
                 }
                 cpuj_host_[CPUJ_INTS] = 0;
             }
-            q_.ext_oneapi_graph(*G->segs[i]);
+            sycl::event gev = q_.ext_oneapi_graph(*G->segs[i]);
             if (i < G->split_il.size()) {
                 const int op = G->split_il[i];
                 if (op >= 2000) {
-                    cpu_host(op - 2000, T, op - 2000 + 1, nullptr);
+                    cpu_host(op - 2000, T, op - 2000 + 1, &gev);
                     next_router = op - 2000 + 1;
                 } else if (op >= 1000) fill_layer(op - 1000, T);  // the expert copies: measured slower inside a graph
                 else index_step(op, T, pos0, f_mixed_, false);
@@ -8317,6 +8327,13 @@ void Engine::cpu_host(int il, int T, int seq, const sycl::event * rev) {
     static double tw = 0, tc = 0, nexp = 0;
     static int np = 0;
     const auto c0 = std::chrono::steady_clock::now();
+#ifdef INK_XE_HPG
+    // Alchemist (Xe-HPG) GPU-L3 does not flush host-USM writes (cxf_host_, jobsl_dev_) on in-shader
+    // atomic_fence(release, system); waiting on the router event completes the PIPE_CONTROL flush.
+    if (rev) {
+        const_cast<sycl::event *>(rev)->wait();
+    } else
+#endif
     {  // spin on the sequence number (an event wait takes tens of us to return); a full wait if it never comes
         std::atomic_ref<int32_t> sq(cpuj_host_[CPUJ_INTS]);
         int spins = 0;
@@ -8331,13 +8348,23 @@ void Engine::cpu_host(int il, int T, int seq, const sycl::event * rev) {
     }
     const auto c1 = std::chrono::steady_clock::now();
     static const bool cskip = getenv("Q4_CPU_SKIP") != nullptr;  // timing experiment only (wrong output): the handoff alone
-    const int nc = cskip ? 0 : cpuj_host_[0];
+    const int nc = cskip ? 0 : ((const volatile int32_t *) cpuj_host_)[0];
     if (nc > 0) {
         const CpuMoe::Layer CL{L.gate_exps.ktype, L.down_exps.ktype, L.gate_exps.p, L.up_exps.p, L.down_exps.p, es.g, es.u, es.d, D, FF};
         cpu_->run(CL, nc, cpuj_host_ + 1, (const float *) (cpuj_host_ + 1 + CPUJ_MAX), FT, T, cxf_host_, cy_host_);
-        const float * cy = cy_host_;
-        float * o = f_out_;
-        q_.parallel_for(sycl::range<1>((size_t) T * D), [=](sycl::id<1> i) { o[i] += cy[i]; });
+#ifdef INK_XE_HPG
+        // Copy host output to VRAM so Alchemist EUs never hit stale read-only GPU-L3 lines of cy_host_.
+        q_.memcpy(f_cy_, cy_host_, (size_t) T * D * sizeof(float));
+        const sycl::float4 * cy4 = (const sycl::float4 *) f_cy_;
+#else
+        const sycl::float4 * cy4 = (const sycl::float4 *) cy_host_;
+#endif
+        sycl::float4 * o4 = (sycl::float4 *) f_out_;
+        const size_t n4 = (size_t) T * D / 4;
+        q_.parallel_for(sycl::nd_range<1>((n4 + 255) / 256 * 256, 256), [=](sycl::nd_item<1> it) {
+            const size_t i = it.get_global_id(0);
+            if (i < n4) o4[i] = o4[i] + cy4[i];
+        });
     }
     if (cprof) {
         const auto c2 = std::chrono::steady_clock::now();
@@ -8349,12 +8376,14 @@ void Engine::cpu_host(int il, int T, int seq, const sycl::event * rev) {
             tw = tc = nexp = 0;
         }
     }
-    const int32_t * jb = jobsl_dev_ + (size_t) il * (1 + 2 * FT * NUF);
+    const volatile int32_t * jb_v = (const volatile int32_t *) (jobsl_dev_ + (size_t) il * (1 + 2 * FT * NUF));
+    const int nj_raw = jb_v[0];
     static const int defer = getenv("Q4_DEFER") ? atoi(getenv("Q4_DEFER")) : 1;
-    if (defer && jb[0] > 0) {  // the admitted experts into their slots on the copy engine
+    if (defer && nj_raw > 0) {  // the admitted experts into their slots on the copy engine
+        const int nj = std::min<int>(nj_raw, FT * NUF);
         sycl::event ev;
-        for (int j = 0; j < jb[0]; ++j) {
-            const int m = jb[1 + 2 * j], v = jb[2 + 2 * j];
+        for (int j = 0; j < nj; ++j) {
+            const int m = jb_v[1 + 2 * j], v = jb_v[2 + 2 * j];
             uint8_t * dst = slot_ptr(il, v);
             fq_->memcpy(dst, L.gate_exps.p + (size_t) m * es.g, es.g);
             fq_->memcpy(dst + es.g, L.up_exps.p + (size_t) m * es.u, es.u);

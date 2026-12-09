@@ -213,7 +213,7 @@ private:
     void ftest();  // Q4_FTEST: fused kernel throughput
     bool fused_ = false, can_fuse_ = true;
     float * f_res_ = nullptr, * f_xn_ = nullptr, * f_qd_ = nullptr, * f_qs_ = nullptr, * f_lo_a_ = nullptr, * f_lo_f_ = nullptr;
-    float * f_mixed_ = nullptr, * f_out_ = nullptr, * f_qkvz_ = nullptr, * f_ba_ = nullptr, * f_cv_ = nullptr, * f_gb_ = nullptr;
+    float * f_mixed_ = nullptr, * f_out_ = nullptr, * f_cy_ = nullptr, * f_qkvz_ = nullptr, * f_ba_ = nullptr, * f_cv_ = nullptr, * f_gb_ = nullptr;
     float * f_qf_ = nullptr, * f_kf_ = nullptr, * f_vf_ = nullptr, * f_kr_ = nullptr, * f_lg_ = nullptr, * f_wts_ = nullptr;
     float * f_sg_ = nullptr, * f_ad_ = nullptr, * f_as_ = nullptr, * f_sd_ = nullptr, * f_ss_ = nullptr, * f_emb_ = nullptr;
     float * f_key_ = nullptr, * f_val_ = nullptr, * f_nrm_ = nullptr, * f_logits_ = nullptr, * f_emb_host_ = nullptr;
