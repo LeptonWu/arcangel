@@ -1,0 +1,638 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ArcAngel Chat</title>
+<style>
+  :root {
+    --bg: #0d1117;
+    --panel: #161b22;
+    --panel2: #1f2631;
+    --border: #30363d;
+    --text: #e6edf3;
+    --muted: #8b949e;
+    --accent: #3b82f6;
+    --accent-hover: #2563eb;
+    --danger: #ef4444;
+    --user-bg: #1d3a66;
+    --code-bg: #0b0f14;
+    --ok: #22c55e;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; background: var(--bg); color: var(--text); font: 14px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Ubuntu, sans-serif; }
+  body { display: flex; flex-direction: column; overflow: hidden; }
+
+  header {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    padding: 10px 16px; background: var(--panel); border-bottom: 1px solid var(--border); flex-shrink: 0;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .brand h1 { margin: 0; font-size: 15px; font-weight: 600; letter-spacing: .2px; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px;
+    border-radius: 999px; background: var(--panel2); border: 1px solid var(--border);
+    font-size: 12px; color: var(--muted); white-space: nowrap;
+  }
+  .pill strong { color: var(--text); font-weight: 600; }
+  .ctx-wrap { display: inline-flex; align-items: center; gap: 8px; }
+  .ctx-bar { width: 72px; height: 6px; border-radius: 3px; background: #0a0d12; overflow: hidden; border: 1px solid var(--border); }
+  .ctx-fill { height: 100%; width: 0%; background: var(--accent); transition: width .2s ease; }
+
+  .actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  button {
+    background: var(--panel2); color: var(--text); border: 1px solid var(--border);
+    border-radius: 7px; padding: 6px 11px; font: inherit; font-size: 12.5px; cursor: pointer;
+    transition: background .15s, border-color .15s;
+  }
+  button:hover:not(:disabled) { background: #293241; border-color: #484f58; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  button.primary:hover:not(:disabled) { background: var(--accent-hover); }
+  button.danger { background: rgba(239,68,68,.15); border-color: rgba(239,68,68,.45); color: #fca5a5; }
+  button.danger:hover:not(:disabled) { background: rgba(239,68,68,.28); }
+
+  #settings {
+    display: none; padding: 12px 16px; background: var(--panel); border-bottom: 1px solid var(--border);
+    gap: 12px; flex-wrap: wrap; align-items: flex-end; flex-shrink: 0;
+  }
+  #settings.open { display: flex; }
+  .field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
+  .field input, .field select, .field textarea {
+    background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 6px;
+    padding: 5px 8px; font: inherit; font-size: 12.5px;
+  }
+  .field input[type="number"] { width: 84px; }
+  .field.sys { flex: 1 1 320px; }
+  .field.sys textarea { resize: vertical; min-height: 32px; max-height: 120px; width: 100%; }
+
+  #chat {
+    flex: 1 1 auto; overflow-y: auto; padding: 18px 16px 24px;
+    display: flex; flex-direction: column; gap: 14px;
+  }
+  .empty {
+    margin: auto; text-align: center; max-width: 520px; color: var(--muted);
+    background: var(--panel); border: 1px dashed var(--border); border-radius: 12px; padding: 24px;
+  }
+  .empty h2 { margin: 0 0 8px; font-size: 16px; color: var(--text); }
+
+  .msg { display: flex; flex-direction: column; max-width: 860px; width: 100%; margin: 0 auto; }
+  .msg.user { align-items: flex-end; }
+  .msg.assistant { align-items: flex-start; }
+
+  .bubble {
+    padding: 10px 14px; border-radius: 12px; border: 1px solid var(--border);
+    background: var(--panel); max-width: 100%; overflow-wrap: anywhere;
+  }
+  .msg.user .bubble { background: var(--user-bg); border-color: #2c528c; max-width: 82%; white-space: pre-wrap; }
+  .msg.assistant .bubble { width: 100%; }
+
+  details.think {
+    margin-bottom: 10px; border: 1px solid var(--border); border-radius: 8px;
+    background: rgba(255,255,255,.02); overflow: hidden;
+  }
+  details.think summary {
+    cursor: pointer; padding: 6px 10px; font-size: 12px; color: var(--muted);
+    user-select: none; list-style: none; display: flex; align-items: center; gap: 6px;
+  }
+  details.think summary::-webkit-details-marker { display: none; }
+  details.think summary::before { content: "▸"; display: inline-block; transition: transform .15s; }
+  details.think[open] summary::before { transform: rotate(90deg); }
+  .think-body {
+    padding: 8px 10px 10px; border-top: 1px solid var(--border); color: #a5b1be;
+    font-size: 12.5px; white-space: pre-wrap; max-height: 280px; overflow-y: auto;
+  }
+
+  .md h1, .md h2, .md h3 { margin: 10px 0 6px; line-height: 1.3; }
+  .md h1 { font-size: 17px; } .md h2 { font-size: 15.5px; } .md h3 { font-size: 14.5px; }
+  .md p { margin: 0 0 8px; }
+  .md p:last-child { margin-bottom: 0; }
+  .md ul, .md ol { margin: 4px 0 8px 20px; padding: 0; }
+  .md code.inline {
+    background: var(--panel2); border: 1px solid var(--border); border-radius: 4px;
+    padding: 1px 5px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px;
+  }
+  .code-blk {
+    margin: 8px 0; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: var(--code-bg);
+  }
+  .code-hdr {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 4px 10px; background: var(--panel2); border-bottom: 1px solid var(--border);
+    font-size: 11.5px; color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  .code-hdr button { padding: 2px 8px; font-size: 11px; }
+  .code-blk pre {
+    margin: 0; padding: 10px 12px; overflow-x: auto;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; line-height: 1.45;
+  }
+
+  .meta {
+    margin-top: 5px; font-size: 11.5px; color: var(--muted); display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  }
+  .meta .err { color: #f87171; }
+  .cursor { display: inline-block; width: 7px; height: 14px; background: var(--accent); vertical-align: -2px; animation: blink .9s steps(1) infinite; }
+  @keyframes blink { 50% { opacity: 0; } }
+
+  footer {
+    padding: 10px 16px 14px; background: var(--panel); border-top: 1px solid var(--border); flex-shrink: 0;
+  }
+  .composer {
+    max-width: 860px; margin: 0 auto; display: flex; gap: 8px; align-items: flex-end;
+  }
+  #prompt {
+    flex: 1; resize: none; min-height: 42px; max-height: 200px; padding: 10px 12px;
+    border-radius: 9px; border: 1px solid var(--border); background: var(--bg); color: var(--text);
+    font: inherit; line-height: 1.45; outline: none;
+  }
+  #prompt:focus { border-color: var(--accent); }
+  .hint { max-width: 860px; margin: 5px auto 0; font-size: 11.5px; color: var(--muted); display: flex; justify-content: space-between; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <h1>ArcAngel</h1>
+    <span class="pill" id="model-pill">Connecting...</span>
+    <span class="pill ctx-wrap" id="ctx-pill" title="Engine context used">
+      <span id="ctx-text">ctx 0/0</span>
+      <span class="ctx-bar"><span class="ctx-fill" id="ctx-fill"></span></span>
+    </span>
+    <span class="pill" id="speed-pill" style="display:none"></span>
+  </div>
+  <div class="actions">
+    <button id="btn-regen" title="Regenerate last reply" disabled>Regenerate</button>
+    <button id="btn-settings">Settings</button>
+    <button id="btn-clear">New Chat</button>
+  </div>
+</header>
+
+<section id="settings">
+  <label class="field">
+    Reasoning
+    <select id="cfg-reasoning">
+      <option value="low">low</option>
+      <option value="off">off</option>
+      <option value="high">high</option>
+      <option value="xhigh">xhigh</option>
+    </select>
+  </label>
+  <label class="field">
+    Temp
+    <input id="cfg-temp" type="number" step="0.05" min="0" max="2" value="0.7">
+  </label>
+  <label class="field">
+    top_p
+    <input id="cfg-topp" type="number" step="0.05" min="0" max="1" value="0.95">
+  </label>
+  <label class="field">
+    top_k
+    <input id="cfg-topk" type="number" step="1" min="0" max="512" value="20">
+  </label>
+  <label class="field">
+    max_tokens
+    <input id="cfg-maxtok" type="number" step="256" min="1" placeholder="auto">
+  </label>
+  <label class="field sys">
+    System prompt
+    <textarea id="cfg-system" rows="1" placeholder="Optional system prompt..."></textarea>
+  </label>
+</section>
+
+<main id="chat">
+  <div class="empty" id="empty-state">
+    <h2>ArcAngel Local Chat</h2>
+    <div>OpenAI-compatible SSE streaming with live thinking, token speed, and context tracking.</div>
+  </div>
+</main>
+
+<footer>
+  <div class="composer">
+    <textarea id="prompt" rows="1" placeholder="Ask anything... (Enter to send, Shift+Enter for newline)"></textarea>
+    <button id="btn-stop" class="danger" style="display:none">Stop</button>
+    <button id="btn-send" class="primary">Send</button>
+  </div>
+  <div class="hint">
+    <span>Single-request engine: prefix cache &amp; speculative decoding active automatically</span>
+    <span id="status-text">Ready</span>
+  </div>
+</footer>
+
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const chatEl = $("chat");
+  const promptEl = $("prompt");
+  const btnSend = $("btn-send");
+  const btnStop = $("btn-stop");
+  const btnRegen = $("btn-regen");
+  const btnClear = $("btn-clear");
+  const btnSettings = $("btn-settings");
+  const settingsEl = $("settings");
+  const statusEl = $("status-text");
+
+  const CFG_KEY = "arcangel_chat_cfg_v1";
+  let messages = [];
+  let modelName = "default";
+  let aborter = null;
+  let busy = false;
+
+  const cfgEls = {
+    reasoning: $("cfg-reasoning"),
+    temp: $("cfg-temp"),
+    topp: $("cfg-topp"),
+    topk: $("cfg-topk"),
+    maxtok: $("cfg-maxtok"),
+    system: $("cfg-system"),
+  };
+
+  function loadCfg() {
+    try {
+      const saved = JSON.parse(localStorage.getItem(CFG_KEY) || "{}");
+      if (saved.reasoning !== undefined) cfgEls.reasoning.value = saved.reasoning;
+      if (saved.temp !== undefined) cfgEls.temp.value = saved.temp;
+      if (saved.topp !== undefined) cfgEls.topp.value = saved.topp;
+      if (saved.topk !== undefined) cfgEls.topk.value = saved.topk;
+      if (saved.maxtok !== undefined) cfgEls.maxtok.value = saved.maxtok;
+      if (saved.system !== undefined) cfgEls.system.value = saved.system;
+    } catch {}
+  }
+
+  function saveCfg() {
+    const data = {};
+    for (const [k, el] of Object.entries(cfgEls)) data[k] = el.value;
+    try { localStorage.setItem(CFG_KEY, JSON.stringify(data)); } catch {}
+  }
+  for (const el of Object.values(cfgEls)) el.addEventListener("change", saveCfg);
+  loadCfg();
+
+  btnSettings.addEventListener("click", () => settingsEl.classList.toggle("open"));
+
+  function esc(s) {
+    return s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  }
+
+  function renderInline(line) {
+    let out = "";
+    const parts = line.split(/(`[^`]+`)/g);
+    for (const part of parts) {
+      if (part.startsWith("`") && part.endsWith("`") && part.length >= 2) {
+        out += `<code class="inline">${esc(part.slice(1, -1))}</code>`;
+      } else {
+        let h = esc(part);
+        h = h.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+        h = h.replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>");
+        out += h;
+      }
+    }
+    return out;
+  }
+
+  function renderTextBlock(text) {
+    const lines = text.split("\n");
+    let html = "";
+    let listTag = null;
+    let para = [];
+
+    const flushPara = () => {
+      if (!para.length) return;
+      html += `<p>${para.map(renderInline).join("<br>")}</p>`;
+      para = [];
+    };
+    const closeList = () => {
+      if (listTag) { html += `</${listTag}>`; listTag = null; }
+    };
+
+    for (const ln of lines) {
+      const mh = ln.match(/^(#{1,3})\s+(.*)$/);
+      if (mh) {
+        flushPara(); closeList();
+        const lvl = mh[1].length;
+        html += `<h${lvl}>${renderInline(mh[2])}</h${lvl}>`;
+        continue;
+      }
+      const mul = ln.match(/^\s*[-*]\s+(.*)$/);
+      if (mul) {
+        flushPara();
+        if (listTag !== "ul") { closeList(); html += "<ul>"; listTag = "ul"; }
+        html += `<li>${renderInline(mul[1])}</li>`;
+        continue;
+      }
+      const mol = ln.match(/^\s*\d+\.\s+(.*)$/);
+      if (mol) {
+        flushPara();
+        if (listTag !== "ol") { closeList(); html += "<ol>"; listTag = "ol"; }
+        html += `<li>${renderInline(mol[1])}</li>`;
+        continue;
+      }
+      if (!ln.trim()) {
+        flushPara(); closeList();
+        continue;
+      }
+      closeList();
+      para.push(ln);
+    }
+    flushPara();
+    closeList();
+    return html;
+  }
+
+  function renderMarkdown(src) {
+    if (!src) return "";
+    const segs = src.split(/```/);
+    let html = "";
+    for (let i = 0; i < segs.length; i++) {
+      if (i % 2 === 0) {
+        if (segs[i]) html += renderTextBlock(segs[i]);
+      } else {
+        const nl = segs[i].indexOf("\n");
+        let lang = "code";
+        let code = segs[i];
+        if (nl !== -1 && nl <= 24) {
+          lang = segs[i].slice(0, nl).trim() || "code";
+          code = segs[i].slice(nl + 1);
+        }
+        code = code.replace(/\n$/, "");
+        html += `<div class="code-blk"><div class="code-hdr"><span>${esc(lang)}</span><button type="button" class="copy-btn">Copy</button></div><pre><code>${esc(code)}</code></pre></div>`;
+      }
+    }
+    return html;
+  }
+
+  chatEl.addEventListener("click", async (e) => {
+    const btn = e.target.closest(".copy-btn");
+    if (!btn) return;
+    const pre = btn.closest(".code-blk").querySelector("pre");
+    try {
+      await navigator.clipboard.writeText(pre.textContent);
+      btn.textContent = "Copied";
+      setTimeout(() => { btn.textContent = "Copy"; }, 1200);
+    } catch {
+      btn.textContent = "Failed";
+    }
+  });
+
+  function scrollBottom() {
+    chatEl.scrollTop = chatEl.scrollHeight;
+  }
+
+  async function refreshStats() {
+    try {
+      const [stR, hlR] = await Promise.all([fetch("/stats"), fetch("/health")]);
+      if (!stR.ok) return null;
+      const st = await stR.json();
+      const hl = hlR.ok ? await hlR.json() : {};
+      if (st.name) modelName = st.name;
+      const kv = st.kv_bits ? ` · ${st.kv_bits}-bit KV` : "";
+      const ver = hl.version ? ` · ${hl.version}` : "";
+      $("model-pill").innerHTML = `<strong>${esc(modelName)}</strong>${esc(kv + ver)}`;
+      const used = Number(st.ctx_used || 0);
+      const max = Number(st.n_ctx || 0);
+      const pct = max > 0 ? Math.min(100, (100 * used) / max) : 0;
+      $("ctx-text").textContent = `ctx ${used}/${max}`;
+      $("ctx-fill").style.width = `${pct.toFixed(1)}%`;
+      if (st.last && st.last.gen_tok_s) {
+        const sp = $("speed-pill");
+        const acc = st.last.spec_drafted > 0
+          ? ` · spec ${Math.round((100 * st.last.spec_accepted) / st.last.spec_drafted)}%`
+          : "";
+        sp.style.display = "inline-flex";
+        sp.innerHTML = `<strong>${Number(st.last.gen_tok_s).toFixed(1)}</strong> tok/s${esc(acc)}`;
+      }
+      return st;
+    } catch {
+      return null;
+    }
+  }
+
+  function addUserMsg(text) {
+    const empty = $("empty-state");
+    if (empty) empty.remove();
+    const wrap = document.createElement("div");
+    wrap.className = "msg user";
+    const bub = document.createElement("div");
+    bub.className = "bubble";
+    bub.textContent = text;
+    wrap.appendChild(bub);
+    chatEl.appendChild(wrap);
+    scrollBottom();
+  }
+
+  function addAssistantMsg() {
+    const empty = $("empty-state");
+    if (empty) empty.remove();
+    const wrap = document.createElement("div");
+    wrap.className = "msg assistant";
+    const bub = document.createElement("div");
+    bub.className = "bubble";
+
+    const thinkEl = document.createElement("details");
+    thinkEl.className = "think";
+    thinkEl.style.display = "none";
+    const thinkSum = document.createElement("summary");
+    thinkSum.textContent = "Thinking...";
+    const thinkBody = document.createElement("div");
+    thinkBody.className = "think-body";
+    thinkEl.append(thinkSum, thinkBody);
+
+    const mdEl = document.createElement("div");
+    mdEl.className = "md";
+    mdEl.innerHTML = '<span class="cursor"></span>';
+
+    const metaEl = document.createElement("div");
+    metaEl.className = "meta";
+
+    bub.append(thinkEl, mdEl);
+    wrap.append(bub, metaEl);
+    chatEl.appendChild(wrap);
+    scrollBottom();
+    return { wrap, thinkEl, thinkSum, thinkBody, mdEl, metaEl };
+  }
+
+  function setBusy(v) {
+    busy = v;
+    btnSend.disabled = v;
+    btnClear.disabled = v;
+    btnStop.style.display = v ? "inline-block" : "none";
+    btnRegen.disabled = v || messages.length < 2;
+    statusEl.textContent = v ? "Generating..." : "Ready";
+  }
+
+  async function runCompletion() {
+    const reqMsgs = [];
+    const sys = cfgEls.system.value.trim();
+    if (sys) reqMsgs.push({ role: "system", content: sys });
+    for (const m of messages) reqMsgs.push(m);
+
+    const temp = Math.max(0, Number(cfgEls.temp.value || 0));
+    const body = {
+      model: modelName,
+      messages: reqMsgs,
+      stream: true,
+      stream_options: { include_usage: true },
+      temperature: temp,
+      reasoning_effort: cfgEls.reasoning.value,
+    };
+    if (temp > 0) {
+      const tp = Number(cfgEls.topp.value);
+      const tk = Number(cfgEls.topk.value);
+      if (tp > 0 && tp <= 1) body.top_p = tp;
+      if (tk > 0) body.top_k = Math.round(tk);
+    }
+    const maxTok = Number(cfgEls.maxtok.value);
+    if (maxTok > 0) body.max_tokens = Math.round(maxTok);
+
+    const view = addAssistantMsg();
+    aborter = new AbortController();
+    setBusy(true);
+
+    let thinkText = "";
+    let contentText = "";
+    let errText = "";
+    const t0 = performance.now();
+    let tFirst = null;
+    let renderPending = false;
+
+    const flushView = (final) => {
+      if (thinkText) {
+        view.thinkEl.style.display = "block";
+        view.thinkBody.textContent = thinkText;
+        view.thinkSum.textContent = final
+          ? `Thinking (${thinkText.length} chars)`
+          : `Thinking... (${thinkText.length} chars)`;
+      }
+      if (contentText) {
+        view.mdEl.innerHTML = renderMarkdown(contentText) + (final ? "" : '<span class="cursor"></span>');
+      } else if (final && !errText) {
+        view.mdEl.innerHTML = thinkText ? '<span style="color:var(--muted)">(no final text)</span>' : "";
+      }
+      scrollBottom();
+    };
+
+    const scheduleFlush = () => {
+      if (renderPending) return;
+      renderPending = true;
+      requestAnimationFrame(() => {
+        renderPending = false;
+        flushView(false);
+      });
+    };
+
+    try {
+      const resp = await fetch("/v1/chat/completions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+        signal: aborter.signal,
+      });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}: ${await resp.text()}`);
+
+      const reader = resp.body.getReader();
+      const dec = new TextDecoder();
+      let buf = "";
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let nl;
+        while ((nl = buf.indexOf("\n")) !== -1) {
+          const line = buf.slice(0, nl).trim();
+          buf = buf.slice(nl + 1);
+          if (!line.startsWith("data:")) continue;
+          const payload = line.slice(5).trim();
+          if (payload === "[DONE]") continue;
+          const ev = JSON.parse(payload);
+          if (ev.error) throw new Error(ev.error.message || JSON.stringify(ev.error));
+          const ch = (ev.choices || [])[0];
+          const d = ch ? (ch.delta || {}) : {};
+          const rc = d.reasoning_content || d.reasoning || "";
+          const c = d.content || "";
+          if (rc || c) {
+            if (tFirst === null) tFirst = performance.now();
+            if (rc) thinkText += rc;
+            if (c) contentText += c;
+            scheduleFlush();
+          }
+        }
+      }
+    } catch (e) {
+      if (e.name === "AbortError") {
+        errText = "stopped by user";
+      } else {
+        errText = e.message || String(e);
+      }
+    } finally {
+      flushView(true);
+      if (contentText) messages.push({ role: "assistant", content: contentText });
+      else if (messages.length && messages[messages.length - 1].role === "user" && errText) {
+        // Keep history valid for retry/regenerate
+        messages.push({ role: "assistant", content: "" });
+      }
+      const st = await refreshStats();
+      const parts = [];
+      if (st && st.last) {
+        const l = st.last;
+        const cached = Math.max(0, (l.prompt_tokens || 0) - (l.prompt_processed || 0));
+        parts.push(`prompt ${l.prompt_processed} new` + (cached ? ` / ${cached} cached` : "") + ` (${Number(l.prompt_s || 0).toFixed(2)}s)`);
+        parts.push(`out ${l.completion_tokens} tok @ ${Number(l.gen_tok_s || 0).toFixed(1)} tok/s`);
+        if (l.spec_drafted > 0) parts.push(`spec ${l.spec_accepted}/${l.spec_drafted} (${Math.round((100 * l.spec_accepted) / l.spec_drafted)}%)`);
+      } else {
+        const dt = ((performance.now() - t0) / 1000).toFixed(2);
+        parts.push(`${dt}s`);
+      }
+      if (tFirst !== null) parts.push(`TTFT ${((tFirst - t0) / 1000).toFixed(2)}s`);
+      view.metaEl.innerHTML = `<span>${esc(parts.join(" · "))}</span>` + (errText ? `<span class="err">${esc(errText)}</span>` : "");
+      aborter = null;
+      setBusy(false);
+      promptEl.focus();
+    }
+  }
+
+  function sendPrompt() {
+    if (busy) return;
+    const text = promptEl.value.trim();
+    if (!text) return;
+    promptEl.value = "";
+    promptEl.style.height = "auto";
+    messages.push({ role: "user", content: text });
+    addUserMsg(text);
+    runCompletion();
+  }
+
+  btnSend.addEventListener("click", sendPrompt);
+  btnStop.addEventListener("click", () => { if (aborter) aborter.abort(); });
+
+  btnClear.addEventListener("click", () => {
+    if (busy) return;
+    messages = [];
+    chatEl.innerHTML = '<div class="empty" id="empty-state"><h2>ArcAngel Local Chat</h2><div>OpenAI-compatible SSE streaming with live thinking, token speed, and context tracking.</div></div>';
+    btnRegen.disabled = true;
+    promptEl.focus();
+  });
+
+  btnRegen.addEventListener("click", () => {
+    if (busy || messages.length < 2) return;
+    if (messages[messages.length - 1].role === "assistant") messages.pop();
+    const lastEl = chatEl.lastElementChild;
+    if (lastEl && lastEl.classList.contains("assistant")) lastEl.remove();
+    runCompletion();
+  });
+
+  promptEl.addEventListener("input", () => {
+    promptEl.style.height = "auto";
+    promptEl.style.height = Math.min(200, promptEl.scrollHeight) + "px";
+  });
+
+  promptEl.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      sendPrompt();
+    }
+  });
+
+  refreshStats();
+  promptEl.focus();
+})();
+</script>
+</body>
+</html>

@@ -3,7 +3,7 @@
 
     inkling_server.py --model MODEL.gguf [--n-ctx 32768] [--port 8082] [--reasoning-effort low]
 
-Endpoints: GET /health, GET /v1/models, POST /v1/chat/completions (streaming and not, reasoning in
+Endpoints: GET / (web chat UI), GET /health, GET /v1/models, POST /v1/chat/completions (streaming and not, reasoning in
 `reasoning_content`, OpenAI tool calls). One request at a time; the engine keeps the last conversation, so a
 request that extends it only processes the new tokens. When a request diverges from what the engine holds
 (for example the previous answer re-sent without its reasoning), the engine rolls back to the snapshot taken
@@ -1099,11 +1099,23 @@ def make_handler(server):
             self.wfile.write(data)
 
         def do_GET(self):
-            if self.path == "/health":
+            path = self.path.split("?", 1)[0]
+            if path in ("/", "/index.html"):
+                ui = HERE / "chat.html"
+                if ui.is_file():
+                    data = ui.read_bytes()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.send_header("Cache-Control", "no-cache")
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+            if path == "/health":
                 return self._json(200, {"status": "ok", "version": server.version})
-            if self.path.rstrip("/") == "/v1/models":
+            if path.rstrip("/") == "/v1/models":
                 return self._json(200, {"object": "list", "data": [server.model_info]})
-            if self.path.rstrip("/") == "/stats":
+            if path.rstrip("/") == "/stats":
                 st = dict(server.stats)
                 st["gen_tok_s"] = round(st["completion_tokens"] / st["gen_s"], 2) if st["gen_s"] > 0 else None
                 st["gen_s"] = round(st["gen_s"], 3)
