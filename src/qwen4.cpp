@@ -3086,6 +3086,7 @@ void Engine::mtp_b(int R, int pos0, const int32_t * toks, const float * hin, int
     Q8 q8{b_q_, b_qd_, b_qs_};
     pf_on_ = false;
     static const bool mp = getenv("Q4_MTPPROF") != nullptr;  // where a draft's time goes (waits between stages)
+    if (nlog == 1 && !mp && mtp_fused(R, pos0, toks, hin)) return;
     static double macc[6] = {};
     static int mn = 0;
     auto mt0 = std::chrono::steady_clock::now();
@@ -4382,7 +4383,7 @@ void Engine::attend_xmx(int il, int T, int pos0, const float * qf, float * att) 
 
 void fmvf_one(sycl::queue & q, const Wt & w, float * y, int ldy, int cols, int T, const float * x, int ldx);
 
-void Engine::index_step(int il, int T, int pos0, const float * x, bool update) {
+void Engine::index_step(int il, int T, int pos0, const float * x, bool update, const int32_t * posp) {
     const Hp & h = m_.hp;
     const Layer & L = m_.layers[il];
     const int ID = h.idx_dim, NI = h.idx_heads, P = h.idx_pool, RD = h.rope_dims, topb = h.idx_top_k / P;
@@ -4421,9 +4422,9 @@ void Engine::index_step(int il, int T, int pos0, const float * x, bool update) {
     }
     // list mode when the last query sees more complete blocks than the budget
     const int nv_last = (pos0 + T) / P;
-    sel_on_ = nv_last > topb && !getenv("Q4_DENSE");
+    sel_on_ = posp ? true : (nv_last > topb && !getenv("Q4_DENSE"));
     if (!sel_on_) return;
-    static const bool ip = getenv("Q4_IDXPROF") != nullptr;  // where the selection's time goes (waits between stages)
+    const bool ip = !posp && T <= FT && getenv("Q4_IDXPROF") != nullptr;  // where the selection's time goes (waits between stages)
     static double iacc[4] = {};
     static int icn = 0;
     auto it0 = std::chrono::steady_clock::now();
@@ -4433,9 +4434,9 @@ void Engine::index_step(int il, int T, int pos0, const float * x, bool update) {
         const auto t = std::chrono::steady_clock::now();
         iacc[k] += std::chrono::duration<double, std::micro>(t - it0).count();
         it0 = t;
-        if (k == 3 && ++icn % 352 == 0) {
-            std::fprintf(stderr, "index step (T=%d, %d blocks): query %.0f us, scores %.0f, select %.0f\n", T, (pos0 + T) / P, iacc[0] / 352,
-                         iacc[1] / 352, iacc[3] / 352);
+        if (k == 3 && ++icn % 100 == 0) {
+            std::fprintf(stderr, "index step (T=%d, %d blocks): query %.0f us, scores %.0f, select %.0f\n", T, (pos0 + T) / P, iacc[0] / 100,
+                         iacc[1] / 100, iacc[3] / 100);
             for (double & v : iacc) v = 0;
         }
     };
@@ -4450,6 +4451,7 @@ void Engine::index_step(int il, int T, int pos0, const float * x, bool update) {
     const float * qn = L.idx_q_norm.f32();
     q_.parallel_for(sycl::nd_range<1>((size_t) T * NI * ID, ID), [=](sycl::nd_item<1> it) {
         const int g = (int) it.get_group(0), l = (int) it.get_local_id(0), t = g / NI;
+        const int p0 = posp ? *posp : pos0;
         float * o = qi + (size_t) g * ID;
         const float v = o[l];
         const float ss = sycl::reduce_over_group(it.get_group(), v * v, sycl::plus<float>());
@@ -4458,7 +4460,7 @@ void Engine::index_step(int il, int T, int pos0, const float * x, bool update) {
         o[l] = y;
         sycl::group_barrier(it.get_group());
         if (l < RD / 2) {
-            const float th = (float) (pos0 + t) * sycl::pow(base, -2.0f * (float) l / (float) RD);
+            const float th = (float) (p0 + t) * sycl::pow(base, -2.0f * (float) l / (float) RD);
             const float c = sycl::cos(th), sn = sycl::sin(th), x0 = o[l], x1 = o[l + RD / 2];
             o[l] = x0 * c - x1 * sn;
             o[l + RD / 2] = x0 * sn + x1 * c;
@@ -4466,16 +4468,17 @@ void Engine::index_step(int il, int T, int pos0, const float * x, bool update) {
     });
     IT(0);
     const int nbmax = nv_last;
+    const int sc_stride = posp ? (n_ctx_ / P + 1) : nbmax;
     const float isq = 1.0f / sycl::sqrt((float) ID);
     int32_t * sel = sel_, * seln = sel_n_;
     float * sc = isc_;
     for (int g0 = 0; g0 < T; g0 += SQ) {
         const int nq = std::min(SQ, T - g0);
-        // scores [nq][nbmax]: sum over heads of relu(q_h . k_b) / sqrt(dim); -inf past the query's complete blocks.
+        // scores [nq][sc_stride]: sum over heads of relu(q_h . k_b) / sqrt(dim); -inf past the query's complete blocks.
         // Long prompts: the head products as fp32 GEMMs over block ranges (q [nq * NI][ID] . kp^T), then the relu-sum
 #ifdef INK_MKL
         static const bool igemm = !getenv("Q4_NO_IDX_GEMM");
-        if (igemm && nq * nbmax >= 65536) {
+        if (!posp && igemm && nq * nbmax >= 65536) {
             constexpr int BC = 16384;  // blocks a GEMM (scratch [SQ * NI][BC])
             if (!ic_) {
                 ic_ = sycl::malloc_device<float>((size_t) SQ * NI * BC, q_);
@@ -4497,44 +4500,109 @@ void Engine::index_step(int il, int T, int pos0, const float * x, bool update) {
                         for (int hh = 0; hh < NI; ++hh) sv += sycl::fmax(C[((size_t) tq * NI + hh) * nb + bl], 0.0f);
                         sv *= isq;
                     }
-                    sc[(size_t) tq * nbmax + b] = sv;
+                    sc[(size_t) tq * sc_stride + b] = sv;
                 });
             }
         } else
 #endif
         if (ID == 128 && NI == 4 && !getenv("Q4_OLD_IDXSC")) {
-            // a sub-group per block: lane l holds dims 8 l .. 8 l + 7 (coalesced block reads), the 4 heads' products
-            // summed across the sub-group (a work-item per block read its 512 bytes alone: ~4x slower)
-            const size_t nsg = (size_t) std::min(nbmax, 4096);
-            q_.parallel_for(sycl::nd_range<1>((nsg + 15) / 16 * 256, 256), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
-                const auto sg = it.get_sub_group();
-                const int lane = (int) sg.get_local_id()[0];
-                const int sgi = (int) (it.get_group(0) * 16 + sg.get_group_id()[0]), nsgt = (int) (it.get_group_range(0) * 16);
-                for (int tq = 0; tq < nq; ++tq) {
-                    const int t = g0 + tq, nv = (pos0 + t + 1) / P;
-                    sycl::float4 qa[4], qb[4];
-                    for (int hh = 0; hh < 4; ++hh) {
-                        const sycl::float4 * qv = (const sycl::float4 *) (qi + ((size_t) t * NI + hh) * ID + 8 * lane);
-                        qa[hh] = qv[0];
-                        qb[hh] = qv[1];
-                    }
-                    for (int b = sgi; b < nbmax; b += nsgt) {
-                        float sv = -INFINITY;
-                        if (b < nv) {
-                            const sycl::float4 * kv = (const sycl::float4 *) (kp + (size_t) b * ID + 8 * lane);
-                            const sycl::float4 ka = kv[0], kb = kv[1];
-                            sv = 0.0f;
-                            for (int hh = 0; hh < 4; ++hh) {
-                                const sycl::float4 pa = qa[hh] * ka, pb = qb[hh] * kb;
-                                const float d = sycl::reduce_over_group(sg, pa[0] + pa[1] + pa[2] + pa[3] + pb[0] + pb[1] + pb[2] + pb[3], sycl::plus<float>());
-                                sv += sycl::fmax(d, 0.0f);
+#ifdef INK_XE_HPG
+            const bool use_sg8 = nq <= FT;
+#else
+            const bool use_sg8 = posp != nullptr && nq <= FT;
+#endif
+            if (use_sg8) {
+                // SIMD8 + SLM queries (at most 8 KB): avoids 64-GRF q-array spill on Xe-HPG and works inside a graph (*posp)
+                const int nsg_launch = posp ? std::min(n_ctx_ / P + 1, 2048) : std::min(nbmax, 4096);
+                const size_t nwg = (size_t) (nsg_launch + 31) / 32;
+                auto launch_scores_sg8 = [&](auto ntc) {
+                    constexpr int NT = decltype(ntc)::value;
+                    q_.submit([&](sycl::handler & cgh) {
+                        sycl::local_accessor<sycl::float4, 1> sQ((size_t) NT * 4 * 32, cgh);
+                        cgh.parallel_for(sycl::nd_range<1>(nwg * 256, 256), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(8)]] {
+                            const int l = (int) it.get_local_id(0);
+                            const sycl::float4 * qi4 = (const sycl::float4 *) (qi + (size_t) g0 * NI * ID);
+                            const int q4 = nq * 4 * 32;
+                            for (int i = l; i < q4; i += 256) sQ[i] = qi4[i];
+                            sycl::group_barrier(it.get_group());
+                            const int p0 = posp ? *posp : pos0;
+                            const int nb = (p0 + T) / P;
+                            const auto sg = it.get_sub_group();
+                            const int lane = (int) sg.get_local_id()[0];
+                            const int sgi = (int) (it.get_group(0) * 32 + sg.get_group_id()[0]), nsgt = (int) (it.get_group_range(0) * 32);
+                            for (int b = sgi; b < nb; b += nsgt) {
+                                float d[NT][4] = {};
+                                const sycl::float4 * kv4 = (const sycl::float4 *) (kp + (size_t) b * ID);
+#pragma unroll
+                                for (int k = 0; k < 4; ++k) {
+                                    const sycl::float4 kv = kv4[k * 8 + lane];
+#pragma unroll
+                                    for (int tq = 0; tq < NT; ++tq) {
+                                        if (NT == 1 || tq < nq) {
+#pragma unroll
+                                            for (int hh = 0; hh < 4; ++hh) {
+                                                const sycl::float4 qv = sQ[(tq * 4 + hh) * 32 + k * 8 + lane];
+                                                d[tq][hh] += qv[0] * kv[0] + qv[1] * kv[1] + qv[2] * kv[2] + qv[3] * kv[3];
+                                            }
+                                        }
+                                    }
+                                }
+#pragma unroll
+                                for (int tq = 0; tq < NT; ++tq) {
+                                    if (NT == 1 || tq < nq) {
+                                        const int nv = (p0 + g0 + tq + 1) / P;
+                                        float sv = -INFINITY;
+                                        if (b < nv) {
+                                            sv = 0.0f;
+#pragma unroll
+                                            for (int hh = 0; hh < 4; ++hh)
+                                                sv += sycl::fmax(sycl::reduce_over_group(sg, d[tq][hh], sycl::plus<float>()), 0.0f);
+                                            sv *= isq;
+                                        }
+                                        if (lane == 0) sc[(size_t) tq * sc_stride + b] = sv;
+                                    }
+                                }
                             }
-                            sv *= isq;
+                        });
+                    });
+                };
+                if (nq == 1) launch_scores_sg8(std::integral_constant<int, 1>{});
+                else if (nq == 2) launch_scores_sg8(std::integral_constant<int, 2>{});
+                else launch_scores_sg8(std::integral_constant<int, FT>{});
+            } else {
+                // a sub-group per block: lane l holds dims 8 l .. 8 l + 7 (coalesced block reads), the 4 heads' products
+                // summed across the sub-group (a work-item per block read its 512 bytes alone: ~4x slower)
+                const size_t nsg = (size_t) std::min(nbmax, 4096);
+                q_.parallel_for(sycl::nd_range<1>((nsg + 15) / 16 * 256, 256), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+                    const auto sg = it.get_sub_group();
+                    const int lane = (int) sg.get_local_id()[0];
+                    const int sgi = (int) (it.get_group(0) * 16 + sg.get_group_id()[0]), nsgt = (int) (it.get_group_range(0) * 16);
+                    for (int tq = 0; tq < nq; ++tq) {
+                        const int t = g0 + tq, nv = (pos0 + t + 1) / P;
+                        sycl::float4 qa[4], qb[4];
+                        for (int hh = 0; hh < 4; ++hh) {
+                            const sycl::float4 * qv = (const sycl::float4 *) (qi + ((size_t) t * NI + hh) * ID + 8 * lane);
+                            qa[hh] = qv[0];
+                            qb[hh] = qv[1];
                         }
-                        if (lane == 0) sc[(size_t) tq * nbmax + b] = sv;
+                        for (int b = sgi; b < nbmax; b += nsgt) {
+                            float sv = -INFINITY;
+                            if (b < nv) {
+                                const sycl::float4 * kv = (const sycl::float4 *) (kp + (size_t) b * ID + 8 * lane);
+                                const sycl::float4 ka = kv[0], kb = kv[1];
+                                sv = 0.0f;
+                                for (int hh = 0; hh < 4; ++hh) {
+                                    const sycl::float4 pa = qa[hh] * ka, pb = qb[hh] * kb;
+                                    const float d = sycl::reduce_over_group(sg, pa[0] + pa[1] + pa[2] + pa[3] + pb[0] + pb[1] + pb[2] + pb[3], sycl::plus<float>());
+                                    sv += sycl::fmax(d, 0.0f);
+                                }
+                                sv *= isq;
+                            }
+                            if (lane == 0) sc[(size_t) tq * sc_stride + b] = sv;
+                        }
                     }
-                }
-            });
+                });
+            }
         } else
         q_.parallel_for(sycl::range<2>((size_t) nq, (size_t) nbmax), [=](sycl::item<2> it) {
             const int tq = (int) it[0], b = (int) it[1], t = g0 + tq;
@@ -4551,29 +4619,36 @@ void Engine::index_step(int il, int T, int pos0, const float * x, bool update) {
                 }
                 s *= isq;
             }
-            sc[(size_t) tq * nbmax + b] = s;
+            sc[(size_t) tq * sc_stride + b] = s;
         });
         IT(1);
         // per query: the top `topb` blocks (threshold by bisection on the float bits; scores >= 0), then the tail
+#ifdef INK_XE_HPG
+        static const int SWs = getenv("Q4_IDX_SW") ? atoi(getenv("Q4_IDX_SW")) : 512;  // work-group size of the selection
+        constexpr int UMAX = 16;  // 16 * 512 = 8192 blocks = 32k ctx; avoids 128-GRF spill on Alchemist
+#else
         static const int SWs = getenv("Q4_IDX_SW") ? atoi(getenv("Q4_IDX_SW")) : 1024;  // work-group size of the selection
+        constexpr int UMAX = 32;
+#endif
         const int SW = SWs;
         static const bool regs_s = !getenv("Q4_IDX_NOREG");
         const bool regs = regs_s;
         q_.submit([&](sycl::handler & cgh) {
             sycl::local_accessor<int, 1> ctr(2, cgh);
-            cgh.parallel_for(sycl::nd_range<1>((size_t) nq * SW, SW), [=](sycl::nd_item<1> it) {
+            cgh.parallel_for(sycl::nd_range<1>((size_t) nq * SW, SW), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
                 const auto grp = it.get_group();
-                const int tq = (int) it.get_group(0), l = (int) it.get_local_id(0), t = g0 + tq, p = pos0 + t;
+                const int p0 = posp ? *posp : pos0;
+                const int tq = (int) it.get_group(0), l = (int) it.get_local_id(0), t = g0 + tq, p = p0 + t;
                 const int nv = (p + 1) / P;
-                const float * s = sc + (size_t) tq * nbmax;
+                const float * s = sc + (size_t) tq * sc_stride;
                 int32_t * out = sel + (size_t) t * SEL_MAX;
                 const int take = sycl::min(nv, topb);
                 uint32_t thr = 0;
-                if (nv > topb && nv <= 32 * SW && regs) {
-                    // the same search with this thread's scores in registers (up to 32 a thread: ~131k context at 1024)
-                    uint32_t u[32];
+                if (nv > topb && nv <= UMAX * SW && regs) {
+                    // the same search with this thread's scores in registers
+                    uint32_t u[UMAX];
 #pragma unroll
-                    for (int k = 0; k < 32; ++k) {
+                    for (int k = 0; k < UMAX; ++k) {
                         const int b = l + k * SW;
                         u[k] = b < nv && s[b] >= 0.0f ? sycl::bit_cast<uint32_t>(s[b]) : 0u;
                     }
@@ -4582,7 +4657,7 @@ void Engine::index_step(int il, int T, int pos0, const float * x, bool update) {
                         const uint32_t mid = lo + (hi - lo + 1) / 2;
                         int c = 0;
 #pragma unroll
-                        for (int k = 0; k < 32; ++k) c += u[k] >= mid;
+                        for (int k = 0; k < UMAX; ++k) c += u[k] >= mid;
                         c = sycl::reduce_over_group(grp, c, sycl::plus<int>());
                         if (c >= topb) lo = mid;
                         else hi = mid - 1;
@@ -6559,6 +6634,7 @@ struct DCache {
     int nadm = 1 << 20;  // CPU mode: the most misses a pass admits (read over PCIe by the GPU, cached); the rest the CPU computes
     int seq = 0;  // written to cpuj[CPUJ_INTS] (system scope) once the list and activations are in host memory
     int forcehit = 0;                 // timing experiments only (Q4_DC_FORCEHIT, wrong output): expert m read from slot m % S
+    int gate_admit = 0;               // only admit a missed expert when its decayed score beats the victim slot
     uint8_t * slot(int sl) const { return sl < S1 ? cache + (size_t) sl * total : cache2 + (size_t) (sl - S1) * total; }
 };
 
@@ -6629,7 +6705,7 @@ void k_ftopk2(sycl::queue & q, int T, const float * lg, int32_t * ids, float * w
                 }
                 const float best = sycl::reduce_over_group(grp, key, sycl::minimum<float>());
                 const int v = sycl::reduce_over_group(grp, key == best && best < INFINITY ? e : 1 << 30, sycl::minimum<int>());
-                if (v < C.S && e == 0) {
+                if (v < C.S && (!C.gate_admit || scs[m] > best) && e == 0) {
                     const int old = se[v];
                     if (old >= 0) cm[old] = -1;
                     se[v] = m;
@@ -6797,7 +6873,7 @@ inline void topk_body(const sycl::nd_item<1> & it, int T, const float * lg, bool
         const bool miss = S.used[e] > 0 && S.cm[e] < 0 && !C.forcehit;
         missd = miss;
         const int nmiss = sycl::reduce_over_group(grp, miss ? 1 : 0, sycl::plus<int>());
-        if (C.cpuj) {  // CPU mode: the misses by score, highest first (the cache admits the first nadm)
+        if (C.cpuj || C.gate_admit) {  // highest score first so admitted experts beat the lowest-scored slots
             if (miss) {
                 int mr = 0;
                 const float sc = S.scs[e];
@@ -6817,6 +6893,7 @@ inline void topk_body(const sycl::nd_item<1> & it, int T, const float * lg, bool
         S.p[e] = key;
         const int ncand = sycl::reduce_over_group(grp, key < INFINITY ? 1 : 0, sycl::plus<int>());
         sycl::group_barrier(grp);
+        int did_adm = 0;
         if (nadm > 0 && key < INFINITY) {  // nadm uniform
             int rk = 0;
             for (int j = 0; j < C.S; ++j) {
@@ -6825,15 +6902,19 @@ inline void topk_body(const sycl::nd_item<1> & it, int T, const float * lg, bool
             }
             if (rk < nadm) {
                 const int m = S.ml[rk], old = S.se[e];
-                if (old >= 0) S.cm[old] = -1;  // distinct slots hold distinct experts, none of them missing
-                S.se[e] = m;
-                S.cm[m] = e;
-                S.prot[e] = 1;
-                C.jobs[1 + 2 * rk] = m;
-                C.jobs[2 + 2 * rk] = e;
+                if (!C.gate_admit || S.scs[m] > key) {
+                    if (old >= 0) S.cm[old] = -1;  // distinct slots hold distinct experts, none of them missing
+                    S.se[e] = m;
+                    S.cm[m] = e;
+                    S.prot[e] = 1;
+                    C.jobs[1 + 2 * rk] = m;
+                    C.jobs[2 + 2 * rk] = e;
+                    did_adm = 1;
+                }
             }
         }
-        if (e == 0) S.nj[0] = sycl::min(nadm, ncand);
+        const int nj = C.gate_admit ? sycl::reduce_over_group(grp, did_adm, sycl::plus<int>()) : sycl::min(nadm, ncand);
+        if (e == 0) S.nj[0] = nj;
         if (C.stat) {
             const int nused = sycl::reduce_over_group(grp, S.used[e] > 0 ? 1 : 0, sycl::plus<int>());
             if (e == 0) {
@@ -7992,12 +8073,13 @@ struct Engine::FGraph {
 void Engine::fill_layer(int il, int T) {
     const Hp & h = m_.hp;
     const ExpertSizes & es = esz_[il];
-    static const bool kprof = getenv("Q4_KPROF") != nullptr;
+    static const bool kprof = getenv("Q4_KPROF") && std::string(getenv("Q4_KPROF")) != "0";
+    static const bool missprof = getenv("Q4_MISSPROF") && std::string(getenv("Q4_MISSPROF")) != "0";
     DCache C{cmap_dev_ + (size_t) il * h.n_expert, slote_dev_ + (size_t) il * std::max(slots_, 1), score_dev_ + (size_t) il * h.n_expert,
              hptr_dev_ + (size_t) il * h.n_expert * 3, cache_[il], es.g, es.u, es.d, es.total, slots_, 0.0f, jobs_dev_};
     C.cache2 = lend_ ? cache2_[il] : nullptr;
     C.S1 = S1_;
-    k_fill(q_, C, T, kprof ? (uint32_t *) f_miss_ : nullptr, 0, es.g + es.u + es.d);
+    k_fill(q_, C, T, (kprof || missprof) ? (uint32_t *) f_miss_ : nullptr, 0, es.g + es.u + es.d);
 }
 
 // the n-gram rows of the pass (host, from the mapped table: page faults when not resident) into f_emb_host_
@@ -8027,7 +8109,13 @@ void Engine::fforward(int T, int pos0, bool copy_logits) {
     const int topb = h.idx_top_k / h.idx_pool;
     static const bool dense = getenv("Q4_DENSE") != nullptr;
     const bool sel = (pos0 + T) / h.idx_pool > topb && !dense;
-    static const bool nograph = !getenv("Q4_GRAPH") || getenv("Q4_KPROF") || getenv("Q4_SKIP");  // graphs measured slower
+    static const bool kprof_on = getenv("Q4_KPROF") && std::string(getenv("Q4_KPROF")) != "0";
+#ifdef INK_XE_HPG
+    // Alchemist / i915: SYCL command graphs cut submission overhead (+35% decode speed on Arc A580); Q4_GRAPH=0 disables.
+    static const bool nograph = (getenv("Q4_GRAPH") && std::string(getenv("Q4_GRAPH")) == "0") || kprof_on || getenv("Q4_SKIP");
+#else
+    static const bool nograph = !getenv("Q4_GRAPH") || kprof_on || getenv("Q4_SKIP");  // graphs measured slower
+#endif
     if (nograph) {
         static const bool hp = getenv("Q4_HOSTPROF") != nullptr;
         const auto h0 = std::chrono::steady_clock::now();
@@ -8081,8 +8169,20 @@ void Engine::fforward(int T, int pos0, bool copy_logits) {
             }
         }
         sel_on_ = sel;
+        if (dcache_) dcache_dirty_ = true;
     }
     q_.wait();
+    static const bool missprof = getenv("Q4_MISSPROF") && std::string(getenv("Q4_MISSPROF")) != "0";
+    if (missprof && !kprof_on) {
+        static int mcnt = 0;
+        if (++mcnt % 32 == 0) {
+            uint32_t mc[2];
+            q_.memcpy(mc, f_miss_, sizeof mc).wait();
+            q_.fill((uint32_t *) f_miss_, 0u, 2).wait();
+            std::fprintf(stderr, "missprof (last 32 passes, T=%d, pos=%d): expert misses %u of %u (%.1f%%)\n", T, pos0, mc[1], mc[0],
+                         100.0 * mc[1] / std::max(1u, mc[0]));
+        }
+    }
     if (copy_logits) f_logits_host_.assign(f_lhost_, f_lhost_ + (size_t) T * h.n_vocab);
 }
 
@@ -8152,7 +8252,8 @@ void Engine::fused_moe(int il, int T, int pos0, FGraph * rec, const std::functio
     const Hp & h = m_.hp;
     const Layer & L = m_.layers[il];
     const int D = h.n_embd;
-    static const bool kprof = getenv("Q4_KPROF") != nullptr;
+    static const bool kprof = getenv("Q4_KPROF") && std::string(getenv("Q4_KPROF")) != "0";
+    static const bool missprof = getenv("Q4_MISSPROF") && std::string(getenv("Q4_MISSPROF")) != "0";
     int8_t * xq = f_q_;
     float * xd = f_qd_, * xs = f_qs_;
     const ExpertSizes & es = esz_[il];
@@ -8163,7 +8264,9 @@ void Engine::fused_moe(int il, int T, int pos0, FGraph * rec, const std::functio
     C.S1 = S1_;
     static const int forcehit = getenv("Q4_DC_FORCEHIT") ? 1 : 0;
     C.forcehit = forcehit;
-    if (kprof && !rec) C.stat = (uint32_t *) f_miss_;
+    static const int gate_admit = getenv("Q4_ADMIT_GATE") ? atoi(getenv("Q4_ADMIT_GATE")) : 0;
+    C.gate_admit = gate_admit;
+    if ((kprof && !rec) || missprof) C.stat = (uint32_t *) f_miss_;
     const bool cpum = cpu_ && !forcehit;
     if (cpum) {
         C.cpuj = cpuj_host_;
@@ -8330,11 +8433,28 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
     const bool sk_hc = skip.find("hc") != std::string::npos, sk_dn = skip.find("dn") != std::string::npos,
                sk_qsa = skip.find("qsa") != std::string::npos, sk_moe = skip.find("moe") != std::string::npos,
                sk_head = skip.find("head") != std::string::npos, sk_ple = skip.find("ple") != std::string::npos;
-    // Q4_KPROF (needs a profiling queue): device time between markers, per label, printed every 32 steps
-    static const bool kprof = getenv("Q4_KPROF") != nullptr;
+    // Q4_KPROF: per-label timing printed every 32 steps. Under L0_IMM=0 (Alchemist/i915) or on queues without
+    // enable_profiling (inkling_server.py), Level Zero barrier timestamps wrap/fail, so use host-synced wall timing
+    // by default on Xe-HPG (Q4_KPROF=gpu forces GPU barrier timestamps; Q4_KPROF=wall forces host-synced timing).
+    static const char * kpe = getenv("Q4_KPROF");
+    static const bool kprof = kpe != nullptr && std::string(kpe) != "0";
+    static const bool missprof = getenv("Q4_MISSPROF") && std::string(getenv("Q4_MISSPROF")) != "0";
+    const bool kprof_has_q = kprof && q_.has_property<sycl::property::queue::enable_profiling>();
+#ifdef INK_XE_HPG
+    const bool kprof_wall = kprof && (!kprof_has_q || std::string(kpe) != "gpu");
+#else
+    const bool kprof_wall = kprof && (!kprof_has_q || std::string(kpe) == "wall");
+#endif
     std::vector<std::pair<const char *, sycl::event>> marks;
+    std::vector<std::pair<const char *, std::chrono::steady_clock::time_point>> wmarks;
     auto MK = [&](const char * lab) {
-        if (kprof) marks.emplace_back(lab, q_.ext_oneapi_submit_barrier());
+        if (!kprof) return;
+        if (kprof_wall) {
+            q_.wait();
+            wmarks.emplace_back(lab, std::chrono::steady_clock::now());
+        } else {
+            marks.emplace_back(lab, q_.ext_oneapi_submit_barrier());
+        }
     };
     // Q4_FDUMP=pos: token 0's intermediate buffers of the pass at that position, to /tmp-free files q4dump_T<T>.bin
     static const int dpos = getenv("Q4_FDUMP") ? atoi(getenv("Q4_FDUMP")) : -1;
@@ -8491,9 +8611,12 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
             MK("qsa rope");
             k_pool(q_, T, f_pos_, kraw_[il], kring_, L.idx_k_norm.f32(), kpl_[il], h.rope_base, h.rope_dims, eps);
             MK("qsa pool");
-            // the selection (list mode) once past top_k / pool blocks: host-driven, outside a recorded graph
+            // the selection (list mode) once past top_k / pool blocks: record directly in the graph using *f_pos_
+            // so long-context decode stays in one SYCL graph (Q4_IDX_CUT=1 or Q4_IDXPROF=1 restores host-side cuts).
+            static const bool idx_cut = getenv("Q4_IDX_CUT") != nullptr || getenv("Q4_IDXPROF") != nullptr;
             if (!rec) index_step(il, T, pos0, f_mixed_, false);
-            else if (sel) rec->cut(il);
+            else if (sel && idx_cut) rec->cut(il);
+            else if (sel) index_step(il, T, pos0, f_mixed_, false, f_pos_);
             MK("qsa index");
             const int32_t * sl = sel ? sel_ : nullptr;
             static const bool oldatt = getenv("Q4_OLD_FATTN") != nullptr;
@@ -8532,7 +8655,7 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
             MK("moe router");
             const ExpertSizes & es = esz_[il];
             ExpPtrs E{cmap_dev_ + (size_t) il * h.n_expert, hptr_dev_ + (size_t) il * h.n_expert * 3, cnt_dev_ + (size_t) il * h.n_expert,
-                      cache_[il], es.g, es.u, es.total, getenv("Q4_FORCEHIT") ? slots_ : 0, kprof ? (uint32_t *) f_miss_ : nullptr};
+                      cache_[il], es.g, es.u, es.total, getenv("Q4_FORCEHIT") ? slots_ : 0, (kprof || missprof) ? (uint32_t *) f_miss_ : nullptr};
             E.cache2 = lend_ ? cache2_[il] : nullptr;
             E.S1 = S1_;
             const uint8_t ** pg = f_ptr_, ** pu = f_ptr_ + FT * NUF, ** pd = f_ptr_ + 2 * FT * NUF;
@@ -8542,6 +8665,8 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
                          hptr_dev_ + (size_t) il * h.n_expert * 3, cache_[il], es.g, es.u, es.d, es.total, slots_, decay, jobs_dev_};
                 C.cache2 = lend_ ? cache2_[il] : nullptr;
                 C.S1 = S1_;
+                static const int gate_admit = getenv("Q4_ADMIT_GATE") ? atoi(getenv("Q4_ADMIT_GATE")) : 0;
+                C.gate_admit = gate_admit;
                 k_ftopk2(q_, T, f_lg_, f_ids_, f_wts_, pg, pu, pd, f_sg_, C);
                 MK("moe topk");
                 static const bool split = getenv("Q4_FILL_SPLIT") != nullptr;  // measured: no gain
@@ -8550,7 +8675,7 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
                     const sycl::event e1 = q_.ext_oneapi_submit_barrier();
                     cq2_->ext_oneapi_submit_barrier({e1});
                     down_ev = k_fill(*cq2_, C, T, nullptr, es.g + es.u, es.g + es.u + es.d);
-                    k_fill(q_, C, T, kprof ? (uint32_t *) f_miss_ : nullptr, 0, es.g + es.u);
+                    k_fill(q_, C, T, (kprof || missprof) ? (uint32_t *) f_miss_ : nullptr, 0, es.g + es.u);
                 } else if (rec) {
                     rec->cut(1000 + il);
                 } else if (!getenv("Q4_NOFILL")) {  // Q4_NOFILL: timing experiments only (wrong output)
@@ -8655,30 +8780,167 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
     if (copy_logits) q_.memcpy(f_lhost_, f_logits_, (size_t) T * V * sizeof(float));
     if (df) std::fclose(df);
     if (rec) return;
-    if (kprof) q_.wait();
-    if (kprof && marks.size() > 1) {
+    if (kprof && !kprof_wall) q_.wait();
+    if (kprof && (kprof_wall ? wmarks.size() > 1 : marks.size() > 1)) {
         static std::map<int, std::map<std::string, double>> accs;  // per pass width T
         static std::map<int, int> ns;
+        static std::map<int, uint64_t> bads;
         auto & acc = accs[T];
         int & n = ns[T];
-        uint64_t prev = marks[0].second.get_profiling_info<sycl::info::event_profiling::command_end>();
-        for (size_t i = 1; i < marks.size(); ++i) {
-            const uint64_t e = marks[i].second.get_profiling_info<sycl::info::event_profiling::command_end>();
-            acc[marks[i].first] += (double) (e - prev) / 1e6;
-            prev = e;
+        uint64_t & bad = bads[T];
+        if (kprof_wall) {
+            for (size_t i = 1; i < wmarks.size(); ++i)
+                acc[wmarks[i].first] += std::chrono::duration<double, std::milli>(wmarks[i].second - wmarks[i - 1].second).count();
+        } else {
+            uint64_t prev = marks[0].second.get_profiling_info<sycl::info::event_profiling::command_end>();
+            for (size_t i = 1; i < marks.size(); ++i) {
+                const uint64_t e = marks[i].second.get_profiling_info<sycl::info::event_profiling::command_end>();
+                if (e >= prev && (e - prev) < 10000000000ull) acc[marks[i].first] += (double) (e - prev) / 1e6;
+                else ++bad;
+                prev = e;
+            }
         }
         if (++n % 32 == 0) {
             double tot = 0;
             for (auto & [k, v] : acc) tot += v;
-            std::fprintf(stderr, "kprof T=%d per pass (ms):", T);
+            std::fprintf(stderr, "kprof[%s] T=%d per pass (ms):", kprof_wall ? "wall" : "gpu", T);
             for (auto & [k, v] : acc) std::fprintf(stderr, " %s %.3f,", k.c_str(), v / 32);
             uint32_t mc[2];
             q_.memcpy(mc, f_miss_, sizeof mc).wait();
             q_.fill((uint32_t *) f_miss_, 0u, 2).wait();
-            std::fprintf(stderr, " total %.2f; expert misses %u of %u (%.1f%%)\n", tot / 32, mc[1], mc[0], 100.0 * mc[1] / std::max(1u, mc[0]));
+            if (bad)
+                std::fprintf(stderr, " total %.2f (%llu bad ts skipped); expert misses %u of %u (%.1f%%)\n", tot / 32,
+                             (unsigned long long) bad, mc[1], mc[0], 100.0 * mc[1] / std::max(1u, mc[0]));
+            else
+                std::fprintf(stderr, " total %.2f; expert misses %u of %u (%.1f%%)\n", tot / 32, mc[1], mc[0],
+                             100.0 * mc[1] / std::max(1u, mc[0]));
             acc.clear();
+            bad = 0;
         }
     }
+}
+
+bool Engine::mtp_fused(int R, int pos0, const int32_t * toks, const float * hin) {
+    const Hp & h = m_.hp;
+    const int D = h.n_embd, hc = h.hc, HD = hc * D, il = h.n_layer;
+    const Layer & L = m_.layers[il];
+#ifdef INK_XE_HPG
+    static const bool no_mtp_graph = getenv("Q4_NO_MTP_GRAPH") ? atoi(getenv("Q4_NO_MTP_GRAPH")) != 0 : true;
+#else
+    static const bool no_mtp_graph = getenv("Q4_NO_MTP_GRAPH") ? atoi(getenv("Q4_NO_MTP_GRAPH")) != 0 : false;
+#endif
+    if (R < 1 || R > FT || !dcache_ || nld_ <= il || !fused_ || cpu_ || no_mtp_graph) return false;
+    if (L.hc_attn_down.ktype != q::Q8_0R || L.hc_attn_up.ktype != q::Q8_0R ||
+        L.hc_ffn_down.ktype != q::Q8_0R || L.hc_ffn_up.ktype != q::Q8_0R ||
+        L.head_down.ktype != q::Q8_0R || L.head_up.ktype != q::Q8_0R) return false;
+    if (L.wq.ktype != L.wk.ktype || L.wq.ktype != L.wv.ktype || L.wq.ne[1] != 8192 || L.wk.ne[1] != 512 || L.wv.ne[1] != 512) return false;
+    if (L.idx_k.ktype != q::F32 && L.idx_k.ktype != q::F16 && L.idx_k.ktype != q::BF16) return false;
+    if (!m_am_) {
+        m_am_ = sycl::malloc_device<int32_t>(16, q_);
+        m_am_h_ = sycl::malloc_host<int32_t>(16, q_);
+        allocs_.push_back(m_am_);
+        allocs_.push_back(m_am_h_);
+    }
+    const int topb = h.idx_top_k / h.idx_pool;
+    const bool sel = (pos0 + R) / h.idx_pool > topb && !getenv("Q4_DENSE");
+    static const int dv = getenv("Q4_DRAFT_VOCAB") ? atoi(getenv("Q4_DRAFT_VOCAB")) : 98304;
+    const int V = (int) h.n_vocab;
+    const int sp0 = h.draft_special0 > 0 ? (h.draft_special0 & ~1) : V, nsp = V - sp0;
+    const bool use_sub = dv > 0 && dv + nsp < V && m_.output.ktype == Q6_KP;
+    const int nv = use_sub ? (dv + nsp) : V;
+
+    for (int t = 0; t < R; ++t) f_tok_host_[t] = toks[t];
+    f_pos_host_[0] = pos0;
+    if (hin != m_hin_) q_.memcpy(m_hin_, hin, (size_t) R * HD * sizeof(float));
+
+    const int mkey = R | (sel ? 8 : 0);
+    auto & G = mgraphs_[mkey];
+    if (!G) {
+        q_.wait();
+        auto g = std::make_shared<FGraph>();
+        g->q = &q_;
+        g->cur = std::make_unique<FGraph::Mod>(q_.get_context(), q_.get_device());
+        g->cur->begin_recording(q_);
+
+        q_.memcpy(f_tok_, f_tok_host_, (size_t) R * sizeof(int32_t));
+        q_.memcpy(f_pos_, f_pos_host_, sizeof(int32_t));
+        {
+            const int32_t * dt = f_tok_;
+            const uint8_t * ep = m_.tok_embd.p;
+            const size_t erb = m_.tok_embd.row_bytes;
+            float * emb = b_mixed_;
+            q_.parallel_for(sycl::range<1>((size_t) R * D / 32), [=](sycl::id<1> c) {
+                const int r = (int) c[0] / (D / 32), e0 = ((int) c[0] % (D / 32)) * 32;
+                q::decode32(q::IQ4_NL, ep + (size_t) dt[r] * erb + (e0 / 32) * 18, 0, emb + (size_t) r * D + e0);
+            });
+            rms(q_, emb, L.enorm.f32(), 0, emb, D, R, h.eps);
+            float * hn = b_xn_;
+            rms(q_, m_hin_, L.hnorm.f32(), D, hn, D, R * hc, h.eps, hc);
+            float * cat = b_a_;
+            q_.parallel_for(sycl::range<1>((size_t) R * hc * 2 * D), [=](sycl::id<1> i) {
+                const size_t rs = i[0] / (2 * D), j = i[0] % (2 * D), r = rs / hc;
+                cat[i] = j < (size_t) D ? emb[r * D + j] : hn[rs * D + (j - D)];
+            });
+            mm(q_, L.eh_proj, cat, R * hc, f_res_, (size_t) D, Q8{b_q_, b_qd_, b_qs_});
+        }
+        hcpd(q_, R, f_res_, nullptr, nullptr, nullptr, 264, L.hc_attn_norm.f32(), f_xn_, L.hc_attn_down, f_lo_a_, 264, 1.0f / (float) hc, h.eps);
+        hcupmix(q_, R, f_lo_a_, 264, L.hc_attn_up, f_xn_, f_mixed_, f_q_, f_qd_, f_qs_);
+        {
+            FSegs s1, sk;
+            s1.add(L.wq, f_qf_, 8192);
+            s1.add(L.wk, f_kf_, 512);
+            s1.add(L.wv, f_vf_, 512);
+            fmv(q_, L.wq.ktype, s1, D, R, f_q_, f_qd_, f_qs_);
+            sk.add(L.idx_k, f_kr_, h.idx_dim);
+            fmvf(q_, L.idx_k.ktype, sk, D, R, f_mixed_, D);
+            k_qrope(q_, R, f_pos_, f_qf_, f_kf_, f_vf_, L.q_norm.f32(), L.k_norm.f32(), kc_[il], vc_[il], kv_bits_, f_kr_, kraw_[il], kring_,
+                    h.rope_base, h.rope_dims, h.eps);
+            k_pool(q_, R, f_pos_, kraw_[il], kring_, L.idx_k_norm.f32(), kpl_[il], h.rope_base, h.rope_dims, h.eps);
+            if (sel) index_step(il, R, pos0, f_mixed_, false, f_pos_);
+            const int32_t * sl = sel ? sel_ : nullptr;
+            k_fattn2(q_, R, f_pos_, f_qf_, kc_[il], vc_[il], kv_bits_, sl, sel_n_, SEL_MAX, att_part_);
+            k_fattcomb(q_, R, f_pos_, f_qf_, sl, sel_n_, SEL_MAX, att_part_, f_q_, f_qd_, f_qs_);
+            FSegs so;
+            so.add(L.wo, f_out_, D);
+            fmv(q_, L.wo.ktype, so, h.n_head * h.head_dim, R, f_q_, f_qd_, f_qs_);
+        }
+        hcpd(q_, R, f_res_, f_res2_, f_out_, f_lo_a_ + 256, 264, L.hc_ffn_norm.f32(), f_xn_, L.hc_ffn_down, f_lo_f_, 264, 1.0f / (float) hc, h.eps);
+        hcupmix(q_, R, f_lo_f_, 264, L.hc_ffn_up, f_xn_, f_mixed_, f_q_, f_qd_, f_qs_);
+        fused_moe(il, R, pos0, nullptr, [](const char *) {});
+        hcpd(q_, R, f_res2_, m_res_, f_out_, f_lo_f_ + 256, 264, L.head_norm.f32(), f_xn_, L.head_down, f_lo_a_, 264, 1.0f / (float) hc, h.eps);
+        hcupmix(q_, 1, f_lo_a_ + (size_t) (R - 1) * 264, 264, L.head_up, f_xn_ + (size_t) (R - 1) * HD, f_mixed_, f_q_, f_qd_, f_qs_);
+        {
+            FSegs sh;
+            if (use_sub) {
+                auto sub = [&](int r0, int nr) {
+                    Wt w = m_.output;
+                    w.p = m_.output.p + (size_t) r0 * m_.output.row_bytes;
+                    w.aux = m_.output.aux + (size_t) r0 * m_.output.arb;
+                    w.aux2 = m_.output.aux2 + (size_t) r0 * m_.output.arb2;
+                    w.ne[1] = nr;
+                    return w;
+                };
+                sh.add(sub(0, dv), f_logits_, V);
+                if (nsp > 0) sh.add(sub(sp0, nsp), f_logits_ + dv, V);
+            } else {
+                sh.add(m_.output, f_logits_, V);
+            }
+            fmv(q_, m_.output.ktype, sh, D, 1, f_q_, f_qd_, f_qs_);
+            k_argmax(q_, 1, f_logits_, nv, m_am_);
+            q_.memcpy(m_am_h_, m_am_, sizeof(int32_t));
+        }
+
+        g->cur->end_recording(q_);
+        g->segs.push_back(std::make_unique<FGraph::Exec>(g->cur->finalize()));
+        g->cur.reset();
+        G = g;
+    }
+    q_.ext_oneapi_graph(*G->segs[0]);
+    q_.wait();
+    sel_on_ = sel;
+    dcache_dirty_ = true;
+    if (nv < V && m_am_h_[0] >= dv) m_am_h_[0] = sp0 + (m_am_h_[0] - dv);
+    return true;
 }
 
 }  // namespace ink::qwen4

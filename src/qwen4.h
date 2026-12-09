@@ -164,7 +164,7 @@ private:
     float * att_part_ = nullptr;
     // QSA indexer: raw keys [n_ctx][idx_dim] and pooled block keys [n_ctx / pool][idx_dim] per attention layer; the
     // per-query key lists when the selection is on (some query sees more than top_k / pool complete blocks)
-    void index_step(int il, int T, int pos0, const float * x, bool update = true);
+    void index_step(int il, int T, int pos0, const float * x, bool update = true, const int32_t * posp = nullptr);
     static constexpr int SEL_MAX = 2052;  // top_k + pool - 1, rounded
     static constexpr int SQ = 64;         // queries a scoring pass
     std::vector<float *> kraw_, kpl_;  // kraw_: a ring of kring_ positions
@@ -177,6 +177,7 @@ private:
     // MTP: rows (token x_p, trunk residual h_{p-1}) at positions pos0..; out: its residual rows (m_res_) and, when
     // nlog > 0, the logits of the last nlog rows (host, mtp_logits_)
     void mtp_b(int R, int pos0, const int32_t * toks, const float * hin, int nlog);
+    bool mtp_fused(int R, int pos0, const int32_t * toks, const float * hin);
     float * m_res_ = nullptr, * m_hin_ = nullptr, * pending_h_ = nullptr;  // pending_h_: trunk residual of the last processed position
     std::vector<float> mtp_logits_;
     int32_t * m_am_ = nullptr, * m_am_h_ = nullptr;  // the argmax of each of those rows (device, pinned host)
@@ -203,6 +204,7 @@ private:
     struct FGraph;  // a recorded fused pass: segments split at the QSA layers' host-driven indexer steps
     void fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec);
     std::map<int, std::shared_ptr<FGraph>> fgraphs_;
+    std::map<int, std::shared_ptr<FGraph>> mgraphs_;
     float * f_lhost_ = nullptr, * f_res2_ = nullptr, * f_uw_ = nullptr;
     int32_t * f_nu_ = nullptr;
     int32_t * f_miss_ = nullptr;  // pinned logits of the last fused pass [FT][n_vocab]
