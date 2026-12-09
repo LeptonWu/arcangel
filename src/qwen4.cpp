@@ -17,9 +17,11 @@
 #include <immintrin.h>
 #include <sys/mman.h>
 #include <chrono>
+#include <cstdlib>
 #include <future>
 #include <optional>
 #include <thread>
+#include <unistd.h>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -107,6 +109,21 @@ inline void kv_put(const sycl::nd_item<1> & it, float * tmp, float v, int l, uin
 bool fused_on() {
     const char * e = getenv("Q4_FAST");
     return !e || atoi(e) != 0;
+}
+
+bool supports_cpu_moe(const Model & m, int nld) {
+    const char * l0_imm = getenv("UR_L0_USE_IMMEDIATE_COMMANDLISTS");
+    const bool l0_imm_off = l0_imm && std::string(l0_imm) == "0";
+    if (l0_imm_off || getenv("Q4_NO_CPU")) return false;
+    const Layer & L0 = m.layers[0];
+    auto is_iq = [](uint32_t f) { return f == IQ3_XXSR || f == IQ3_SR || f == IQ4_XSR; };
+    const bool iq_ok = !is_iq(L0.gate_exps.ktype) && !is_iq(L0.down_exps.ktype);
+    if (!(iq_ok || m.host_pageable || getenv("Q4_CPU_IQ"))) return false;
+    for (int il = 0; il < nld; ++il)
+        if (m.layers[il].gate_exps.ktype != m.layers[il].up_exps.ktype ||
+            !CpuMoe::supports(m.layers[il].gate_exps.ktype, m.layers[il].down_exps.ktype))
+            return false;
+    return true;
 }
 
 const GgufTensor & need(const GgufFile & f, const std::string & n) {
@@ -1666,7 +1683,24 @@ Model::Model(sycl::queue & q, const std::string & path) : q_(q) {
         if (v.as_int() > 0) hp.idx_pool = (int) v.as_int();
     hp.n_vocab = (int) need(f, "token_embd.weight").ne[1];
 
-    // placement: experts in pinned host memory (read by the GPU over PCIe), everything else in VRAM
+    // placement: experts in pinned host memory (read by the GPU over PCIe) or pageable host memory when host experts
+    // exceed NEO's ~50% RAM host-USM ceiling, everything else in VRAM
+    {
+        uint64_t exp_bytes = 0;
+        for (int il = 0; il < blocks; ++il) {
+            const std::string b = "blk." + std::to_string(il) + ".";
+            exp_bytes += need(f, b + "ffn_gate_exps.weight").n_bytes;
+            exp_bytes += need(f, b + "ffn_up_exps.weight").n_bytes;
+            exp_bytes += need(f, b + "ffn_down_exps.weight").n_bytes;
+        }
+        const long pages = sysconf(_SC_PHYS_PAGES), psize = sysconf(_SC_PAGE_SIZE);
+        const uint64_t phys_ram = (pages > 0 && psize > 0) ? (uint64_t) pages * (uint64_t) psize : 0;
+        if (const char * hm = getenv("Q4_HOST_MALLOC")) host_pageable = atoi(hm) != 0;
+        else host_pageable = phys_ram > 0 && exp_bytes > (uint64_t) ((double) phys_ram * 0.45);
+        if (host_pageable)
+            std::fprintf(stderr, "qwen4: host experts (%.2f GiB) exceed 45%% of RAM (%.2f GiB); using pageable host memory\n",
+                         (double) exp_bytes / 1073741824.0, (double) phys_ram / 1073741824.0);
+    }
     const bool repack = getenv("Q4_NO_REPACK") == nullptr;
     auto load = [&](const GgufTensor & t, bool host) {
         Wt w;
@@ -1745,9 +1779,18 @@ Model::Model(sycl::queue & q, const std::string & path) : q_(q) {
         }
         for (int d = 0; d < 3; ++d) w.ne[d] = t.ne[d];
         w.row_bytes = row_bytes_of(t.type, t.ne[0]);
-        uint8_t * dst = host ? sycl::malloc_host<uint8_t>(t.n_bytes, q_) : sycl::malloc_device<uint8_t>(t.n_bytes, q_);
-        if (!dst) throw std::runtime_error("qwen4: allocation failed for " + t.name);
-        allocs_.push_back(dst);
+        uint8_t * dst = nullptr;
+        if (host && host_pageable) {
+            void * raw = nullptr;
+            if (posix_memalign(&raw, 64, std::max<size_t>(t.n_bytes, 64)) != 0 || !raw)
+                throw std::runtime_error("qwen4: pageable allocation failed for " + t.name);
+            dst = (uint8_t *) raw;
+            host_allocs_.push_back(dst);
+        } else {
+            dst = host ? sycl::malloc_host<uint8_t>(t.n_bytes, q_) : sycl::malloc_device<uint8_t>(t.n_bytes, q_);
+            if (!dst) throw std::runtime_error("qwen4: allocation failed for " + t.name);
+            allocs_.push_back(dst);
+        }
         const bool rp = host && t.ne[2] > 1 && t.ne[0] % 256 == 0 && !getenv("Q4_NO_EXP_REPACK") &&
                         (t.type == q::IQ3_XXS || t.type == q::IQ3_S || t.type == q::IQ4_XS);
         const bool rpk = host && t.ne[2] > 1 && t.ne[0] % 256 == 0 && !getenv("Q4_NO_EXP_REPACK") && !getenv("Q4_NO_KE") &&
@@ -1845,6 +1888,7 @@ Model::Model(sycl::queue & q, const std::string & path) : q_(q) {
 Model::~Model() {
     q_.wait();
     for (void * p : allocs_) sycl::free(p, q_);
+    for (void * p : host_allocs_) std::free(p);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1888,10 +1932,10 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
                           (double) SQ * (n_ctx / h.idx_pool + 1) * 4 + (double) n_ctx * h.n_head * 4;
         const double other = 450.0 * (1 << 20) + 24.0 * maxe;  // snapshots, MTP rows, attention partials, decode staging
 #ifdef INK_XE_HPG
-        const bool zc_est = getenv("Q4_ZEROCOPY") ? atoi(getenv("Q4_ZEROCOPY")) != 0 : true;
+        const bool zc_est = !m.host_pageable && (getenv("Q4_ZEROCOPY") ? atoi(getenv("Q4_ZEROCOPY")) != 0 : true);
         const int pf_min_est = getenv("Q4_PF_MIN") ? atoi(getenv("Q4_PF_MIN")) : (1 << 20);
 #else
-        const bool zc_est = getenv("Q4_ZEROCOPY") ? atoi(getenv("Q4_ZEROCOPY")) != 0 : false;
+        const bool zc_est = !m.host_pageable && (getenv("Q4_ZEROCOPY") ? atoi(getenv("Q4_ZEROCOPY")) != 0 : false);
         const int pf_min_est = getenv("Q4_PF_MIN") ? atoi(getenv("Q4_PF_MIN")) : 128;
 #endif
         const bool try_lend = !getenv("Q4_NO_LEND") && !getenv("Q4_CACHE_SLOTS");
@@ -2071,7 +2115,8 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
         esz_.push_back(es);
         max_expert_ = std::max(max_expert_, es.total);
     }
-    stage_n_ = getenv("Q4_STAGE") ? std::max(8, atoi(getenv("Q4_STAGE"))) : 24;  // experts a small batch can miss (staged)
+    const int min_stage = m.host_pageable ? FT * h.n_used : 8;
+    stage_n_ = getenv("Q4_STAGE") ? std::max(min_stage, atoi(getenv("Q4_STAGE"))) : std::max(24, min_stage);  // experts a small batch can miss (staged)
     stage_ = sycl::malloc_device<uint8_t>((size_t) stage_n_ * max_expert_, q_);
     ptr_dev_ = sycl::malloc_device<const uint8_t *>(3 * h.n_used, q_);
     ids_host_ = sycl::malloc_host<int32_t>(16 * h.n_used, q_);
@@ -2088,10 +2133,10 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
     const int64_t big_b = big_tb > small_tb ? (int64_t) scratch_bytes(big_tb) : 0;
     const int64_t big_b_al = big_b > 0 ? (big_b + 255) / 256 * 256 : 0;
 #ifdef INK_XE_HPG
-    const bool zc_on = getenv("Q4_ZEROCOPY") ? atoi(getenv("Q4_ZEROCOPY")) != 0 : true;
+    const bool zc_on = !m.host_pageable && (getenv("Q4_ZEROCOPY") ? atoi(getenv("Q4_ZEROCOPY")) != 0 : true);
     const int pf_min_est = getenv("Q4_PF_MIN") ? atoi(getenv("Q4_PF_MIN")) : (1 << 20);
 #else
-    const bool zc_on = getenv("Q4_ZEROCOPY") ? atoi(getenv("Q4_ZEROCOPY")) != 0 : false;
+    const bool zc_on = !m.host_pageable && (getenv("Q4_ZEROCOPY") ? atoi(getenv("Q4_ZEROCOPY")) != 0 : false);
     const int pf_min_est = getenv("Q4_PF_MIN") ? atoi(getenv("Q4_PF_MIN")) : 128;
 #endif
     const bool need_bstage = !zc_on || big_tb >= pf_min_est;
@@ -2115,7 +2160,7 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
         bs_big_ = carve_scratch(lend_base_, big_tb);
         bstage_big_ = need_bstage ? lend_base_ + big_b_al : nullptr;
         bstage_big_n_ = need_bstage ? (h.n_expert - S1_) : 0;
-        bstage_n_ = 0;  // outside a lent prompt: no staging (short prompts read uncached experts from host memory)
+        bstage_n_ = 0;  // outside a lent prompt: no staging (short prompts read uncached experts from host memory or CPU)
     } else {
         slots_ = getenv("Q4_CACHE_SLOTS") ? atoi(getenv("Q4_CACHE_SLOTS")) : (int) nolend;
         slots_ = std::max(0, std::min(slots_, h.n_expert));
@@ -2220,14 +2265,16 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
         r_wts_ = sycl::malloc_device<float>(16 * h.n_used, q_);
         r_ptr_ = sycl::malloc_device<const uint8_t *>(3 * 128, q_);
         allocs_.insert(allocs_.end(), {(void *) cmap_dev_, (void *) hptr_dev_, (void *) cnt_dev_, (void *) r_ids_, (void *) r_wts_, (void *) r_ptr_});
-        std::vector<const uint8_t *> hp((size_t) nL * h.n_expert * 3);
-        for (int il = 0; il < nL; ++il) {
-            const Layer & L = m.layers[il];
-            const ExpertSizes & es = esz_[il];
-            for (int e = 0; e < h.n_expert; ++e) {
-                hp[((size_t) il * h.n_expert + e) * 3] = L.gate_exps.p + (size_t) e * es.g;
-                hp[((size_t) il * h.n_expert + e) * 3 + 1] = L.up_exps.p + (size_t) e * es.u;
-                hp[((size_t) il * h.n_expert + e) * 3 + 2] = L.down_exps.p + (size_t) e * es.d;
+        std::vector<const uint8_t *> hp((size_t) nL * h.n_expert * 3, nullptr);
+        if (!m.host_pageable) {
+            for (int il = 0; il < nL; ++il) {
+                const Layer & L = m.layers[il];
+                const ExpertSizes & es = esz_[il];
+                for (int e = 0; e < h.n_expert; ++e) {
+                    hp[((size_t) il * h.n_expert + e) * 3] = L.gate_exps.p + (size_t) e * es.g;
+                    hp[((size_t) il * h.n_expert + e) * 3 + 1] = L.up_exps.p + (size_t) e * es.u;
+                    hp[((size_t) il * h.n_expert + e) * 3 + 2] = L.down_exps.p + (size_t) e * es.d;
+                }
             }
         }
         q_.memcpy(hptr_dev_, hp.data(), hp.size() * sizeof(void *));
@@ -2235,9 +2282,20 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
         upload_cmap();
         q_.wait();
     }
-    std::fprintf(stderr, "qwen4: hot-expert cache %d of %d experts per layer (%.2f GiB), prompt chunk %d%s\n", slots_, h.n_expert,
+    if (m.host_pageable) {
+        const int nld_chk = h.n_layer + (h.has_mtp && !getenv("Q4_MTP_HOSTCACHE") ? 1 : 0);
+        bool dc_chk = slots_ >= 16 && !getenv("Q4_HOSTCACHE");
+        for (int il = 0; il < nld_chk && dc_chk; ++il)
+            if ((esz_[il].g | esz_[il].u | esz_[il].d) % 16) dc_chk = false;
+        if (!dc_chk || !supports_cpu_moe(m, nld_chk)) {
+            can_fuse_ = false;
+            std::fprintf(stderr, "qwen4: pageable host memory without CPU MoE; using DMA-staged non-fused decode\n");
+        }
+    }
+    std::fprintf(stderr, "qwen4: hot-expert cache %d of %d experts per layer (%.2f GiB), prompt chunk %d%s%s\n", slots_, h.n_expert,
                  (double) slots_ * per_slot / 1073741824.0, big_tb,
-                 lend_ ? (", " + std::to_string(slots_ - S1_) + " slots lent to long prompts").c_str() : "");
+                 lend_ ? (", " + std::to_string(slots_ - S1_) + " slots lent to long prompts").c_str() : "",
+                 m_.host_pageable ? ", pageable host experts" : "");
 #ifdef INK_XE_HPG
     const char * arch_s = "Xe-HPG";
 #else
@@ -2463,7 +2521,7 @@ void Engine::refresh_cache(bool trunk) {
         uint32_t eg, eu, ed;
     };
     const size_t max_jobs = cmap_.size() * (size_t) slots_;
-    if (max_jobs > rjobs_cap_) {
+    if (!m_.host_pageable && max_jobs > rjobs_cap_) {
         RefreshJob * p = sycl::malloc_host<RefreshJob>(max_jobs, q_);
         if (!p) throw std::runtime_error("qwen4: refresh job alloc failed");
         allocs_.push_back(p);
@@ -2493,7 +2551,7 @@ void Engine::refresh_cache(bool trunk) {
                 const uint8_t * sg = L.gate_exps.p + (size_t) e * es.g;
                 const uint8_t * su = L.up_exps.p + (size_t) e * es.u;
                 const uint8_t * sd = L.down_exps.p + (size_t) e * es.d;
-                if (((es.g | es.u | es.d) & 15) == 0 &&
+                if (!m_.host_pageable && ((es.g | es.u | es.d) & 15) == 0 &&
                     ((((uintptr_t) dst | (uintptr_t) sg | (uintptr_t) su | (uintptr_t) sd) & 15) == 0) &&
                     es.g + es.u + es.d <= UINT32_MAX) {
                     rjobs[njobs++] = {dst, sg, su, sd, (uint32_t) es.g, (uint32_t) es.u, (uint32_t) es.d};
@@ -2829,7 +2887,7 @@ const std::vector<float> & Engine::step(int32_t tok, int pos) {
     if (pos >= n_ctx_) throw std::runtime_error("qwen4 engine: context is full");
     toks_.push_back(tok);
     static const bool fast = fused_on();
-    if (fast && !hook) {
+    if (fast && can_fuse_ && !hook) {
         if (!fused_) {
             fused_alloc();
             if (getenv("Q4_FTEST")) ftest();
@@ -2964,7 +3022,7 @@ const std::vector<float> & Engine::prefill(const std::vector<int32_t> & toks, in
     // tokens borrows it (the repacked IQ layouts stream well: 128)
     const uint32_t gk = m_.layers[0].gate_exps.ktype;
     const bool repacked = gk == IQ3_XXSR || gk == IQ3_SR || gk == IQ4_XSR;
-    if (n > (repacked ? bs_small_.tb : 16)) lend_begin();
+    if (n > (m_.host_pageable ? FT : (repacked ? bs_small_.tb : 16))) lend_begin();
     const bool did_lend = lent_;
     struct LendGuard {  // the region goes back to the cache also when the prompt throws
         Engine * e;
@@ -3218,7 +3276,7 @@ static int32_t argmax_row(const float * v, size_t n);
 
 int32_t Engine::step_argmax(int32_t tok, int pos) {
     static const bool fast = fused_on();
-    if (!fast || hook) {
+    if (!fast || !can_fuse_ || hook) {
         const auto & l = step(tok, pos);
         return argmax_row(l.data(), l.size());
     }
@@ -3253,7 +3311,7 @@ int32_t Engine::step_sample(int32_t tok, int pos, float temp, uint64_t seed, flo
     static const bool fast = fused_on();
     const int V = m_.hp.n_vocab;
     const bool use_ex = top_k > 0 || (top_p > 0.0f && top_p < 1.0f);
-    if (!fast || hook) {  // the host: the same Gumbel-max sample
+    if (!fast || !can_fuse_ || hook) {  // the host: the same Gumbel-max sample
         if (use_ex) throw std::runtime_error("qwen4: top_k/top_p GPU sampling requires fused path");
         const auto & l = step(tok, pos);
         float bv = -INFINITY;
@@ -3291,7 +3349,7 @@ std::array<int, 2> Engine::verify_sample(const std::vector<int32_t> & toks, int 
     const int V = m_.hp.n_vocab;
     const float inv_t = 1.0f / temp;
     const bool use_ex = top_k > 0 || (top_p > 0.0f && top_p < 1.0f);
-    if (!(fast && !hook && n <= FT)) {  // the host: the same rule on the copied logits
+    if (!(fast && can_fuse_ && !hook && n <= FT)) {  // the host: the same rule on the copied logits
         if (use_ex) throw std::runtime_error("qwen4: top_k/top_p GPU sampling requires fused path");
         const auto & vl = verify(toks, pos0);
         auto lse = [&](int r) {
@@ -3342,7 +3400,7 @@ std::vector<int32_t> Engine::verify_argmax(const std::vector<int32_t> & toks, in
     static const bool fast = fused_on() && !getenv("Q4_OLD_VERIFY");
     const int n = (int) toks.size();
     std::vector<int32_t> out(n);
-    if (fast && !hook && n <= FT) {
+    if (fast && can_fuse_ && !hook && n <= FT) {
         verify_logits_ = false;
         try {
             verify(toks, pos0);
@@ -3368,7 +3426,7 @@ const std::vector<float> & Engine::verify(const std::vector<int32_t> & toks, int
     last_pos0_ = pos0;
     static const bool fast = fused_on() && !getenv("Q4_OLD_VERIFY");
     try {
-        if (fast && !hook && n <= FT) {
+        if (fast && can_fuse_ && !hook && n <= FT) {
             if (pos0 != (int) toks_.size()) throw std::runtime_error("qwen4 engine: verify must continue at the end of the sequence");
             if (pos0 + n > n_ctx_) throw std::runtime_error("qwen4 engine: context is full");
             if (!fused_) fused_alloc();
@@ -3500,7 +3558,7 @@ void Engine::route_small(int il, int T, const float * x, float * out) {
     });
     tm.tick(1);
     const uint8_t ** pg = r_ptr_, ** pu = r_ptr_ + 128, ** pd = r_ptr_ + 256;
-    static const bool host_route = getenv("Q4_HOST_ROUTE") != nullptr;
+    const bool host_route = m_.host_pageable || getenv("Q4_HOST_ROUTE") != nullptr;
     if (!host_route) {
         // on the GPU: each pair's expert from the hot-expert cache or straight from pinned host memory (zero-copy reads
         // are coalesced in the repacked layouts: ~11 GB/s, as fast as staging them by DMA); counts for the cache refresh
@@ -3549,7 +3607,7 @@ void Engine::route_small(int il, int T, const float * x, float * out) {
         } else {
             int k = 0;
             while (k < nst && staged[k] != e) ++k;
-            static const bool zc = getenv("Q4_ZC") != nullptr;  // misses read from pinned host memory directly (no staging)
+            const bool zc = !m_.host_pageable && getenv("Q4_ZC") != nullptr;  // misses read from pinned host memory directly (no staging)
             if (k == nst && nst < stage_n_ && !zc) {
                 staged[nst++] = e;
                 uint8_t * st = stage_ + (size_t) k * max_expert_;
@@ -3559,6 +3617,8 @@ void Engine::route_small(int il, int T, const float * x, float * out) {
             }
             g = k < nst ? stage_ + (size_t) k * max_expert_ : nullptr;
             if (!g) {  // staging full: read the pinned copy directly
+                if (m_.host_pageable)
+                    throw std::runtime_error("qwen4: uncached expert overflowed small-batch staging in pageable host mode");
                 pg_h[i] = L.gate_exps.p + (size_t) e * es.g;
                 pu_h[i] = L.up_exps.p + (size_t) e * es.u;
                 pd_h[i] = L.down_exps.p + (size_t) e * es.d;
@@ -4822,7 +4882,7 @@ void Engine::moe_b(int il, int T, const float * x, float * out) {
     const Layer & L = m_.layers[il];
     const int D = h.n_embd, NE = h.n_expert, NU = h.n_used, FF = h.n_ff_exp;
     Q8 q8{b_q_, b_qd_, b_qs_};
-    if (T <= 16 && !getenv("Q4_HOST_ROUTE")) {
+    if (T <= (m_.host_pageable ? FT : 16) && !getenv("Q4_HOST_ROUTE")) {
         route_small(il, T, x, out);  // routed experts + the shared expert
         return;
     }
@@ -4899,11 +4959,11 @@ void Engine::moe_b(int il, int T, const float * x, float * out) {
     const uint8_t ** pg = b_ptr_host_, ** pu = pg + maxt, ** pd = pu + maxt;
     static const bool stage_kern = getenv("Q4_STAGE_KERN") ? atoi(getenv("Q4_STAGE_KERN")) != 0 : false;
 #ifdef INK_XE_HPG
-    static const bool zerocopy = getenv("Q4_ZEROCOPY") ? atoi(getenv("Q4_ZEROCOPY")) != 0 : true;
+    const bool zerocopy = !m_.host_pageable && (getenv("Q4_ZEROCOPY") ? atoi(getenv("Q4_ZEROCOPY")) != 0 : true);
 #else
-    static const bool zerocopy = getenv("Q4_ZEROCOPY") ? atoi(getenv("Q4_ZEROCOPY")) != 0 : false;
+    const bool zerocopy = !m_.host_pageable && (getenv("Q4_ZEROCOPY") ? atoi(getenv("Q4_ZEROCOPY")) != 0 : false);
 #endif
-    const bool use_sk = stage_kern && hptr_dev_ != nullptr && ((es.g | es.u | es.d) % 16 == 0);
+    const bool use_sk = !m_.host_pageable && stage_kern && hptr_dev_ != nullptr && ((es.g | es.u | es.d) % 16 == 0);
     for (int e = 0; e < NE; ++e) {
         if (!cnt[e]) continue;
         const int sl = cmap_[il][e];
@@ -4938,6 +4998,8 @@ void Engine::moe_b(int il, int T, const float * x, float * out) {
             u = g + es.g;
             d = u + es.u;
         } else {
+            if (m_.host_pageable)
+                throw std::runtime_error("qwen4: uncached expert overflowed prompt staging in pageable host mode");
             g = L.gate_exps.p + (size_t) e * es.g;
             u = L.up_exps.p + (size_t) e * es.u;
             d = L.down_exps.p + (size_t) e * es.d;
@@ -8053,19 +8115,7 @@ void Engine::fused_alloc() {
         q_.fill(f_ctr_, 0, 1);
         q_.fill(jobs_dev_, 0, 1);
         push_cache();
-        const Layer & L0 = m_.layers[0];
-        // CpuMoe requires L0 immediate command lists (so GPU kernels execute immediately while host waits on the
-        // sequence flag); i915 forces UR_L0_USE_IMMEDIATE_COMMANDLISTS=0 in device.cpp, whereas xe leaves it enabled.
-        // On Q2 (IQ3_XXSR / IQ3_SR / IQ4_XSR), GPU single-segment graph beats eager CpuMoe, so require Q4_CPU_IQ=1 for IQ formats.
-        const char * l0_imm = getenv("UR_L0_USE_IMMEDIATE_COMMANDLISTS");
-        const bool l0_imm_off = l0_imm && std::string(l0_imm) == "0";
-        auto is_iq = [](uint32_t f) { return f == IQ3_XXSR || f == IQ3_SR || f == IQ4_XSR; };
-        const bool iq_ok = !is_iq(L0.gate_exps.ktype) && !is_iq(L0.down_exps.ktype);
-        bool cpu_ok = !l0_imm_off && !getenv("Q4_NO_CPU") && (iq_ok || getenv("Q4_CPU_IQ")) &&
-                      CpuMoe::supports(L0.gate_exps.ktype, L0.down_exps.ktype);
-        for (int il = 0; il < nld_ && cpu_ok; ++il)
-            cpu_ok = m_.layers[il].gate_exps.ktype == m_.layers[il].up_exps.ktype &&
-                     CpuMoe::supports(m_.layers[il].gate_exps.ktype, m_.layers[il].down_exps.ktype);
+        const bool cpu_ok = supports_cpu_moe(m_, nld_);
         if (cpu_ok) {
             cpu_ = std::make_shared<CpuMoe>();
             cpuj_host_ = sycl::malloc_host<int32_t>(CPUJ_INTS + 16, q_);
@@ -8083,6 +8133,8 @@ void Engine::fused_alloc() {
             std::fprintf(stderr, "qwen4: cache misses computed on the CPU (%d threads)\n", cpu_->threads());
         }
     }
+    if (m_.host_pageable && !cpu_)
+        throw std::runtime_error("qwen4: fused decode with pageable host memory requires CPU MoE");
     f_miss_ = devi(2);
     q_.fill(f_miss_, 0, 2);
     f_lhost_ = sycl::malloc_host<float>((size_t) FT * h.n_vocab, q_);
@@ -8144,7 +8196,8 @@ void Engine::fple_rows(int pos0, int T) {
     }
 }
 
-static int q4_cpu_min_t() {
+static int q4_cpu_min_t(bool host_pageable = false) {
+    if (host_pageable) return 1;
 #ifdef INK_XE_HPG
     static const int def = 2;
 #else
@@ -8165,7 +8218,7 @@ void Engine::fforward(int T, int pos0, bool copy_logits) {
     const bool sel = (pos0 + T) / h.idx_pool > topb && !dense;
     static const bool kprof_on = getenv("Q4_KPROF") && std::string(getenv("Q4_KPROF")) != "0";
     static const bool forcehit = getenv("Q4_DC_FORCEHIT") != nullptr;
-    const bool cpu_t = cpu_ && !forcehit && T >= q4_cpu_min_t();
+    const bool cpu_t = cpu_ && !forcehit && T >= q4_cpu_min_t(m_.host_pageable);
     static const bool cpu_graph = getenv("Q4_CPU_GRAPH") != nullptr;
 #ifdef INK_XE_HPG
     // Alchemist / i915: SYCL command graphs cut submission overhead (+35% decode speed on Arc A580); Q4_GRAPH=0 disables.
@@ -8334,7 +8387,7 @@ void Engine::fused_moe(int il, int T, int pos0, FGraph * rec, const std::functio
     static const int gate_admit = getenv("Q4_ADMIT_GATE") ? atoi(getenv("Q4_ADMIT_GATE")) : 0;
     C.gate_admit = gate_admit;
     if ((kprof && !rec) || missprof) C.stat = (uint32_t *) f_miss_;
-    const bool cpum = cpu_ && !forcehit && T >= q4_cpu_min_t();
+    const bool cpum = cpu_ && !forcehit && T >= q4_cpu_min_t(m_.host_pageable);
     if (cpum) {
         C.cpuj = cpuj_host_;
         C.xf = f_mixed_;
@@ -8344,7 +8397,7 @@ void Engine::fused_moe(int il, int T, int pos0, FGraph * rec, const std::functio
         static const int na1 = getenv("Q4_ADMIT") ? atoi(getenv("Q4_ADMIT")) : 1;  // per token (rounded up)
         static const double nat = getenv("Q4_ADMIT_T") ? atof(getenv("Q4_ADMIT_T")) : 0.0;  // per extra token
         C.nadm = (int) std::ceil(na1 + nat * (T - 1));
-        static const int defer = getenv("Q4_DEFER") ? atoi(getenv("Q4_DEFER")) : 1;
+        const int defer = m_.host_pageable ? 1 : (getenv("Q4_DEFER") ? atoi(getenv("Q4_DEFER")) : 1);
         C.defer = defer;
         if (defer) {
             C.jobs = jobsl_dev_ + (size_t) il * (1 + 2 * FT * NUF);
@@ -8362,7 +8415,7 @@ void Engine::fused_moe(int il, int T, int pos0, FGraph * rec, const std::functio
     }
     const uint8_t ** pg = f_ptr_, ** pu = f_ptr_ + FT * NUF, ** pd = f_ptr_ + 2 * FT * NUF;
     uint32_t * ctr = (uint32_t *) f_ctr_;
-    static const bool uq = !getenv("Q4_NO_UNIQ");  // each distinct expert of the batch decoded once
+    const bool uq = m_.host_pageable || !getenv("Q4_NO_UNIQ");  // each distinct expert of the batch decoded once
     const UOut U = uq ? UOut{f_uw_, f_nu_} : UOut{};
     sycl::event rev = router_topk(q_, T, f_mixed_, D, L.gate_inp, L.gate_inp_shexp, f_lg_, f_ids_, f_wts_, pg, pu, pd, f_sg_, C, ctr, U);
     MK("moe router");
@@ -8496,7 +8549,7 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
     const Hp & h = m_.hp;
     std::future<void> ple_fut;
     static const bool ple_async = !getenv("Q4_PLE_SYNC");
-    if (!rec && ple_async && cpu_ && T >= q4_cpu_min_t()) ple_fut = std::async(std::launch::async, [this, pos0, T] { fple_rows(pos0, T); });
+    if (!rec && ple_async && cpu_ && T >= q4_cpu_min_t(m_.host_pageable)) ple_fut = std::async(std::launch::async, [this, pos0, T] { fple_rows(pos0, T); });
     const int D = h.n_embd, HD = h.hc * D, V = h.n_vocab;
     const float eps = h.eps;
     // Q4_SKIP (timing experiments only, wrong output): comma list of hc, dn, qsa, moe, head
@@ -8714,7 +8767,7 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
         predict(il + 1, "N");  // the next layer's router on this layer's FFN input
         predict(il + 2, "N2");
         // MoE: router (+ the shared expert's gate), top 8 with weight pointers, gate-up-act, down summed with the shared
-        static const bool moe3 = !getenv("Q4_MOE2");  // router + top-k one launch, expert copies inside the gate-up kernel
+        const bool moe3 = m_.host_pageable || !getenv("Q4_MOE2");  // router + top-k one launch, expert copies inside the gate-up kernel
         if (!sk_moe && dcache_ && moe3) {
             fused_moe(il, T, pos0, rec, MK);
         } else if (!sk_moe) {

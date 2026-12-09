@@ -81,11 +81,12 @@ public:
     uint32_t ple_type = 0;
     size_t ple_row_bytes = 0;
     uint64_t device_bytes = 0, host_bytes = 0;
+    bool host_pageable = false;
 
 private:
     sycl::queue & q_;
     std::unique_ptr<GgufFile> f0_, f1_;
-    std::vector<void *> allocs_;
+    std::vector<void *> allocs_, host_allocs_;
 };
 
 // Single-sequence engine: decode one token at a time (the prompt runs through the same path for now).
@@ -210,7 +211,7 @@ private:
     int32_t * f_miss_ = nullptr;  // pinned logits of the last fused pass [FT][n_vocab]
     void fused_alloc();
     void ftest();  // Q4_FTEST: fused kernel throughput
-    bool fused_ = false;
+    bool fused_ = false, can_fuse_ = true;
     float * f_res_ = nullptr, * f_xn_ = nullptr, * f_qd_ = nullptr, * f_qs_ = nullptr, * f_lo_a_ = nullptr, * f_lo_f_ = nullptr;
     float * f_mixed_ = nullptr, * f_out_ = nullptr, * f_qkvz_ = nullptr, * f_ba_ = nullptr, * f_cv_ = nullptr, * f_gb_ = nullptr;
     float * f_qf_ = nullptr, * f_kf_ = nullptr, * f_vf_ = nullptr, * f_kr_ = nullptr, * f_lg_ = nullptr, * f_wts_ = nullptr;
