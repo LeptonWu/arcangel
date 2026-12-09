@@ -1902,6 +1902,7 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
         for (int tb : {2048, 1024}) {
 #endif
             const bool need_bs = !zc_est || tb >= pf_min_est;
+            const int bs_m = tb >= pf_min_est ? 2 : 1;
             const double perm_tb = (double) tb * (double) ((size_t) (nattn + 1) * h.idx_dim * 4 + (size_t) h.idx_heads * h.idx_dim * 4 +
                                                            (size_t) (SEL_MAX + 1) * 4);
             const double big_b = (double) tb * 370.0 * 1024.0;
@@ -1911,9 +1912,15 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
                 s_tot = std::min((double) h.n_expert, avail / (double) per_slot);
                 const double v_lend = std::ceil(big_b / (double) per_slot);
                 S = s_tot - v_lend;
+            } else if (try_lend && need_bs) {
+                const double avail = fr - margin - kv - other - perm_tb;
+                s_tot = std::min((double) h.n_expert, avail / (double) per_slot);
+                const double need_v = (big_b + (double) bs_m * (h.n_expert - s_tot) * maxe) / ((double) per_slot - (double) bs_m * maxe);
+                const double v_lend = std::ceil(std::max(0.0, need_v));
+                S = s_tot - v_lend;
             } else {
                 const double avail = fr - margin - kv - other - (perm_tb + big_b);
-                S = need_bs ? (avail - 2.0 * h.n_expert * maxe) / ((double) per_slot - 2.0 * maxe) : avail / (double) per_slot;
+                S = need_bs ? (avail - (double) bs_m * h.n_expert * maxe) / ((double) per_slot - (double) bs_m * maxe) : avail / (double) per_slot;
                 s_tot = S;
             }
 #ifdef INK_XE_HPG
@@ -2075,10 +2082,11 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
     for (const auto & es : esz_) per_slot += es.total;
     const uint64_t margin = (uint64_t) (getenv("Q4_MARGIN_MB") ? atoi(getenv("Q4_MARGIN_MB")) : 320) << 20;  // measured: a long prompt uses ~90 MB of it (GEMM scratch)
     const uint64_t fr = est_free();
-    // the prompt staging areas (two: the next layer's uncached experts stream in while this layer runs) hold a
+    // the prompt staging areas (two when streaming prefetch engages, one otherwise) hold a
     // layer's uncached experts each: (n_expert - slots) of them. Skip reserving staging when zerocopy is active
     // and prompt streaming prefetch won't engage.
     const int64_t big_b = big_tb > small_tb ? (int64_t) scratch_bytes(big_tb) : 0;
+    const int64_t big_b_al = big_b > 0 ? (big_b + 255) / 256 * 256 : 0;
 #ifdef INK_XE_HPG
     const bool zc_on = getenv("Q4_ZEROCOPY") ? atoi(getenv("Q4_ZEROCOPY")) != 0 : true;
     const int pf_min_est = getenv("Q4_PF_MIN") ? atoi(getenv("Q4_PF_MIN")) : (1 << 20);
@@ -2087,13 +2095,15 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
     const int pf_min_est = getenv("Q4_PF_MIN") ? atoi(getenv("Q4_PF_MIN")) : 128;
 #endif
     const bool need_bstage = !zc_on || big_tb >= pf_min_est;
+    const int bs_mult = big_tb >= pf_min_est ? 2 : 1;
+    bstage_bufs_ = need_bstage ? bs_mult : 0;
     // without lending: the big scratch and (when staging is used) the staging areas allocated beside the cache
-    const int64_t avail = (int64_t) fr - (int64_t) margin - big_b - (need_bstage ? 2 * (int64_t) h.n_expert * (int64_t) max_expert_ : 0);
-    const int64_t nolend = avail > 0 ? avail / (int64_t) (per_slot - (need_bstage ? 2 * max_expert_ : 0)) : 0;
+    const int64_t avail = (int64_t) fr - (int64_t) margin - big_b - (need_bstage ? (int64_t) bs_mult * (int64_t) h.n_expert * (int64_t) max_expert_ : 0);
+    const int64_t nolend = avail > 0 ? avail / (int64_t) (per_slot - (need_bstage ? (int64_t) bs_mult * max_expert_ : 0)) : 0;
     // lending: every byte above the margin is cache; the last V slots of each layer double as the prompt's scratch
     // (and staging when needed)
     int64_t S_total = std::min<int64_t>(h.n_expert, ((int64_t) fr - (int64_t) margin) / (int64_t) per_slot), V = 0;
-    while (V < S_total && (int64_t) V * (int64_t) per_slot < big_b + (need_bstage ? 2 * (int64_t) (h.n_expert - (S_total - V)) * (int64_t) max_expert_ : 0)) ++V;
+    while (V < S_total && (int64_t) V * (int64_t) per_slot < big_b_al + (need_bstage ? (int64_t) bs_mult * (int64_t) (h.n_expert - (S_total - V)) * (int64_t) max_expert_ : 0)) ++V;
     lend_ = big_b > 0 && !getenv("Q4_NO_LEND") && !getenv("Q4_CACHE_SLOTS") && nolend < h.n_expert && S_total - V >= 16 &&
             S_total > nolend;
     if (lend_) {
@@ -2103,7 +2113,7 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
         if (!lend_base_) throw std::runtime_error("qwen4 engine: expert cache allocation failed");
         allocs_.push_back(lend_base_);
         bs_big_ = carve_scratch(lend_base_, big_tb);
-        bstage_big_ = need_bstage ? lend_base_ + (scratch_bytes(big_tb) + 255) / 256 * 256 : nullptr;
+        bstage_big_ = need_bstage ? lend_base_ + big_b_al : nullptr;
         bstage_big_n_ = need_bstage ? (h.n_expert - S1_) : 0;
         bstage_n_ = 0;  // outside a lent prompt: no staging (short prompts read uncached experts from host memory)
     } else {
@@ -2119,7 +2129,7 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
         }
         bstage_n_ = need_bstage ? (h.n_expert - slots_) : 0;
         if (bstage_n_) {
-            bstage_ = sycl::malloc_device<uint8_t>((size_t) 2 * bstage_n_ * max_expert_, q_);
+            bstage_ = sycl::malloc_device<uint8_t>((size_t) bs_mult * bstage_n_ * max_expert_, q_);
             if (!bstage_) throw std::runtime_error("qwen4 engine: staging allocation failed");
             allocs_.push_back(bstage_);
         }
@@ -3045,7 +3055,7 @@ void Engine::forward_b(const int32_t * toks, int T, int pos0, bool all) {
 #else
     static const int pf_min = getenv("Q4_PF_MIN") ? atoi(getenv("Q4_PF_MIN")) : 128;
 #endif
-    pf_on_ = bstage_n_ > 0 && T >= pf_min;
+    pf_on_ = bstage_n_ > 0 && bstage_bufs_ >= 2 && T >= pf_min;
     // stream layer `l`'s uncached experts into staging buffer l % 2 (after the kernels that read it two layers ago)
     auto prefetch = [&](int l) {
         const Layer & Ll = m_.layers[l];

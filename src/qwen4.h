@@ -287,7 +287,7 @@ private:
     uint8_t * stage_ = nullptr;
     int stage_n_ = 8;
     uint8_t * bstage_ = nullptr;  // prompt staging: a layer's uncached experts
-    int bstage_n_ = 0;
+    int bstage_n_ = 0, bstage_bufs_ = 0;
     int32_t * bstage_ids_ = nullptr, * bstage_ids_host_ = nullptr;
     void * rjobs_ = nullptr;
     size_t rjobs_cap_ = 0;
