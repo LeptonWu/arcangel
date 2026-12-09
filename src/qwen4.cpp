@@ -1869,9 +1869,8 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
         return di.total_bytes > used ? di.total_bytes - used : 0;
     };
     if (chunk <= 0 && !getenv("Q4_CHUNK")) {
-        // prompt chunk: 2048 (~25% faster prompts than 1024) when the hot-expert cache still gets >= 64 slots with its
-        // larger scratch (~385 KB a chunk token), else 1024, else 512. Estimated from the free VRAM before the engine's
-        // allocations (the same terms as the cache sizing below).
+        // prompt chunk: larger chunks amortize PCIe expert reads over more tokens (up to 4096 on Xe-HPG when
+        // zero-copy skips staging and lending still leaves ample cache slots during prompts, else 2048/1024/512).
         const int nL = h.n_layer + (h.has_mtp ? 1 : 0);
         size_t per_slot = 0, maxe = 0;
         int nattn = 0;
@@ -1888,16 +1887,42 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
         const double kv = (double) nattn * ((double) n_ctx * h.n_head_kv * kv_rb(kv_bits_) * 2 + (double) (n_ctx / h.idx_pool + 1) * h.idx_dim * 4) +
                           (double) SQ * (n_ctx / h.idx_pool + 1) * 4 + (double) n_ctx * h.n_head * 4;
         const double other = 450.0 * (1 << 20) + 24.0 * maxe;  // snapshots, MTP rows, attention partials, decode staging
-        chunk = 512;
-        for (int tb : {2048, 1024}) {
-            const double avail = fr - margin - kv - other - (double) tb * 385 * 1024;
-            const double S = (avail - 2.0 * h.n_expert * maxe) / ((double) per_slot - 2.0 * maxe);
 #ifdef INK_XE_HPG
-            const double min_s = tb == 1024 ? 48.0 : 64.0;
+        const bool zc_est = getenv("Q4_ZEROCOPY") ? atoi(getenv("Q4_ZEROCOPY")) != 0 : true;
+        const int pf_min_est = getenv("Q4_PF_MIN") ? atoi(getenv("Q4_PF_MIN")) : (1 << 20);
 #else
-            const double min_s = 64.0;
+        const bool zc_est = getenv("Q4_ZEROCOPY") ? atoi(getenv("Q4_ZEROCOPY")) != 0 : false;
+        const int pf_min_est = getenv("Q4_PF_MIN") ? atoi(getenv("Q4_PF_MIN")) : 128;
 #endif
-            if (S >= min_s || S >= h.n_expert) {
+        const bool try_lend = !getenv("Q4_NO_LEND") && !getenv("Q4_CACHE_SLOTS");
+        chunk = 512;
+#ifdef INK_XE_HPG
+        for (int tb : {4096, 2048, 1024}) {
+#else
+        for (int tb : {2048, 1024}) {
+#endif
+            const bool need_bs = !zc_est || tb >= pf_min_est;
+            const double perm_tb = (double) tb * (double) ((size_t) (nattn + 1) * h.idx_dim * 4 + (size_t) h.idx_heads * h.idx_dim * 4 +
+                                                           (size_t) (SEL_MAX + 1) * 4);
+            const double big_b = (double) tb * 370.0 * 1024.0;
+            double s_tot = 0.0, S = 0.0;
+            if (try_lend && !need_bs) {
+                const double avail = fr - margin - kv - other - perm_tb;
+                s_tot = std::min((double) h.n_expert, avail / (double) per_slot);
+                const double v_lend = std::ceil(big_b / (double) per_slot);
+                S = s_tot - v_lend;
+            } else {
+                const double avail = fr - margin - kv - other - (perm_tb + big_b);
+                S = need_bs ? (avail - 2.0 * h.n_expert * maxe) / ((double) per_slot - 2.0 * maxe) : avail / (double) per_slot;
+                s_tot = S;
+            }
+#ifdef INK_XE_HPG
+            const double min_s = tb >= 4096 ? 48.0 : (tb == 2048 ? 32.0 : 24.0);
+            const bool ok = tb >= 4096 ? (s_tot >= 64.0 && S >= min_s) : (S >= min_s);
+#else
+            const bool ok = S >= 64.0;
+#endif
+            if (ok || S >= h.n_expert) {
                 chunk = tb;
                 break;
             }
