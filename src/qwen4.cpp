@@ -1410,7 +1410,9 @@ void mm(sycl::queue & q, const Wt & w, const float * x, int ntok, float * y, siz
         mm_lib_bf16(q, w, x, ntok, y, ldy, alpha);
         return;
     }
-    if (w.ktype == q::F32 && ntok >= 16 && w.ne[1] > 1) {
+    // oneMKL FP32 GEMM uses non-deterministic split-K atomics for M <= 32 on Xe-HPG (e.g. MoE router 2048x256),
+    // which perturbs top-8 routing on short prompts. Keep k_mmf<F32> below 64 tokens and honor Q4_MKL_MIN=0.
+    if (w.ktype == q::F32 && lmin > 0 && ntok >= 64 && w.ne[1] > 1) {
         using namespace oneapi::mkl;
         blas::row_major::gemm(q, transpose::nontrans, transpose::trans, ntok, (int64_t) w.ne[1], (int64_t) w.ne[0], alpha, x,
                               (int64_t) w.ne[0], w.f32(), (int64_t) w.ne[0], 0.0f, y, (int64_t) ldy);
