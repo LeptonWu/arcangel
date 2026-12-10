@@ -33,7 +33,17 @@ namespace {
 
 constexpr int SG = 16;
 constexpr int WG = 256;
-constexpr int FT = 4;  // tokens a fused decode / verify pass (compile-time variants 1, 2, 4; FT = 8 measured slower in the server)
+constexpr int FT = 4;  // tokens a fused decode / verify pass (compile-time variants 1, 2, 3, 4; FT = 8 measured slower in the server)
+inline bool & q4_nt3_tls() { thread_local bool v = false; return v; }
+inline bool q4_use_nt3() {
+    static const int ov = getenv("Q4_NO_NT3") ? 0 : (getenv("Q4_FORCE_NT3") ? 1 : -1);
+    return ov >= 0 ? (ov != 0) : q4_nt3_tls();
+}
+struct ScopedNt3 {
+    bool prev;
+    explicit ScopedNt3(bool on) : prev(q4_nt3_tls()) { q4_nt3_tls() = on; }
+    ~ScopedNt3() { q4_nt3_tls() = prev; }
+};
 
 // Expert matrices repacked at load (lossless, same bytes): per matrix of R rows, planes of every row's blocks so a
 // lane's reads are aligned and neighbouring lanes read neighbouring bytes.
@@ -4560,6 +4570,7 @@ void Engine::attend_xmx(int il, int T, int pos0, const float * qf, float * att) 
 void fmvf_one(sycl::queue & q, const Wt & w, float * y, int ldy, int cols, int T, const float * x, int ldx);
 
 void Engine::index_step(int il, int T, int pos0, const float * x, bool update, const int32_t * posp) {
+    const ScopedNt3 nt3_guard(cpu_ != nullptr);
     const Hp & h = m_.hp;
     const Layer & L = m_.layers[il];
     const int ID = h.idx_dim, NI = h.idx_heads, P = h.idx_pool, RD = h.rope_dims, topb = h.idx_top_k / P;
@@ -4744,6 +4755,7 @@ void Engine::index_step(int il, int T, int pos0, const float * x, bool update, c
                 };
                 if (nq == 1) launch_scores_sg8(std::integral_constant<int, 1>{});
                 else if (nq == 2) launch_scores_sg8(std::integral_constant<int, 2>{});
+                else if (nq == 3 && q4_use_nt3()) launch_scores_sg8(std::integral_constant<int, 3>{});
                 else launch_scores_sg8(std::integral_constant<int, FT>{});
             } else {
                 // a sub-group per block: lane l holds dims 8 l .. 8 l + 7 (coalesced block reads), the 4 heads' products
@@ -5621,6 +5633,7 @@ void k_fmv4(sycl::queue & q, const FSegs S, int cols, int T, const int8_t * xq, 
 template <uint32_t F, int NR, int KS> void fmv_t(sycl::queue & q, const FSegs & S, int cols, int T, const int8_t * xq, const float * xd, const float * xs) {
     if (T == 1) k_fmv4<F, 1, NR, KS>(q, S, cols, T, xq, xd, xs);
     else if (T == 2) k_fmv4<F, 2, NR, KS>(q, S, cols, T, xq, xd, xs);
+    else if (T == 3 && q4_use_nt3()) k_fmv4<F, 3, NR, KS>(q, S, cols, T, xq, xd, xs);
     else if (T <= 4) k_fmv4<F, 4, NR, KS>(q, S, cols, T, xq, xd, xs);
     else k_fmv4<F, FT, NR, KS>(q, S, cols, T, xq, xd, xs);
 }
@@ -5810,6 +5823,7 @@ void k_fmvf2(sycl::queue & q, const FSegs S, int cols, int T, const float * x, i
 template <uint32_t F, int KS> void fmvf_t(sycl::queue & q, const FSegs & S, int cols, int T, const float * x, int ldx) {
     if (T == 1) k_fmvf2<F, 1, KS>(q, S, cols, T, x, ldx);
     else if (T == 2) k_fmvf2<F, 2, KS>(q, S, cols, T, x, ldx);
+    else if (T == 3 && q4_use_nt3()) k_fmvf2<F, 3, KS>(q, S, cols, T, x, ldx);
     else if (T <= 4) k_fmvf2<F, 4, KS>(q, S, cols, T, x, ldx);
     else k_fmvf2<F, FT, KS>(q, S, cols, T, x, ldx);
 }
@@ -6036,6 +6050,7 @@ void hcpd(sycl::queue & q, int T, const float * rin, float * rout, const float *
           const Wt & down, float * lo, int ldlo, float alpha, float eps) {
     if (T == 1) k_hcpd<1>(q, T, rin, rout, out, inj, inj_stride, w, xn, down, lo, ldlo, alpha, eps);
     else if (T == 2) k_hcpd<2>(q, T, rin, rout, out, inj, inj_stride, w, xn, down, lo, ldlo, alpha, eps);
+    else if (T == 3 && q4_use_nt3()) k_hcpd<3>(q, T, rin, rout, out, inj, inj_stride, w, xn, down, lo, ldlo, alpha, eps);
     else if (T <= 4) k_hcpd<4>(q, T, rin, rout, out, inj, inj_stride, w, xn, down, lo, ldlo, alpha, eps);
     else k_hcpd<FT>(q, T, rin, rout, out, inj, inj_stride, w, xn, down, lo, ldlo, alpha, eps);
 }
@@ -6212,6 +6227,7 @@ void hcupmix(sycl::queue & q, int T, const float * lo, int lo_stride, const Wt &
     if (old) return k_hcupmix(q, T, lo, lo_stride, up, xn, mixed, mq, md, ms);
     if (T == 1) k_hcupmix2<1>(q, T, lo, lo_stride, up, xn, mixed, mq, md, ms);
     else if (T == 2) k_hcupmix2<2>(q, T, lo, lo_stride, up, xn, mixed, mq, md, ms);
+    else if (T == 3 && q4_use_nt3()) k_hcupmix2<3>(q, T, lo, lo_stride, up, xn, mixed, mq, md, ms);
     else if (T <= 4) k_hcupmix2<4>(q, T, lo, lo_stride, up, xn, mixed, mq, md, ms);
     else k_hcupmix2<FT>(q, T, lo, lo_stride, up, xn, mixed, mq, md, ms);
 }
@@ -7351,6 +7367,7 @@ sycl::event router_topk_ks(sycl::queue & q, int T, const float * x, int ldx, con
                            uint32_t * counter, const UOut & U) {
     if (T == 1) return k_router_topk<1, KS>(q, T, x, ldx, gi, gsh, lg, ids, wts, pg, pu, pd, sgate, C, counter, U);
     if (T == 2) return k_router_topk<2, KS>(q, T, x, ldx, gi, gsh, lg, ids, wts, pg, pu, pd, sgate, C, counter, U);
+    if (T == 3 && q4_use_nt3()) return k_router_topk<3, KS>(q, T, x, ldx, gi, gsh, lg, ids, wts, pg, pu, pd, sgate, C, counter, U);
     if (T <= 4) return k_router_topk<4, KS>(q, T, x, ldx, gi, gsh, lg, ids, wts, pg, pu, pd, sgate, C, counter, U);
     return k_router_topk<FT, KS>(q, T, x, ldx, gi, gsh, lg, ids, wts, pg, pu, pd, sgate, C, counter, U);
 }
@@ -8388,6 +8405,9 @@ static int q4_cpu_min_t(bool host_pageable = false) {
 void Engine::fforward(int T, int pos0, bool copy_logits) {
     const Hp & h = m_.hp;
     if (T > FT) throw std::runtime_error("qwen4 fused: batch too large");
+    // On Arc A580 (8 GiB), Q2 graph mode (!cpu_) keeps multiple 40-layer SYCL command graphs inside a tight 320 MiB
+    // margin; enabling extra NT=3 kernel ISA only when CPU-MoE is active (Q4, no fgraphs_) avoids VRAM margin pressure.
+    const ScopedNt3 nt3_guard(cpu_ != nullptr);
     // tokens, position; the n-gram rows (host, from the mapped table)
     for (int t = 0; t < T; ++t) f_tok_host_[t] = toks_[(size_t) pos0 + t];
     f_pos_host_[0] = pos0;
@@ -8404,7 +8424,11 @@ void Engine::fforward(int T, int pos0, bool copy_logits) {
 #else
     static const bool nograph = !getenv("Q4_GRAPH") || kprof_on || getenv("Q4_SKIP");  // graphs measured slower
 #endif
-    if (nograph || (cpu_t && !cpu_graph)) {
+    const int gkey = T | (save_on_ ? 8 : 0) | (sel ? 16 : 0) | (copy_logits ? 32 : 0);
+    // Avoid recording a heavy 40-layer SYCL graph for an isolated T=1 tail token when spec graphs already exist.
+    const bool lazy_t1 = !nograph && !(cpu_t && !cpu_graph) && T == 1 && !fgraphs_.empty() &&
+                         !fgraphs_.count(gkey) && fgraph_hits_[gkey]++ == 0;
+    if (nograph || (cpu_t && !cpu_graph) || lazy_t1) {
         if (cpu_t) cpuj_host_[CPUJ_INTS] = 0;
         static const bool hp = getenv("Q4_HOSTPROF") != nullptr;
         const auto h0 = std::chrono::steady_clock::now();
@@ -8424,10 +8448,19 @@ void Engine::fforward(int T, int pos0, bool copy_logits) {
         }
     } else {
         fple_rows(pos0, T);
-        const int key = T | (save_on_ ? 8 : 0) | (sel ? 16 : 0) | (copy_logits ? 32 : 0);
-        auto & G = fgraphs_[key];
+        auto it_g = fgraphs_.find(gkey);
+        std::shared_ptr<FGraph> G = it_g != fgraphs_.end() ? it_g->second : nullptr;
         if (!G) {
             q_.wait();
+            // Evict cached graphs from the opposite attention mode (dense vs sparse sel) so active graphs stay bounded.
+            for (auto it = fgraphs_.begin(); it != fgraphs_.end();) {
+                if ((it->first & 16) != (gkey & 16)) {
+                    fgraph_hits_.erase(it->first);
+                    it = fgraphs_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
             auto g = std::make_shared<FGraph>();
             g->q = &q_;
             g->cur = std::make_unique<FGraph::Mod>(q_.get_context(), q_.get_device());
@@ -8436,6 +8469,7 @@ void Engine::fforward(int T, int pos0, bool copy_logits) {
             g->cur->end_recording(q_);
             g->segs.push_back(std::make_unique<FGraph::Exec>(g->cur->finalize()));
             g->cur.reset();
+            fgraphs_[gkey] = g;
             G = g;
         }
         if (cpu_ && cpuj_host_ && !cpu_t) {
@@ -8566,6 +8600,7 @@ void Engine::cpu_host(int il, int T, int seq, const sycl::event * rev) {
 // with the shared expert's, the CPU's part in CPU mode. Input f_mixed_ (and its int8 copy f_q_ / f_qd_ / f_qs_), output
 // f_out_. The trunk layers' and (CPU mode) the MTP block's.
 void Engine::fused_moe(int il, int T, int pos0, FGraph * rec, const std::function<void(const char *)> & MK) {
+    const ScopedNt3 nt3_guard(cpu_ != nullptr);
     const Hp & h = m_.hp;
     const Layer & L = m_.layers[il];
     const int D = h.n_embd;
@@ -8641,6 +8676,7 @@ void Engine::fused_moe(int il, int T, int pos0, FGraph * rec, const std::functio
             };
             if (T == 1) go(std::integral_constant<int, 1>{});
             else if (T == 2) go(std::integral_constant<int, 2>{});
+            else if (T == 3 && q4_use_nt3()) go(std::integral_constant<int, 3>{});
             else if (T <= 4) go(std::integral_constant<int, 4>{});
             else go(std::integral_constant<int, FT>{});
         };
@@ -8669,6 +8705,7 @@ void Engine::fused_moe(int il, int T, int pos0, FGraph * rec, const std::functio
             };
             if (T == 1) go(std::integral_constant<int, 1>{});
             else if (T == 2) go(std::integral_constant<int, 2>{});
+            else if (T == 3 && q4_use_nt3()) go(std::integral_constant<int, 3>{});
             else if (T <= 4) go(std::integral_constant<int, 4>{});
             else go(std::integral_constant<int, FT>{});
         };
@@ -8892,6 +8929,7 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
 #endif
                 if (T == 1) k_fmv4<q::Q5_KR, 1, 2, DN_KS, q::Q8_0R>(q_, s1, D, T, xq, xd, xs);
                 else if (T == 2) k_fmv4<q::Q5_KR, 2, 2, DN_KS, q::Q8_0R>(q_, s1, D, T, xq, xd, xs);
+                else if (T == 3 && q4_use_nt3()) k_fmv4<q::Q5_KR, 3, 2, DN_KS, q::Q8_0R>(q_, s1, D, T, xq, xd, xs);
                 else k_fmv4<q::Q5_KR, FT, 2, DN_KS, q::Q8_0R>(q_, s1, D, T, xq, xd, xs);
                 MK("dn qkvz");
             } else {

@@ -909,7 +909,12 @@ class Server:
         spec_dflash2 = bool(getattr(self.eng, "has_dflash2", False))
         spec_mtp = bool(getattr(self.eng, "has_mtp", False)) and os.environ.get("ARCANGEL_MTP", "1") != "0"
         draft_k = int(getattr(self.args, "spec_draft_k", 3))
-        mtp_k = int(os.environ.get("ARCANGEL_MTP_K", "1"))
+        mtp_env = os.environ.get("ARCANGEL_MTP_K", "").strip().lower()
+        mtp_auto = mtp_env in ("", "auto")
+        mtp_k = 2 if mtp_auto else int(mtp_env)
+        mtp_cur = mtp_k
+        mtp_hit = 0
+        mtp_used = False
         copy_k = 7 if spec_dflash2 else draft_k  # with DFlash2 the copy matches get a full check of 8
         # a copy run that was kept whole earns a long draft next (a check of up to 16 tokens), a poor one goes back to
         # copy_k (an edited file copies long stretches; elsewhere matches end soon and a long check costs more)
@@ -925,7 +930,7 @@ class Server:
         # sampling on the GPU (temperature only, or exact top_k/top_p on Qwen4): only token ids cross to the host
         gpu = temp > 0 and not (0 < top_p < 1) and top_k <= 0 and getattr(self.eng, "gpu_sample", False) and not spec_dspark
         gpu_ex = self.qwen4 and temp > 0 and getattr(self.eng, "gpu_sample_ex", False) and not spec_dspark and top_k <= 512 and (0 < top_p < 1 or top_k > 0)
-        _prof = {"copy": 0.0, "mtp": 0.0, "verify": 0.0, "commit": 0.0}
+        _prof = {"copy": 0.0, "mtp": 0.0, "verify": 0.0, "step": 0.0, "commit": 0.0}
         while n_gen < max_new:
             t = next_tok
             n_gen += 1
@@ -954,10 +959,12 @@ class Server:
                 copy_draft = bool(draft)
             _p1 = time.perf_counter()
             _prof["copy"] += _p1 - _p0
+            mtp_used = False
             if not draft and spec_mtp:
-                max_draft = min(mtp_k, getattr(self.eng, "max_check", 4) - 1, self.eng.n_ctx - pos - 2, max_new - n_gen - 1)
+                max_draft = min(mtp_cur, getattr(self.eng, "max_check", 4) - 1, self.eng.n_ctx - pos - 2, max_new - n_gen - 1)
                 if max_draft >= 1:
                     draft = self.eng.mtp_draft(t, pos, max_draft)
+                    mtp_used = bool(draft)
                 _prof["mtp"] += time.perf_counter() - _p1
             elif not draft and spec_dflash2:
                 max_draft = min(7, self.eng.n_ctx - pos - 2, max_new - n_gen - 1)
@@ -979,6 +986,7 @@ class Server:
                             draft.append(prev)
                             draft_q.append((idx_q, q_p))
             if not draft:
+                _p_step = time.perf_counter()
                 if temp <= 0:
                     next_tok = self.eng.step_argmax(t, pos)
                 elif gpu_ex:
@@ -988,6 +996,7 @@ class Server:
                 else:
                     self.eng.step(t, pos)
                     next_tok = sample(self.eng.logits, temp, top_p, top_k, rng)
+                _prof["step"] += time.perf_counter() - _p_step
                 self.eng.drafter_inject(1, pos)
                 self.eng.tokens.append(t)
                 pos += 1
@@ -1017,6 +1026,21 @@ class Server:
                 spec_accepted += a
                 if copy_draft:
                     copy_cur = copy_long if a == len(draft) else copy_k if 2 * a < len(draft) else copy_cur
+                if mtp_auto and mtp_used and len(draft) == mtp_cur:
+                    # Adapt MTP lookahead (1 <-> 2 <-> 3): promote 1 -> 2 on full accept, 2 -> 3 on 2 consecutive full accepts;
+                    # step down immediately on miss (3 -> 2 on a in (1, 2), 3/2 -> 1 on a == 0) to avoid wider checks on prose.
+                    if a == len(draft):
+                        mtp_hit += 1
+                        if mtp_cur == 1:
+                            mtp_cur, mtp_hit = 2, 0
+                        elif mtp_cur == 2 and mtp_hit >= 2:
+                            mtp_cur, mtp_hit = 3, 0
+                    else:
+                        mtp_hit = 0
+                        if a == 0:
+                            mtp_cur = 1
+                        elif mtp_cur == 3:
+                            mtp_cur = 2
                 stop_i = next((i for i, dt in enumerate(draft[:a]) if dt == stop_id or dt == eos_id), None)
                 if stop_i is not None:
                     self.eng.commit(stop_i + 1)

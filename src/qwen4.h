@@ -206,6 +206,7 @@ private:
     struct FGraph;  // a recorded fused pass: segments split at the QSA layers' host-driven indexer steps
     void fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec);
     std::map<int, std::shared_ptr<FGraph>> fgraphs_;
+    std::map<int, int> fgraph_hits_;
     std::map<int, std::shared_ptr<FGraph>> mgraphs_;
     float * f_lhost_ = nullptr, * f_res2_ = nullptr, * f_uw_ = nullptr;
     int32_t * f_nu_ = nullptr;
