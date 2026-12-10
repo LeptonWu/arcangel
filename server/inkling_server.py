@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """OpenAI-compatible server for ArcAngel, the engine in libinkling.so (Inkling 2 Mini, Qwen4-35B-A3B).
 
-    inkling_server.py --model MODEL.gguf [--n-ctx 32768] [--port 8082] [--reasoning-effort low]
+    inkling_server.py --model MODEL.gguf [--n-ctx 32768] [--port 8082 | --unix-socket PATH] [--reasoning-effort low]
 
 Endpoints: GET / (web chat UI), GET /health, GET /v1/models, POST /v1/chat/completions (streaming and not, reasoning in
 `reasoning_content`, OpenAI tool calls), POST /exit (localhost-only clean shutdown). One request at a time; the engine keeps the last conversation, so a
@@ -18,6 +18,8 @@ import os
 import re
 import select
 import socket
+import socketserver
+import stat
 import struct
 import subprocess
 import tempfile
@@ -1124,6 +1126,11 @@ def make_handler(server):
         def log_message(self, fmt, *a):
             pass
 
+        def address_string(self):
+            if self.connection.family == socket.AF_UNIX:
+                return "unix"
+            return super().address_string()
+
         def gone(self):
             """The client closed the connection (readable with no data = EOF)."""
             try:
@@ -1172,7 +1179,11 @@ def make_handler(server):
         def do_POST(self):
             path = self.path.split("?", 1)[0].rstrip("/")
             if path == "/exit":
-                if not _is_localhost(self.client_address[0]):
+                is_local = (
+                    self.connection.family == socket.AF_UNIX
+                    or (isinstance(self.client_address, tuple) and bool(self.client_address) and _is_localhost(self.client_address[0]))
+                )
+                if not is_local:
                     return self._json(403, {"error": {"message": "forbidden: /exit is restricted to localhost"}})
                 n = int(self.headers.get("Content-Length", 0) or 0)
                 if n > 0:
@@ -1279,6 +1290,46 @@ def make_handler(server):
     return Handler
 
 
+def create_http_server(args, handler_cls):
+    """Create the TCP or Unix domain socket HTTP server configured by CLI args."""
+    class _QuietMixin:
+        daemon_threads = True
+
+        def handle_error(self, request, client_address):
+            if isinstance(sys.exc_info()[1], (ConnectionResetError, BrokenPipeError)):
+                return  # a client hung up mid-request: nothing to report
+            super().handle_error(request, client_address)
+
+    class QuietTCP(_QuietMixin, ThreadingHTTPServer):
+        pass
+
+    class QuietUnix(_QuietMixin, socketserver.ThreadingUnixStreamServer):
+        server_name = "localhost"
+        server_port = 0
+
+    if args.unix_socket:
+        sock_path = Path(args.unix_socket)
+        try:
+            st = os.lstat(sock_path)
+        except FileNotFoundError:
+            st = None
+        if st is not None:
+            if not stat.S_ISSOCK(st.st_mode):
+                raise RuntimeError(f"refusing to overwrite non-socket path: {sock_path}")
+            os.unlink(sock_path)
+        sock_path.parent.mkdir(parents=True, exist_ok=True)
+        old_umask = os.umask(0o177)
+        try:
+            httpd = QuietUnix(str(sock_path), handler_cls)
+        finally:
+            os.umask(old_umask)
+        os.chmod(sock_path, 0o600)
+        return httpd, f"unix://{sock_path}", sock_path
+
+    httpd = QuietTCP((args.host, args.port), handler_cls)
+    return httpd, f"http://{args.host}:{args.port}", None
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--model", required=True)
@@ -1291,6 +1342,8 @@ def main():
                     help="host RAM for stashed conversations (default: a quarter of the machine's RAM)")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8082)
+    ap.add_argument("--unix-socket", default=os.environ.get("ARCANGEL_UNIX_SOCKET") or None,
+                    help="listen on a Unix domain socket path instead of TCP --host/--port")
     ap.add_argument("--name", default="inkling-2-mini")
     ap.add_argument("--reasoning-effort", default="low")
     ap.add_argument("--temperature", type=float, default=1.0)
@@ -1312,20 +1365,19 @@ def main():
     ap.add_argument("--spec-min-match", type=int, default=8, help="minimum suffix match length for copy drafting")
     args = ap.parse_args()
     server = Server(args)
-    class Quiet(ThreadingHTTPServer):
-        def handle_error(self, request, client_address):
-            if isinstance(sys.exc_info()[1], (ConnectionResetError, BrokenPipeError)):
-                return  # a client hung up mid-request: nothing to report
-            super().handle_error(request, client_address)
-
-    httpd = Quiet((args.host, args.port), make_handler(server))
-    print(f"listening on http://{args.host}:{args.port}", flush=True)
+    httpd, listen_desc, sock_path = create_http_server(args, make_handler(server))
+    print(f"listening on {listen_desc}", flush=True)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
         httpd.server_close()
+        if sock_path is not None:
+            try:
+                os.unlink(sock_path)
+            except FileNotFoundError:
+                pass
         with server.lock:
             server.eng.close()
 

@@ -29,6 +29,7 @@ args=(--model "$model")
 [ -n "$ARCANGEL_CHUNK" ] && args+=(--chunk "$ARCANGEL_CHUNK")  # prompt chunk (default: automatic)
 [ -n "$ARCANGEL_HOST" ] && args+=(--host "$ARCANGEL_HOST")
 [ -n "$ARCANGEL_PORT" ] && args+=(--port "$ARCANGEL_PORT")
+[ -n "$ARCANGEL_UNIX_SOCKET" ] && args+=(--unix-socket "$ARCANGEL_UNIX_SOCKET")
 [ -n "$ARCANGEL_REASONING" ] && args+=(--reasoning-effort "$ARCANGEL_REASONING")
 # speculative decoding: "copy" (prompt-lookup drafting: no extra VRAM, ~1.5x on copy-heavy output, no loss on
 # other text on a B580) or a DSpark draft GGUF path; ARCANGEL_SPEC_K guesses per step (default 3)
