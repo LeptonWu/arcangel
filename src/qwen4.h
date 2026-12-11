@@ -136,6 +136,7 @@ public:
     void save(int id);
     int restore(int id);
     void drop(int id) { snaps_.erase(id); }
+    int stash(int src, int dst);
     int restore_pos_probe() const { return (int) toks_.size(); }  // the tokens the engine has processed
 
     // debugging: called with (name-layer, device pointer, floats) at each reference tensor (after a wait)
@@ -193,8 +194,13 @@ private:
     // after commit: the accepted rows' trunk residuals (b_res_ rows) still to be fed to the MTP block, see draft()
     int catch_n_ = 0;
     struct Snap {
-        std::vector<float> ssm, conv, ple, pending;
+        std::vector<float> ssm, conv, ple, pending, b_res;
         std::vector<int32_t> toks;
+        int catch_n = 0;
+        bool has_kv = false;
+        int kraw_w = 0;  // trailing kraw_ ring slots saved per attention layer
+        std::vector<std::vector<uint8_t>> kc, vc;
+        std::vector<std::vector<float>> kpl, kraw_tail;
     };
     std::map<int, Snap> snaps_;
 

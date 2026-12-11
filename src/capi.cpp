@@ -600,7 +600,7 @@ int ink_restore(void * hp, int id) {
 int ink_stash(void * hp, int src, int dst) {
     return guarded([&]() -> int {
         auto * h = (Handle *) hp;
-        if (h->q4) throw std::runtime_error("qwen4: stashing conversations is not implemented");
+        if (h->q4) return h->q4->stash(src, dst);
 #ifdef INK_QWEN4_ONLY
         (void) src; (void) dst;
         throw std::runtime_error("built with INK_QWEN4_ONLY");

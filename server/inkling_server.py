@@ -27,6 +27,7 @@ import sys
 import threading
 import time
 import uuid
+from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -67,7 +68,7 @@ T_STOP = "<|content_model_end_sampling|>"
 # engine
 
 class Engine:
-    SNAP_PROMPT, SNAP_ZERO = 0, 9
+    SNAP_PROMPT, SUSPEND_TMP, SUSPEND_ID, SNAP_ZERO = 0, 7, 8, 9
 
     def __init__(self, lib_path, model, n_ctx, chunk, kv_bits=8, stash_ram_gb=None, dspark_path=None, dflash2_dir=None):
         self.lib = ctypes.CDLL(str(lib_path))
@@ -115,8 +116,9 @@ class Engine:
         if not self.h:
             raise RuntimeError("engine: " + L.ink_error().decode())
         self.n_ctx = n_ctx
+        self.kv_bits = kv_bits
         self.n_vocab = L.ink_n_vocab(self.h)
-        # 0: Inkling 2 Mini, 1: Qwen4 (its own engine: MTP drafts, host sampling, no conversation stashes)
+        # 0: Inkling 2 Mini, 1: Qwen4 (its own engine: MTP drafts, host sampling, suspend stash supported)
         self.arch = 0
         if hasattr(L, "ink_arch"):
             L.ink_arch.argtypes = [ctypes.c_void_p]
@@ -342,6 +344,35 @@ class Engine:
         self.prompt_len = len(toks)
         self.check(self.lib.ink_save(self.h, self.SNAP_PROMPT, len(toks)))
         return len(toks) - start
+
+    def estimate_stash_bytes(self, pos):
+        """Approximate host RAM bytes needed to stash a conversation of `pos` tokens."""
+        if self.arch == 1:
+            kv_rb = 512 if self.kv_bits == 16 else 272 if self.kv_bits == 8 else 144
+            return 64 * 1024 * 1024 + pos * (11 * 2 * 2 * kv_rb + 11 * 128)
+        return 24 * 1024 * 1024 + int(pos * self.stash_bpt)
+
+    def stash_live(self, slot_id=SUSPEND_ID):
+        """Snapshot the active conversation + KV state to host RAM under `slot_id` and return its token list."""
+        pos = len(self.tokens)
+        self.check(self.lib.ink_save(self.h, self.SUSPEND_TMP, pos))
+        self.check(self.lib.ink_stash(self.h, self.SUSPEND_TMP, slot_id))
+        self.lib.ink_drop(self.h, self.SUSPEND_TMP)
+        return list(self.tokens)
+
+    def restore_stash(self, slot_id, saved_tokens):
+        """Restore a stashed conversation from `slot_id`, dropping `slot_id` and stale `SNAP_PROMPT`."""
+        pos = self.check(self.lib.ink_restore(self.h, slot_id))
+        if pos != len(saved_tokens):
+            raise RuntimeError(f"stash restore position mismatch: {pos} != {len(saved_tokens)}")
+        self.lib.ink_drop(self.h, slot_id)
+        self.lib.ink_drop(self.h, self.SNAP_PROMPT)
+        self.tokens = list(saved_tokens)
+        self.prompt_len = 0
+
+    def drop_stash(self, slot_id):
+        """Free a host-RAM stash slot."""
+        self.lib.ink_drop(self.h, slot_id)
 
 
 # --------------------------------------------------------------------------------------------------
@@ -805,6 +836,128 @@ class Qwen4Parser:
 # --------------------------------------------------------------------------------------------------
 # HTTP
 
+class _Ticket:
+    def __init__(self, priority):
+        self.priority = priority
+
+
+class PriorityTurn:
+    """Two-tier FIFO scheduler: high-priority requests preempt active low-priority generation."""
+
+    def __init__(self):
+        self.cond = threading.Condition(threading.Lock())
+        self.high_q = deque()
+        self.low_q = deque()
+        self.active = None
+        self.suspended_low = None
+        self.closing = False
+        self.stale_stashes = []
+
+    def _can_run(self, ticket):
+        if self.active is not None:
+            return False
+        if ticket.priority == "high":
+            return bool(self.high_q) and self.high_q[0] is ticket
+        return not self.high_q and self.suspended_low is None and bool(self.low_q) and self.low_q[0] is ticket
+
+    def _queue_pos(self, ticket):
+        if ticket.priority == "high":
+            return list(self.high_q).index(ticket) + 1
+        return len(self.high_q) + (1 if self.suspended_low is not None else 0) + list(self.low_q).index(ticket) + 1
+
+    def acquire(self, priority, gone_fn, on_wait=None):
+        """Join the priority queue and wait until holding exclusive GPU access, or return None if gone/closing."""
+        ticket = _Ticket(priority)
+        q = self.high_q if priority == "high" else self.low_q
+        with self.cond:
+            if self.closing or gone_fn():
+                return None
+            q.append(ticket)
+            self.cond.notify_all()
+        while True:
+            with self.cond:
+                if self.closing or gone_fn():
+                    try:
+                        q.remove(ticket)
+                    except ValueError:
+                        pass
+                    self.cond.notify_all()
+                    return None
+                if self._can_run(ticket):
+                    q.popleft()
+                    self.active = ticket
+                    self.cond.notify_all()
+                    return ticket
+                pos = self._queue_pos(ticket)
+            if on_wait is not None:
+                on_wait(pos)
+            with self.cond:
+                if self.closing or self._can_run(ticket):
+                    continue
+                self.cond.wait(timeout=1.0)
+
+    def should_preempt(self, ticket):
+        with self.cond:
+            return not self.closing and ticket.priority == "low" and bool(self.high_q)
+
+    def yield_to_high(self, ticket, gone_fn, on_wait=None):
+        """Park a stashed low-priority ticket until all high-priority requests finish, then re-acquire."""
+        with self.cond:
+            self.suspended_low = ticket
+            if self.active is ticket:
+                self.active = None
+            self.cond.notify_all()
+        while True:
+            if on_wait is not None:
+                on_wait()
+            with self.cond:
+                if self.closing or gone_fn():
+                    if self.suspended_low is ticket:
+                        self.suspended_low = None
+                    self.cond.notify_all()
+                    return "cancelled"
+                if self.active is None and not self.high_q and not self.closing:
+                    self.suspended_low = None
+                    self.active = ticket
+                    self.cond.notify_all()
+                    return "resumed"
+                self.cond.wait(timeout=1.0)
+
+    def release(self, ticket):
+        with self.cond:
+            if self.active is ticket:
+                self.active = None
+            if self.suspended_low is ticket:
+                self.suspended_low = None
+            self.cond.notify_all()
+
+    def mark_stale_stash(self, slot_id):
+        with self.cond:
+            self.stale_stashes.append(slot_id)
+
+    def take_stale_stashes(self):
+        with self.cond:
+            out, self.stale_stashes = self.stale_stashes, []
+            return out
+
+    def stats(self):
+        with self.cond:
+            return {
+                "busy": self.active is not None,
+                "queued_high": len(self.high_q),
+                "queued_low": len(self.low_q),
+                "suspended": self.suspended_low is not None,
+            }
+
+    def acquire_shutdown(self, timeout=15.0):
+        deadline = time.monotonic() + timeout
+        with self.cond:
+            self.closing = True
+            self.cond.notify_all()
+            while self.active is not None and time.monotonic() < deadline:
+                self.cond.wait(timeout=0.2)
+
+
 class Server:
     qwen4 = False  # set by __init__ for a Qwen4 GGUF (tests build a Server without it)
 
@@ -864,13 +1017,12 @@ class Server:
             "context_length": self.eng.n_ctx,
             "meta": {"n_ctx": self.eng.n_ctx, "n_vocab": self.eng.n_vocab},
         }
-        self.lock = threading.Lock()
-        self.rng = np.random.default_rng()
-        # running totals for GET /stats (the Omarchy panel's speed line); written only under self.lock
+        self.sched = PriorityTurn()
+        # running totals for GET /stats (the Omarchy panel's speed line); written only while holding GPU turn
         self.stats = {"started": int(time.time()), "requests": 0, "prompt_tokens": 0, "completion_tokens": 0,
                       "gen_s": 0.0, "last": None, "last_at": None}
 
-    def render(self, body):
+    def _render_prompt(self, body):
         kw = dict(body.get("chat_template_kwargs") or {})
         effort = body.get("reasoning_effort") or kw.get("reasoning_effort") or self.args.reasoning_effort
         tools = body.get("tools") or None
@@ -881,25 +1033,29 @@ class Server:
                 effort = {"none": "off", "minimal": "off", "medium": "high"}.get(effort, "low")
             if kw.get("enable_thinking") is False:
                 effort = "off"
-            self._q4_thinking = effort != "off"
-            return self.tmpl.render(messages=normalise_messages(body.get("messages", [])), tools=tools,
-                                    reasoning_effort=effort, add_generation_prompt=True)
+            prompt = self.tmpl.render(messages=normalise_messages(body.get("messages", [])), tools=tools,
+                                      reasoning_effort=effort, add_generation_prompt=True)
+            return prompt, (effort != "off")
         prompt = self.tmpl.render(messages=normalise_messages(body.get("messages", [])), tools=tools,
                                   reasoning_effort=effort, add_generation_prompt=True)
-        return prompt
+        return prompt, True
 
-    def generate(self, body, emit, gone=None):
+    def render(self, body):
+        return self._render_prompt(body)[0]
+
+    def generate(self, body, emit, gone=None, preempt=None):
         """Run one chat completion; emit(kind, value) for streaming. Returns the final result dict.
-        gone(): True when the client has disconnected (checked every 16 tokens; generation stops)."""
-        prompt = self.render(body)
+        gone(): True when the client has disconnected (checked every 16 tokens; generation stops).
+        preempt(): optional yield callback checked at n_gen=0 and every 8 tokens; returns (state, paused_s)."""
+        prompt, thinking = self._render_prompt(body)
         toks = self.tok.encode(prompt, add_special_tokens=False).ids
         max_new = int(body.get("max_completion_tokens") or body.get("max_tokens") or self.args.max_tokens)
         max_new = max(1, min(max_new, self.eng.n_ctx - len(toks) - 1))
         temp = float(body.get("temperature", self.args.temperature))
         top_p = float(body.get("top_p", 1.0))
         top_k = int(body.get("top_k", 0) or 0)
-        rng = np.random.default_rng(body["seed"]) if body.get("seed") is not None else self.rng
-        parser = Qwen4Parser(self.tok, getattr(self, "_q4_thinking", True)) if self.qwen4 else OutputParser(self.tok, self.ids)
+        rng = np.random.default_rng(body["seed"]) if body.get("seed") is not None else np.random.default_rng()
+        parser = Qwen4Parser(self.tok, thinking) if self.qwen4 else OutputParser(self.tok, self.ids)
         t0 = time.time()
         processed = self.eng.load_prompt(toks)
         t1 = time.time()
@@ -926,6 +1082,8 @@ class Server:
         drafter = PromptLookupDrafter(toks, min_match=min_match) if spec_copy else None
         spec_steps = spec_drafted = spec_accepted = 0
         last_gone_check = 0
+        last_preempt_check = -16
+        paused_s = 0.0
         n_gen, finish = 0, "length"
         gen = []
         next_tok = sample(self.eng.logits, temp, top_p, top_k, rng)
@@ -934,6 +1092,13 @@ class Server:
         gpu_ex = self.qwen4 and temp > 0 and getattr(self.eng, "gpu_sample_ex", False) and not spec_dspark and top_k <= 512 and (0 < top_p < 1 or top_k > 0)
         _prof = {"copy": 0.0, "mtp": 0.0, "verify": 0.0, "step": 0.0, "commit": 0.0}
         while n_gen < max_new:
+            if preempt is not None and (n_gen == 0 or n_gen - last_preempt_check >= 8):
+                last_preempt_check = n_gen
+                p_state, p_dt = preempt()
+                paused_s += p_dt
+                if p_state == "cancelled":
+                    finish = "cancelled"
+                    break
             t = next_tok
             n_gen += 1
             gen.append(t)
@@ -1087,9 +1252,12 @@ class Server:
                 emit(kind, val)
         if parser.tool_calls and finish == "stop":
             finish = "tool_calls"
+        active_gen_s = max((t2 - t1) - paused_s, 1e-9)
         timing = {"prompt_tokens": len(toks), "prompt_processed": processed, "prompt_s": round(t1 - t0, 3),
-                  "completion_tokens": n_gen, "gen_s": round(t2 - t1, 3),
-                  "gen_tok_s": round(n_gen / max(t2 - t1, 1e-9), 2)}
+                  "completion_tokens": n_gen, "gen_s": round(active_gen_s, 3),
+                  "gen_tok_s": round(n_gen / active_gen_s, 2)}
+        if paused_s > 0:
+            timing["paused_s"] = round(paused_s, 3)
         if spec_copy or spec_dspark or spec_dflash2 or spec_mtp:
             timing["spec_steps"] = spec_steps
             timing["spec_drafted"] = spec_drafted
@@ -1103,7 +1271,7 @@ class Server:
         st["requests"] += 1
         st["prompt_tokens"] += len(toks)
         st["completion_tokens"] += n_gen
-        st["gen_s"] += t2 - t1
+        st["gen_s"] += active_gen_s
         st["last"] = dict(timing, finish=finish)
         st["last_at"] = int(t2)
         return {"finish": finish, "tool_calls": parser.tool_calls, "timing": timing}
@@ -1171,8 +1339,9 @@ def make_handler(server):
                 st = dict(server.stats)
                 st["gen_tok_s"] = round(st["completion_tokens"] / st["gen_s"], 2) if st["gen_s"] > 0 else None
                 st["gen_s"] = round(st["gen_s"], 3)
-                st.update(busy=server.lock.locked(), n_ctx=server.eng.n_ctx, ctx_used=len(server.eng.tokens),
-                          kv_bits=server.args.kv_bits, name=server.args.name, version=server.version)
+                st.update(n_ctx=server.eng.n_ctx, ctx_used=len(server.eng.tokens),
+                          kv_bits=server.args.kv_bits, name=server.args.name, version=server.version,
+                          **server.sched.stats())
                 return self._json(200, st)
             self._json(404, {"error": {"message": "not found"}})
 
@@ -1210,58 +1379,116 @@ def make_handler(server):
             cid = "chatcmpl-" + uuid.uuid4().hex[:24]
             created = int(time.time())
             stream = bool(body.get("stream"))
-            with server.lock:
-                if stream:
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/event-stream")
-                    self.send_header("Cache-Control", "no-cache")
-                    self.send_header("Transfer-Encoding", "chunked")
-                    self.end_headers()
-                    n_tools = [0]
+            p_hdr = (self.headers.get("X-Priority") or str(body.get("priority") or "")).strip().lower()
+            priority = "high" if p_hdr == "high" else "low"
 
-                    def send(obj):
-                        data = ("data: " + (obj if isinstance(obj, str) else json.dumps(obj)) + "\n\n").encode()
-                        self.wfile.write(f"{len(data):X}\r\n".encode() + data + b"\r\n")
-                        self.wfile.flush()
+            def drain_stale():
+                for sid in server.sched.take_stale_stashes():
+                    server.eng.drop_stash(sid)
 
-                    def chunk(delta, finish=None, usage=None):
-                        c = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": server.args.name,
-                             "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
-                        if usage is not None:
-                            c["usage"] = usage
-                        send(c)
+            def make_preempt(ticket, client_gone, on_pause):
+                if priority != "low":
+                    return None
+                def _preempt():
+                    if not server.sched.should_preempt(ticket):
+                        return None, 0.0
+                    pos = len(server.eng.tokens)
+                    if server.eng.estimate_stash_bytes(pos) > server.eng.stash_budget:
+                        return None, 0.0
+                    t_p0 = time.time()
+                    saved_toks = server.eng.stash_live(server.eng.SUSPEND_ID)
+                    print(f"preempt: paused low-priority job at {pos} tokens for incoming high-priority chat", flush=True)
+                    st = server.sched.yield_to_high(ticket, client_gone, on_wait=on_pause)
+                    if st == "cancelled":
+                        server.sched.mark_stale_stash(server.eng.SUSPEND_ID)
+                        return "cancelled", time.time() - t_p0
+                    drain_stale()
+                    server.eng.restore_stash(server.eng.SUSPEND_ID, saved_toks)
+                    dt = time.time() - t_p0
+                    print(f"preempt: resumed low-priority job at {pos} tokens after {dt:.2f}s", flush=True)
+                    return "resumed", dt
+                return _preempt
 
-                    def emit(kind, val):
-                        if kind == "content":
-                            chunk({"content": val})
-                        elif kind == "reasoning":
-                            chunk({"reasoning_content": val})
-                        elif kind == "tool":
-                            chunk({"tool_calls": [{"index": n_tools[0], **val}]})
-                            n_tools[0] += 1
+            if stream:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                n_tools = [0]
+                stream_broken = [False]
 
+                def write_chunk(raw_bytes):
                     try:
-                        chunk({"role": "assistant", "content": ""})
-                        res = server.generate(body, emit, self.gone)
-                        if res["finish"] == "cancelled":
-                            print("client went away: generation stopped", flush=True)
-                            return
-                        t = res["timing"]
-                        usage = {"prompt_tokens": t["prompt_tokens"], "completion_tokens": t["completion_tokens"],
-                                 "total_tokens": t["prompt_tokens"] + t["completion_tokens"]}
-                        chunk({}, res["finish"], usage if (body.get("stream_options") or {}).get("include_usage") else None)
-                        send("[DONE]")
-                        self.wfile.write(b"0\r\n\r\n")
-                    except (BrokenPipeError, ConnectionResetError):
-                        print("client went away", flush=True)
-                    except Exception as e:  # report inside the stream
-                        print(f"error: {e}", flush=True)
-                        try:
-                            send({"error": {"message": str(e)}})
-                            self.wfile.write(b"0\r\n\r\n")
-                        except Exception:
-                            pass
+                        self.wfile.write(f"{len(raw_bytes):X}\r\n".encode() + raw_bytes + b"\r\n")
+                        self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        stream_broken[0] = True
+
+                def send(obj):
+                    data = ("data: " + (obj if isinstance(obj, str) else json.dumps(obj)) + "\n\n").encode()
+                    write_chunk(data)
+
+                def send_comment(txt):
+                    write_chunk(f": {txt}\n\n".encode())
+
+                def chunk(delta, finish=None, usage=None):
+                    c = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": server.args.name,
+                         "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+                    if usage is not None:
+                        c["usage"] = usage
+                    send(c)
+
+                def emit(kind, val):
+                    if kind == "content":
+                        chunk({"content": val})
+                    elif kind == "reasoning":
+                        chunk({"reasoning_content": val})
+                    elif kind == "tool":
+                        chunk({"tool_calls": [{"index": n_tools[0], **val}]})
+                        n_tools[0] += 1
+
+                client_gone = lambda: stream_broken[0] or self.gone()
+                ticket = server.sched.acquire(priority, client_gone, on_wait=lambda pos: send_comment(f"queued pos={pos}"))
+                if ticket is None:
+                    print("client went away while queued", flush=True)
                     return
+                try:
+                    drain_stale()
+                    chunk({"role": "assistant", "content": ""})
+                    res = server.generate(body, emit, client_gone, preempt=make_preempt(ticket, client_gone, lambda: send_comment("paused")))
+                    if res["finish"] == "cancelled":
+                        print("client went away: generation stopped", flush=True)
+                        return
+                    t = res["timing"]
+                    usage = {"prompt_tokens": t["prompt_tokens"], "completion_tokens": t["completion_tokens"],
+                             "total_tokens": t["prompt_tokens"] + t["completion_tokens"]}
+                    chunk({}, res["finish"], usage if (body.get("stream_options") or {}).get("include_usage") else None)
+                    send("[DONE]")
+                    if not stream_broken[0]:
+                        try:
+                            self.wfile.write(b"0\r\n\r\n")
+                            self.wfile.flush()
+                        except (BrokenPipeError, ConnectionResetError, OSError):
+                            pass
+                except (BrokenPipeError, ConnectionResetError):
+                    print("client went away", flush=True)
+                except Exception as e:  # report inside the stream
+                    print(f"error: {e}", flush=True)
+                    try:
+                        send({"error": {"message": str(e)}})
+                        self.wfile.write(b"0\r\n\r\n")
+                    except Exception:
+                        pass
+                finally:
+                    server.sched.release(ticket)
+                return
+
+            ticket = server.sched.acquire(priority, self.gone)
+            if ticket is None:
+                return
+            try:
+                drain_stale()
                 parts = {"content": [], "reasoning": []}
 
                 def emit(kind, val):
@@ -1269,7 +1496,7 @@ def make_handler(server):
                         parts[kind].append(val)
 
                 try:
-                    res = server.generate(body, emit, self.gone)
+                    res = server.generate(body, emit, self.gone, preempt=make_preempt(ticket, self.gone, None))
                     if res["finish"] == "cancelled":
                         print("client went away: generation stopped", flush=True)
                         return
@@ -1286,6 +1513,8 @@ def make_handler(server):
                                  "usage": {"prompt_tokens": t["prompt_tokens"], "completion_tokens": t["completion_tokens"],
                                            "total_tokens": t["prompt_tokens"] + t["completion_tokens"]},
                                  "timings": t})
+            finally:
+                server.sched.release(ticket)
 
     return Handler
 
@@ -1378,8 +1607,10 @@ def main():
                 os.unlink(sock_path)
             except FileNotFoundError:
                 pass
-        with server.lock:
-            server.eng.close()
+        server.sched.acquire_shutdown()
+        for sid in server.sched.take_stale_stashes():
+            server.eng.drop_stash(sid)
+        server.eng.close()
 
 
 if __name__ == "__main__":

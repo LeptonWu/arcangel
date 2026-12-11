@@ -504,6 +504,8 @@
         view.mdEl.innerHTML = renderMarkdown(contentText) + (final ? "" : '<span class="cursor"></span>');
       } else if (final && !errText) {
         view.mdEl.innerHTML = thinkText ? '<span style="color:var(--muted)">(no final text)</span>' : "";
+      } else if (final && !thinkText && errText) {
+        view.mdEl.innerHTML = "";
       }
       scrollBottom();
     };
@@ -520,7 +522,7 @@
     try {
       const resp = await fetch("/v1/chat/completions", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", "X-Priority": "high" },
         body: JSON.stringify(body),
         signal: aborter.signal,
       });
@@ -538,11 +540,26 @@
         while ((nl = buf.indexOf("\n")) !== -1) {
           const line = buf.slice(0, nl).trim();
           buf = buf.slice(nl + 1);
+          if (line.startsWith(": queued")) {
+            const m = line.match(/pos=(\d+)/);
+            const label = m ? `Waiting in queue (#${m[1]})...` : "Waiting in queue...";
+            statusEl.textContent = label;
+            if (!thinkText && !contentText) {
+              view.mdEl.innerHTML = `<span style="color:var(--muted)">${esc(label)}</span>`;
+            }
+            continue;
+          }
           if (!line.startsWith("data:")) continue;
           const payload = line.slice(5).trim();
           if (payload === "[DONE]") continue;
           const ev = JSON.parse(payload);
           if (ev.error) throw new Error(ev.error.message || JSON.stringify(ev.error));
+          if (statusEl.textContent !== "Generating...") {
+            statusEl.textContent = "Generating...";
+            if (!thinkText && !contentText) {
+              view.mdEl.innerHTML = '<span class="cursor"></span>';
+            }
+          }
           const ch = (ev.choices || [])[0];
           const d = ch ? (ch.delta || {}) : {};
           const rc = d.reasoning_content || d.reasoning || "";

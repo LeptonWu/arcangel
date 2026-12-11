@@ -3799,8 +3799,15 @@ void Engine::moe_shared_b(int il, int T, const float * x, float * out) {
 
 
 void Engine::save(int id) {
+    drain_fills();
     const Hp & h = m_.hp;
     Snap & sn = snaps_[id];
+    sn.has_kv = false;
+    sn.kraw_w = 0;
+    sn.kc.clear();
+    sn.vc.clear();
+    sn.kpl.clear();
+    sn.kraw_tail.clear();
     const size_t ns = (size_t) h.ssm_heads * h.ssm_state * h.ssm_state, nc = (size_t) (h.ssm_conv - 1) * h.conv_ch();
     const size_t HD = (size_t) h.hc * h.n_embd, np = (size_t) (h.ple_conv - 1) * h.ple_ngram * HD;
     int nr = 0;
@@ -3818,11 +3825,61 @@ void Engine::save(int id) {
     }
     q_.memcpy(sn.ple.data(), ple_hist_, np * sizeof(float));
     if (pending_h_) q_.memcpy(sn.pending.data(), pending_h_, HD * sizeof(float));
+    sn.catch_n = catch_n_;
+    if (catch_n_ > 0 && b_res_) {
+        sn.b_res.resize((size_t) catch_n_ * HD);
+        q_.memcpy(sn.b_res.data(), b_res_, sn.b_res.size() * sizeof(float));
+    } else {
+        sn.b_res.clear();
+    }
     q_.wait();
     sn.toks = toks_;
 }
 
+int Engine::stash(int src, int dst) {
+    drain_fills();
+    auto it = snaps_.find(src);
+    if (it == snaps_.end()) return -1;
+    Snap st = it->second;
+    const Hp & h = m_.hp;
+    const int pos = (int) st.toks.size();
+    const int nL = h.n_layer + (h.has_mtp ? 1 : 0);
+    const size_t kv_bytes = (size_t) pos * (size_t) h.n_head_kv * kv_rb(kv_bits_);
+    const int n_blk = pos / h.idx_pool;
+    const int w = std::min(pos, h.idx_pool + std::max(st.catch_n, 0) + 4);
+    st.kc.clear();
+    st.vc.clear();
+    st.kpl.clear();
+    st.kraw_tail.clear();
+    st.has_kv = true;
+    st.kraw_w = w;
+    for (int il = 0; il < nL; ++il) {
+        if (h.recurrent[il]) continue;
+        st.kc.emplace_back(kv_bytes);
+        st.vc.emplace_back(kv_bytes);
+        if (kv_bytes > 0) {
+            q_.memcpy(st.kc.back().data(), kc_[il], kv_bytes);
+            q_.memcpy(st.vc.back().data(), vc_[il], kv_bytes);
+        }
+        st.kpl.emplace_back((size_t) n_blk * (size_t) h.idx_dim);
+        if (n_blk > 0) {
+            q_.memcpy(st.kpl.back().data(), kpl_[il], st.kpl.back().size() * sizeof(float));
+        }
+        st.kraw_tail.emplace_back((size_t) w * (size_t) h.idx_dim);
+        for (int j = 0; j < w; ++j) {
+            const int p = pos - w + j;
+            q_.memcpy(st.kraw_tail.back().data() + (size_t) j * h.idx_dim,
+                      kraw_[il] + (size_t) (p % kring_) * h.idx_dim,
+                      (size_t) h.idx_dim * sizeof(float));
+        }
+    }
+    q_.wait();
+    snaps_[dst] = std::move(st);
+    return 0;
+}
+
 int Engine::restore(int id) {
+    drain_fills();
     const Hp & h = m_.hp;
     auto it = snaps_.find(id);
     if (it == snaps_.end()) return -1;
@@ -3838,9 +3895,37 @@ int Engine::restore(int id) {
     }
     q_.memcpy(ple_hist_, sn.ple.data(), np * sizeof(float));
     if (pending_h_) q_.memcpy(pending_h_, sn.pending.data(), HD * sizeof(float));
+    if (sn.catch_n > 0 && b_res_ && !sn.b_res.empty()) {
+        q_.memcpy(b_res_, sn.b_res.data(), sn.b_res.size() * sizeof(float));
+    }
+    if (sn.has_kv) {
+        const int pos = (int) sn.toks.size();
+        const int nL = h.n_layer + (h.has_mtp ? 1 : 0);
+        const size_t kv_bytes = (size_t) pos * (size_t) h.n_head_kv * kv_rb(kv_bits_);
+        const int n_blk = pos / h.idx_pool;
+        const int w = sn.kraw_w;
+        int a = 0;
+        for (int il = 0; il < nL; ++il) {
+            if (h.recurrent[il]) continue;
+            if (kv_bytes > 0) {
+                q_.memcpy(kc_[il], sn.kc[a].data(), kv_bytes);
+                q_.memcpy(vc_[il], sn.vc[a].data(), kv_bytes);
+            }
+            if (n_blk > 0) {
+                q_.memcpy(kpl_[il], sn.kpl[a].data(), sn.kpl[a].size() * sizeof(float));
+            }
+            for (int j = 0; j < w; ++j) {
+                const int p = pos - w + j;
+                q_.memcpy(kraw_[il] + (size_t) (p % kring_) * h.idx_dim,
+                          sn.kraw_tail[a].data() + (size_t) j * h.idx_dim,
+                          (size_t) h.idx_dim * sizeof(float));
+            }
+            ++a;
+        }
+    }
     q_.wait();
     toks_ = sn.toks;
-    catch_n_ = 0;
+    catch_n_ = sn.catch_n;
     last_T_ = 0;
     return (int) toks_.size();
 }
