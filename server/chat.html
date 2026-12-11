@@ -46,6 +46,7 @@
     --banner-text: #92400e;
     --banner-pct: #b45309;
     --notice-bg: #eff6ff;
+    --sb-active-bg: #e8f0fe;
   }
   :root[data-theme="dark"] {
     color-scheme: dark;
@@ -78,11 +79,83 @@
     --banner-text: #fde68a;
     --banner-pct: #fcd34d;
     --notice-bg: rgba(59, 130, 246, 0.08);
+    --sb-active-bg: rgba(59, 130, 246, 0.16);
   }
   * { box-sizing: border-box; }
   html, body { height: 100%; height: 100dvh; margin: 0; background: var(--bg); color: var(--text); font: 14px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Ubuntu, sans-serif; }
   body { display: flex; flex-direction: column; overflow: hidden; }
   button, select { touch-action: manipulation; }
+
+  .app-shell { display: flex; flex: 1 1 auto; min-height: 0; width: 100%; position: relative; overflow: hidden; }
+  .app-main { display: flex; flex-direction: column; flex: 1 1 auto; min-width: 0; min-height: 0; overflow: hidden; }
+  #sidebar {
+    width: 260px; flex: 0 0 260px; display: flex; flex-direction: column;
+    background: var(--panel); border-right: 1px solid var(--border); overflow: hidden;
+    transition: margin-left .18s ease, transform .18s ease;
+  }
+  .app-shell:not(.sb-open) #sidebar { margin-left: -260px; visibility: hidden; pointer-events: none; }
+  .app-shell.sb-open #btn-clear { display: none; }
+  #sidebar-backdrop { display: none; }
+  .sb-toggle { padding: 5px 9px; font-size: 14px; line-height: 1.1; flex-shrink: 0; }
+  .sb-toggle.active { border-color: var(--accent); color: var(--accent); }
+  .sb-hdr {
+    display: flex; align-items: center; gap: 6px; padding: 10px 10px 8px;
+    border-bottom: 1px solid var(--border); flex-shrink: 0;
+  }
+  .sb-new-btn { flex: 1; text-align: left; padding: 6px 10px; }
+  .sb-icon-btn { padding: 5px 8px; font-size: 12.5px; line-height: 1.1; flex-shrink: 0; }
+  .sb-search-wrap { padding: 8px 10px 6px; flex-shrink: 0; }
+  #sb-search {
+    width: 100%; padding: 6px 9px; border-radius: 7px; border: 1px solid var(--border);
+    background: var(--bg); color: var(--text); font: inherit; font-size: 12.5px; outline: none;
+  }
+  #sb-search:focus { border-color: var(--accent); }
+  .sb-list {
+    flex: 1 1 auto; overflow-y: auto; padding: 4px 8px 10px;
+    display: flex; flex-direction: column; gap: 3px;
+  }
+  .sb-list.busy { opacity: .6; pointer-events: none; }
+  .sb-empty { padding: 18px 10px; text-align: center; font-size: 12px; color: var(--muted); }
+  .sb-item {
+    display: flex; align-items: center; gap: 6px; padding: 8px 8px 8px 10px;
+    border-radius: 8px; border: 1px solid transparent; cursor: pointer; min-width: 0;
+    transition: background .12s, border-color .12s;
+  }
+  .sb-item:hover { background: var(--panel2); }
+  .sb-item.active { background: var(--sb-active-bg); border-color: var(--user-border); }
+  .sb-item-main { flex: 1 1 auto; min-width: 0; }
+  .sb-title {
+    font-size: 13px; font-weight: 500; color: var(--text);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 1.35;
+  }
+  .sb-item.active .sb-title { font-weight: 600; color: var(--accent); }
+  .sb-meta {
+    font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden;
+    text-overflow: ellipsis; margin-top: 1px;
+  }
+  .sb-rename-input {
+    width: 100%; padding: 2px 6px; border-radius: 5px; border: 1px solid var(--accent);
+    background: var(--panel); color: var(--text); font: inherit; font-size: 12.5px; outline: none;
+  }
+  .sb-item-acts { display: flex; align-items: center; gap: 3px; flex-shrink: 0; opacity: 0; transition: opacity .12s; }
+  .sb-item:hover .sb-item-acts,
+  .sb-item:focus-within .sb-item-acts,
+  .sb-item.active .sb-item-acts,
+  .sb-item.confirming .sb-item-acts { opacity: 1; }
+  @media (pointer: coarse) { .sb-item-acts { opacity: 1; } }
+  .sb-act-btn {
+    padding: 2px 6px; font-size: 11.5px; line-height: 1.25; border-radius: 5px;
+    background: transparent; border-color: transparent; color: var(--muted);
+  }
+  .sb-act-btn:hover:not(:disabled) { background: var(--btn-hover-bg); border-color: var(--border); color: var(--text); }
+  .sb-act-btn.confirm {
+    background: var(--danger-bg); border-color: var(--danger-border); color: var(--danger-text); font-weight: 600;
+  }
+  .sb-act-btn.confirm:hover:not(:disabled) { background: var(--danger-hover-bg); }
+  .sb-foot {
+    padding: 7px 12px; border-top: 1px solid var(--border);
+    font-size: 11px; color: var(--muted); flex-shrink: 0;
+  }
 
   header {
     display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
@@ -294,9 +367,22 @@
     color: var(--muted); font-size: 12px; text-align: center;
   }
 
+  @media (max-width: 860px) {
+    #sidebar {
+      position: fixed; top: 0; left: 0; bottom: 0; width: min(290px, 84vw); z-index: 200;
+      margin-left: 0 !important; transform: translateX(-100%); visibility: hidden; pointer-events: none;
+      box-shadow: 4px 0 24px rgba(0, 0, 0, 0.25);
+      padding-top: env(safe-area-inset-top); padding-bottom: env(safe-area-inset-bottom);
+    }
+    .app-shell.sb-open #sidebar { transform: translateX(0); visibility: visible; pointer-events: auto; }
+    #sidebar-backdrop { position: fixed; inset: 0; z-index: 190; background: rgba(0, 0, 0, 0.42); }
+    .app-shell.sb-open #sidebar-backdrop { display: block; }
+  }
+
   @media (max-width: 640px) {
     header { padding: max(8px, env(safe-area-inset-top)) 10px 8px; gap: 6px; }
     .brand { display: contents; }
+    #btn-sb-toggle { order: 0; padding: 4px 8px; font-size: 13px; }
     .brand h1 { order: 1; margin-right: auto; font-size: 15px; }
     .actions { order: 2; gap: 5px; flex-shrink: 0; }
     .actions button { padding: 4px 8px; font-size: 12px; }
@@ -329,8 +415,23 @@
 </style>
 </head>
 <body>
+<div class="app-shell" id="app-shell">
+  <div id="sidebar-backdrop" aria-hidden="true"></div>
+  <aside id="sidebar" aria-label="Chat history">
+    <div class="sb-hdr">
+      <button type="button" id="btn-sb-new" class="primary sb-new-btn">+ New Chat</button>
+      <button type="button" id="btn-sb-close" class="sb-icon-btn" title="Hide history sidebar" aria-label="Hide history sidebar">✕</button>
+    </div>
+    <div class="sb-search-wrap">
+      <input id="sb-search" type="search" placeholder="Filter chats..." autocomplete="off" aria-label="Filter chats">
+    </div>
+    <div id="sb-list" class="sb-list" role="list"></div>
+    <div class="sb-foot" id="sb-foot">Saved locally</div>
+  </aside>
+  <div class="app-main">
 <header>
   <div class="brand">
+    <button type="button" id="btn-sb-toggle" class="sb-toggle" title="Toggle chat history" aria-label="Toggle chat history" aria-expanded="false">☰</button>
     <h1>ArcAngel</h1>
     <div class="pills">
       <span class="pill" id="model-pill">Connecting...</span>
@@ -415,6 +516,8 @@
     <span class="hint-right"><span id="char-count">0 / 8192</span><span id="status-text">Ready</span></span>
   </div>
 </footer>
+  </div>
+</div>
 
 <script>
 (() => {
@@ -444,6 +547,14 @@
   const memPctEl = $("mem-pct");
   const btnBannerCompact = $("btn-banner-compact");
   const btnBannerNew = $("btn-banner-new");
+  const appShellEl = $("app-shell");
+  const sidebarBackdropEl = $("sidebar-backdrop");
+  const btnSbToggle = $("btn-sb-toggle");
+  const btnSbNew = $("btn-sb-new");
+  const btnSbClose = $("btn-sb-close");
+  const sbSearchEl = $("sb-search");
+  const sbListEl = $("sb-list");
+  const sbFootEl = $("sb-foot");
 
   const MAX_INPUT_CHARS = Number(document.body.dataset.maxInputChars || 8192);
   const MAX_TOTAL_CHARS = Number(document.body.dataset.maxTotalChars || 65536);
@@ -459,6 +570,10 @@
   const THEME_KEY = "arcangel_chat_theme_v1";
   const SESSION_KEY = "arcangel_chat_session_v1";
   const DRAFT_KEY = "arcangel_chat_draft_v1";
+  const SESSIONS_KEY = "arcangel_chat_sessions_v1";
+  const SIDEBAR_KEY = "arcangel_chat_sidebar_v1";
+  const MAX_SESSIONS = 60;
+  const EMPTY_CHAT_HTML = '<div class="empty" id="empty-state"><h2>ArcAngel Local Chat</h2><div>OpenAI-compatible SSE streaming with live thinking, token speed, and context tracking.</div></div>';
   const DEFAULT_RANDOMNESS = 0.35;
   let messages = [];
 
@@ -529,6 +644,39 @@
   let sessionLastTiming = null;
   let aborter = null;
   let busy = false;
+  let sessions = [];
+  let activeSessionId = "";
+  let pendingDeleteId = null;
+  let pendingDeleteTimer = null;
+  let renamingId = null;
+  let persistTimer = null;
+
+  const isNarrowViewport = () => window.innerWidth <= 860;
+  const isCoarsePointer = () => Boolean(window.matchMedia && window.matchMedia("(pointer: coarse)").matches);
+
+  function setSidebarOpen(open, { persist = true } = {}) {
+    const isOpen = Boolean(open);
+    appShellEl.classList.toggle("sb-open", isOpen);
+    btnSbToggle.setAttribute("aria-expanded", isOpen ? "true" : "false");
+    btnSbToggle.classList.toggle("active", isOpen);
+    if (persist && !isNarrowViewport()) {
+      try { localStorage.setItem(SIDEBAR_KEY, isOpen ? "open" : "closed"); } catch {}
+    }
+  }
+
+  function initSidebarState() {
+    if (isNarrowViewport()) {
+      setSidebarOpen(false, { persist: false });
+      return;
+    }
+    let saved = "";
+    try { saved = localStorage.getItem(SIDEBAR_KEY) || ""; } catch {}
+    if (saved === "open" || saved === "closed") {
+      setSidebarOpen(saved === "open", { persist: false });
+    } else {
+      setSidebarOpen(window.innerWidth >= 960, { persist: false });
+    }
+  }
 
   const cfgEls = {
     reasoning: $("cfg-reasoning"),
@@ -1030,6 +1178,11 @@
         setPreviewFullscreen(fs, false);
         return;
       }
+      if (renamingId) {
+        renamingId = null;
+        renderSidebar();
+        return;
+      }
       if (randPopEl.classList.contains("open")) {
         randPopEl.classList.remove("open");
         return;
@@ -1037,6 +1190,10 @@
       if (sysPanelEl.classList.contains("open")) {
         sysPanelEl.classList.remove("open");
         updateSysUI();
+        return;
+      }
+      if (isNarrowViewport() && appShellEl.classList.contains("sb-open")) {
+        setSidebarOpen(false, { persist: false });
       }
     }
   });
@@ -1090,7 +1247,7 @@
     }
   }
 
-  function addUserMsg(text) {
+  function addUserMsg(text, shouldScroll = true) {
     const empty = $("empty-state");
     if (empty) empty.remove();
     const wrap = document.createElement("div");
@@ -1100,10 +1257,10 @@
     bub.textContent = text;
     wrap.appendChild(bub);
     chatEl.appendChild(wrap);
-    scrollBottom();
+    if (shouldScroll) scrollBottom();
   }
 
-  function addAssistantMsg() {
+  function addAssistantMsg(shouldScroll = true) {
     const empty = $("empty-state");
     if (empty) empty.remove();
     const wrap = document.createElement("div");
@@ -1130,7 +1287,7 @@
     bub.append(thinkEl, mdEl);
     wrap.append(bub, metaEl);
     chatEl.appendChild(wrap);
-    scrollBottom();
+    if (shouldScroll) scrollBottom();
     return { wrap, thinkEl, thinkSum, thinkBody, mdEl, metaEl };
   }
 
@@ -1157,36 +1314,176 @@
     btnBannerNew.disabled = busy;
   }
 
-  function addSysNotice(text) {
+  function addSysNotice(text, shouldScroll = true) {
     const empty = $("empty-state");
     if (empty) empty.remove();
     const el = document.createElement("div");
     el.className = "sys-notice";
     el.textContent = text;
     chatEl.appendChild(el);
-    scrollBottom();
+    if (shouldScroll) scrollBottom();
   }
 
-  function saveSession() {
-    const payload = { v: 1, messages, summaryText, hasCompacted, ctxUsed: sessionCtxUsed, lastTiming: sessionLastTiming };
+  function genSessionId() {
+    return "s_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 8);
+  }
+
+  function deriveTitle(msgs) {
+    if (!Array.isArray(msgs)) return "New Chat";
+    for (const m of msgs) {
+      if (m && m.role === "user" && typeof m.content === "string") {
+        const norm = m.content.trim().replace(/\s+/g, " ");
+        if (norm) {
+          return norm.length > 42 ? norm.slice(0, 42).trimEnd() + "…" : norm;
+        }
+      }
+    }
+    return "New Chat";
+  }
+
+  function sanitizeMessages(list) {
+    if (!Array.isArray(list)) return [];
+    return list
+      .filter((m) => m && (m.role === "user" || m.role === "assistant") && typeof m.content === "string")
+      .map((m) => {
+        const item = { role: m.role, content: m.content };
+        if (typeof m.think === "string" && m.think) item.think = m.think;
+        if (typeof m.meta === "string" && m.meta) item.meta = m.meta;
+        if (typeof m.err === "string" && m.err) item.err = m.err;
+        return item;
+      });
+  }
+
+  function createBlankSession({ system = "" } = {}) {
+    const now = Date.now();
+    return {
+      id: genSessionId(),
+      title: "New Chat",
+      customTitle: false,
+      createdAt: now,
+      updatedAt: now,
+      messages: [],
+      summaryText: "",
+      hasCompacted: false,
+      ctxUsed: 0,
+      lastTiming: null,
+      system: typeof system === "string" ? system : "",
+      draft: "",
+    };
+  }
+
+  function getActiveSession() {
+    return sessions.find((s) => s.id === activeSessionId) || null;
+  }
+
+  function sortSessions() {
+    sessions.sort((a, b) => (b.updatedAt - a.updatedAt) || (b.createdAt - a.createdAt));
+  }
+
+  function pruneSessions() {
+    if (sessions.length <= MAX_SESSIONS) return;
+    sortSessions();
+    for (let i = sessions.length - 1; i >= 0 && sessions.length > MAX_SESSIONS; i--) {
+      if (sessions[i].id !== activeSessionId) sessions.splice(i, 1);
+    }
+  }
+
+  function syncActiveSession({ touch = false } = {}) {
+    const s = getActiveSession();
+    if (!s) return;
+    s.messages = messages;
+    s.summaryText = summaryText;
+    s.hasCompacted = hasCompacted;
+    s.ctxUsed = sessionCtxUsed;
+    s.lastTiming = sessionLastTiming;
+    s.system = cfgEls.system.value;
+    s.draft = promptEl.value;
+    if (!s.customTitle) s.title = deriveTitle(messages);
+    if (touch) {
+      s.updatedAt = Date.now();
+      sortSessions();
+    }
+  }
+
+  function stripThinkFromSession(s) {
+    return {
+      ...s,
+      messages: s.messages.map((m) => (m && m.think ? { role: m.role, content: m.content || "", meta: m.meta || "", err: m.err || "" } : m)),
+    };
+  }
+
+  function persistSessions() {
+    const tryWrite = (list) => {
+      localStorage.setItem(SESSIONS_KEY, JSON.stringify({ v: 1, activeId: activeSessionId, sessions: list }));
+    };
     try {
-      localStorage.setItem(SESSION_KEY, JSON.stringify(payload));
-      return;
+      tryWrite(sessions);
+      return true;
     } catch {}
     try {
-      const slim = messages.map((m) => (m && m.think ? { role: m.role, content: m.content || "", meta: m.meta || "", err: m.err || "" } : m));
-      localStorage.setItem(SESSION_KEY, JSON.stringify({
-        v: 1, messages: slim, summaryText, hasCompacted, ctxUsed: sessionCtxUsed, lastTiming: sessionLastTiming,
-      }));
+      tryWrite(sessions.map((s) => (s.id === activeSessionId ? s : stripThinkFromSession(s))));
+      return true;
     } catch {}
+    try {
+      tryWrite(sessions.map(stripThinkFromSession));
+      return true;
+    } catch {}
+    try {
+      const active = sessions.find((s) => s.id === activeSessionId);
+      const others = sessions.filter((s) => s.id !== activeSessionId).map(stripThinkFromSession);
+      const slimActive = active ? stripThinkFromSession(active) : null;
+      for (let keep = others.length - 1; keep >= 0; keep--) {
+        const subset = slimActive ? [slimActive, ...others.slice(0, keep)] : others.slice(0, keep);
+        try {
+          tryWrite(subset);
+          return true;
+        } catch {}
+      }
+      if (slimActive) {
+        tryWrite([slimActive]);
+        return true;
+      }
+    } catch {}
+    return false;
+  }
+
+  function flushPersist() {
+    if (persistTimer === null) return;
+    clearTimeout(persistTimer);
+    persistTimer = null;
+    if (!activeSessionId) return;
+    syncActiveSession({ touch: false });
+    persistSessions();
+  }
+
+  function schedulePersist() {
+    if (persistTimer !== null) clearTimeout(persistTimer);
+    persistTimer = setTimeout(() => {
+      persistTimer = null;
+      syncActiveSession({ touch: false });
+      persistSessions();
+    }, 200);
+  }
+
+  function saveSession({ touch = false } = {}) {
+    if (persistTimer !== null) {
+      clearTimeout(persistTimer);
+      persistTimer = null;
+    }
+    syncActiveSession({ touch });
+    pruneSessions();
+    persistSessions();
+    renderSidebar();
   }
 
   function clearSavedDraft() {
+    const s = getActiveSession();
+    if (s) s.draft = "";
     try { localStorage.removeItem(DRAFT_KEY); } catch {}
   }
 
-  function renderSavedAssistant(m) {
-    const view = addAssistantMsg();
+  function renderSavedAssistant(m, shouldScroll = true) {
+    const view = addAssistantMsg(shouldScroll);
     if (m.think) {
       view.thinkEl.style.display = "block";
       view.thinkBody.textContent = m.think;
@@ -1207,46 +1504,368 @@
     }
   }
 
-  function restoreSession() {
+  function normalizeSessionRecord(raw, seenIds) {
+    if (!raw || typeof raw !== "object") return null;
+    let id = typeof raw.id === "string" && raw.id.trim() ? raw.id.trim() : genSessionId();
+    while (seenIds.has(id)) id = genSessionId();
+    seenIds.add(id);
+    const msgs = sanitizeMessages(raw.messages);
+    const now = Date.now();
+    const createdAt = Number.isFinite(Number(raw.createdAt)) && Number(raw.createdAt) > 0 ? Number(raw.createdAt) : now;
+    const updatedAt = Number.isFinite(Number(raw.updatedAt)) && Number(raw.updatedAt) > 0 ? Number(raw.updatedAt) : createdAt;
+    const customTitle = Boolean(raw.customTitle) && typeof raw.title === "string" && raw.title.trim().length > 0;
+    const title = customTitle ? raw.title.trim() : deriveTitle(msgs);
+    const cu = Number(raw.ctxUsed);
+    return {
+      id,
+      title,
+      customTitle,
+      createdAt,
+      updatedAt,
+      messages: msgs,
+      summaryText: typeof raw.summaryText === "string" ? raw.summaryText : "",
+      hasCompacted: Boolean(raw.hasCompacted),
+      ctxUsed: Number.isFinite(cu) && cu >= 0 ? cu : 0,
+      lastTiming: (raw.lastTiming && typeof raw.lastTiming === "object") ? raw.lastTiming : null,
+      system: typeof raw.system === "string" ? raw.system : "",
+      draft: typeof raw.draft === "string" ? raw.draft : "",
+    };
+  }
+
+  function clearPendingDelete() {
+    if (pendingDeleteTimer !== null) {
+      clearTimeout(pendingDeleteTimer);
+      pendingDeleteTimer = null;
+    }
+    pendingDeleteId = null;
+  }
+
+  function formatRelTime(ts) {
+    const diffMs = Math.max(0, Date.now() - Number(ts || 0));
+    const mins = Math.floor(diffMs / 60000);
+    if (mins < 1) return "Just now";
+    if (mins < 60) return `${mins}m`;
+    const hrs = Math.floor(mins / 60);
+    if (hrs < 24) return `${hrs}h`;
+    const days = Math.floor(hrs / 24);
+    if (days === 1) return "Yesterday";
+    if (days < 7) return `${days}d`;
     try {
-      const raw = localStorage.getItem(SESSION_KEY);
+      return new Date(ts).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+    } catch {
+      return `${days}d`;
+    }
+  }
+
+  function sessionMatchesFilter(s, q) {
+    if (!q) return true;
+    const needle = q.toLowerCase();
+    if ((s.title || "").toLowerCase().includes(needle)) return true;
+    if ((s.system || "").toLowerCase().includes(needle)) return true;
+    for (const m of s.messages) {
+      if ((m.content || "").toLowerCase().includes(needle)) return true;
+    }
+    return false;
+  }
+
+  function renderSidebar() {
+    const q = sbSearchEl.value.trim();
+    const shown = sessions.filter((s) => sessionMatchesFilter(s, q));
+    sbListEl.innerHTML = "";
+    if (shown.length === 0) {
+      const emptyEl = document.createElement("div");
+      emptyEl.className = "sb-empty";
+      emptyEl.textContent = q ? "No matching chats" : "No saved chats";
+      sbListEl.appendChild(emptyEl);
+    } else {
+      for (const s of shown) {
+        const isActive = s.id === activeSessionId;
+        const isRenaming = s.id === renamingId;
+        const isConfirming = s.id === pendingDeleteId;
+        const item = document.createElement("div");
+        item.className = "sb-item" + (isActive ? " active" : "") + (isConfirming ? " confirming" : "");
+        item.setAttribute("role", "listitem");
+        item.dataset.id = s.id;
+        item.addEventListener("click", () => {
+          if (renamingId === s.id || busy) return;
+          if (s.id === activeSessionId) {
+            if (isNarrowViewport()) setSidebarOpen(false, { persist: false });
+            return;
+          }
+          switchToSession(s.id);
+        });
+
+        const main = document.createElement("div");
+        main.className = "sb-item-main";
+        if (isRenaming) {
+          const inp = document.createElement("input");
+          inp.type = "text";
+          inp.className = "sb-rename-input";
+          inp.value = s.title;
+          inp.maxLength = 80;
+          inp.setAttribute("aria-label", "Rename chat");
+          let done = false;
+          const finishRename = (commit) => {
+            if (done) return;
+            done = true;
+            if (renamingId !== s.id) return;
+            renamingId = null;
+            if (commit) {
+              const nextTitle = inp.value.trim();
+              if (nextTitle) {
+                s.title = nextTitle;
+                s.customTitle = true;
+              } else {
+                s.customTitle = false;
+                s.title = deriveTitle(s.messages);
+              }
+              persistSessions();
+            }
+            renderSidebar();
+          };
+          inp.addEventListener("click", (e) => e.stopPropagation());
+          inp.addEventListener("keydown", (e) => {
+            e.stopPropagation();
+            if (e.key === "Enter") {
+              e.preventDefault();
+              finishRename(true);
+            } else if (e.key === "Escape") {
+              e.preventDefault();
+              finishRename(false);
+            }
+          });
+          inp.addEventListener("blur", () => finishRename(true));
+          main.appendChild(inp);
+          requestAnimationFrame(() => {
+            if (inp.isConnected) {
+              inp.focus();
+              inp.select();
+            }
+          });
+        } else {
+          const titleEl = document.createElement("div");
+          titleEl.className = "sb-title";
+          titleEl.textContent = s.title || "New Chat";
+          titleEl.title = s.title || "New Chat";
+          main.appendChild(titleEl);
+        }
+
+        const metaEl = document.createElement("div");
+        metaEl.className = "sb-meta";
+        const count = s.messages.length;
+        const parts = [formatRelTime(s.updatedAt), count ? `${count} ${count === 1 ? "msg" : "msgs"}` : "empty"];
+        if (s.system && s.system.trim()) parts.push("sys");
+        metaEl.textContent = parts.join(" · ");
+        main.appendChild(metaEl);
+
+        const acts = document.createElement("div");
+        acts.className = "sb-item-acts";
+
+        const renBtn = document.createElement("button");
+        renBtn.type = "button";
+        renBtn.className = "sb-act-btn rename";
+        renBtn.title = "Rename chat";
+        renBtn.setAttribute("aria-label", "Rename chat");
+        renBtn.textContent = "✎";
+        renBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          if (busy) return;
+          clearPendingDelete();
+          renamingId = s.id;
+          renderSidebar();
+        });
+
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "sb-act-btn del" + (isConfirming ? " confirm" : "");
+        delBtn.title = isConfirming ? "Click again to delete" : "Delete chat";
+        delBtn.setAttribute("aria-label", isConfirming ? "Confirm delete chat" : "Delete chat");
+        delBtn.textContent = isConfirming ? "Del?" : "×";
+        delBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          if (busy) return;
+          const isEmpty = s.messages.length === 0 && !s.summaryText && !s.hasCompacted;
+          if (isEmpty || pendingDeleteId === s.id) {
+            deleteSession(s.id);
+            return;
+          }
+          clearPendingDelete();
+          pendingDeleteId = s.id;
+          pendingDeleteTimer = setTimeout(() => {
+            pendingDeleteTimer = null;
+            if (pendingDeleteId === s.id) {
+              pendingDeleteId = null;
+              renderSidebar();
+            }
+          }, 3000);
+          renderSidebar();
+        });
+
+        acts.append(renBtn, delBtn);
+        item.append(main, acts);
+        sbListEl.appendChild(item);
+      }
+    }
+    const total = sessions.length;
+    sbFootEl.textContent = q
+      ? `${shown.length} of ${total} ${total === 1 ? "chat" : "chats"}`
+      : `${total} ${total === 1 ? "chat" : "chats"} · saved locally`;
+  }
+
+  function renderActiveSessionDom() {
+    const fs = chatEl.querySelector(".code-blk.fullscreen");
+    if (fs) setPreviewFullscreen(fs, false);
+    randPopEl.classList.remove("open");
+    sysPanelEl.classList.remove("open");
+
+    const s = getActiveSession();
+    if (!s) return;
+    cfgEls.system.value = s.system || "";
+    updateSysUI();
+    promptEl.value = s.draft || "";
+    promptEl.style.height = "auto";
+    if (promptEl.value) {
+      promptEl.style.height = Math.min(200, promptEl.scrollHeight) + "px";
+    }
+    updateCharCount();
+
+    chatEl.innerHTML = "";
+    if (messages.length === 0 && !hasCompacted) {
+      chatEl.innerHTML = EMPTY_CHAT_HTML;
+    } else {
+      if (hasCompacted) {
+        addSysNotice("Restored compacted conversation from previous session.", false);
+      }
+      for (const m of messages) {
+        if (m.role === "user") addUserMsg(m.content, false);
+        else renderSavedAssistant(m, false);
+      }
+      upgradePendingMath(chatEl);
+      scrollBottom();
+    }
+    renderSessionPills();
+    updateMemoryBanner();
+    btnRegen.disabled = busy || messages.length < 2;
+  }
+
+  function switchToSession(id, { syncCurrent = true, closeMobile = true } = {}) {
+    if (busy) return;
+    const target = sessions.find((s) => s.id === id);
+    if (!target) return;
+    renamingId = null;
+    clearPendingDelete();
+    if (syncCurrent && activeSessionId) {
+      flushPersist();
+      syncActiveSession({ touch: false });
+    }
+    activeSessionId = target.id;
+    messages = target.messages;
+    summaryText = target.summaryText;
+    hasCompacted = target.hasCompacted;
+    sessionCtxUsed = target.ctxUsed;
+    sessionLastTiming = target.lastTiming;
+    renderActiveSessionDom();
+    persistSessions();
+    renderSidebar();
+    if (closeMobile && isNarrowViewport()) setSidebarOpen(false, { persist: false });
+    if (!isCoarsePointer()) promptEl.focus();
+  }
+
+  function deleteSession(id) {
+    if (busy) return;
+    if (pendingDeleteId === id) clearPendingDelete();
+    if (renamingId === id) renamingId = null;
+    const idx = sessions.findIndex((s) => s.id === id);
+    if (idx === -1) return;
+    const wasActive = id === activeSessionId;
+    sessions.splice(idx, 1);
+    if (sessions.length === 0) {
+      const blank = createBlankSession({ system: "" });
+      sessions.push(blank);
+      activeSessionId = "";
+      switchToSession(blank.id, { syncCurrent: false, closeMobile: false });
+      return;
+    }
+    sortSessions();
+    if (wasActive) {
+      activeSessionId = "";
+      switchToSession(sessions[0].id, { syncCurrent: false, closeMobile: false });
+    } else {
+      persistSessions();
+      renderSidebar();
+    }
+  }
+
+  function restoreSessions() {
+    sessions = [];
+    activeSessionId = "";
+    const seenIds = new Set();
+    let desiredActiveId = "";
+
+    try {
+      const raw = localStorage.getItem(SESSIONS_KEY);
       if (raw) {
-        const saved = JSON.parse(raw);
-        if (saved && Array.isArray(saved.messages)) {
-          messages = saved.messages
-            .filter((m) => m && (m.role === "user" || m.role === "assistant") && typeof m.content === "string")
-            .map((m) => {
-              const item = { role: m.role, content: m.content };
-              if (typeof m.think === "string" && m.think) item.think = m.think;
-              if (typeof m.meta === "string" && m.meta) item.meta = m.meta;
-              if (typeof m.err === "string" && m.err) item.err = m.err;
-              return item;
-            });
-          summaryText = typeof saved.summaryText === "string" ? saved.summaryText : "";
-          hasCompacted = Boolean(saved.hasCompacted);
-          const cu = Number(saved.ctxUsed);
-          sessionCtxUsed = Number.isFinite(cu) && cu >= 0 ? cu : 0;
-          sessionLastTiming = (saved.lastTiming && typeof saved.lastTiming === "object") ? saved.lastTiming : null;
-          if (hasCompacted) {
-            addSysNotice("Restored compacted conversation from previous session.");
+        const parsed = JSON.parse(raw);
+        if (parsed && parsed.v === 1 && Array.isArray(parsed.sessions)) {
+          for (const item of parsed.sessions) {
+            const norm = normalizeSessionRecord(item, seenIds);
+            if (norm) sessions.push(norm);
           }
-          for (const m of messages) {
-            if (m.role === "user") addUserMsg(m.content);
-            else renderSavedAssistant(m);
-          }
+          if (typeof parsed.activeId === "string") desiredActiveId = parsed.activeId;
         }
       }
     } catch {}
-    try {
-      const draft = localStorage.getItem(DRAFT_KEY);
-      if (draft) {
-        promptEl.value = draft;
-        promptEl.style.height = "auto";
-        promptEl.style.height = Math.min(200, promptEl.scrollHeight) + "px";
+
+    if (sessions.length === 0) {
+      let migrated = false;
+      let legacySession = null;
+      let legacyDraft = "";
+      try {
+        const rawLegacy = localStorage.getItem(SESSION_KEY);
+        if (rawLegacy) legacySession = JSON.parse(rawLegacy);
+      } catch {}
+      try {
+        legacyDraft = localStorage.getItem(DRAFT_KEY) || "";
+      } catch {}
+
+      if ((legacySession && Array.isArray(legacySession.messages) && (legacySession.messages.length > 0 || legacySession.hasCompacted || legacySession.summaryText)) || legacyDraft) {
+        const norm = normalizeSessionRecord({
+          ...(legacySession && typeof legacySession === "object" ? legacySession : {}),
+          system: cfgEls.system.value,
+          draft: legacyDraft,
+        }, seenIds);
+        if (norm) {
+          sessions.push(norm);
+          desiredActiveId = norm.id;
+          migrated = true;
+        }
+      } else if (legacySession !== null) {
+        migrated = true;
       }
-    } catch {}
-    renderSessionPills();
-    btnRegen.disabled = messages.length < 2;
+
+      if (sessions.length === 0) {
+        const blank = createBlankSession({ system: cfgEls.system.value });
+        sessions.push(blank);
+        desiredActiveId = blank.id;
+      }
+
+      sortSessions();
+      pruneSessions();
+      const chosen = sessions.find((s) => s.id === desiredActiveId) || sessions[0];
+      activeSessionId = chosen.id;
+      const ok = persistSessions();
+      if (migrated && ok) {
+        try { localStorage.removeItem(SESSION_KEY); } catch {}
+        try { localStorage.removeItem(DRAFT_KEY); } catch {}
+      }
+    } else {
+      sortSessions();
+      pruneSessions();
+      const chosen = sessions.find((s) => s.id === desiredActiveId) || sessions[0];
+      activeSessionId = chosen.id;
+    }
+
+    switchToSession(activeSessionId, { syncCurrent: false, closeMobile: false });
   }
 
   function truncateForCompact(text, limit) {
@@ -1382,7 +2001,7 @@
     hasCompacted = true;
     sessionCtxUsed = 0;
     renderSessionPills();
-    saveSession();
+    saveSession({ touch: true });
     updateMemoryBanner();
     const afterChars = getConversationChars();
     addSysNotice(`Context compacted: summarized ${toSummarize.length} messages (${beforeChars} -> ${afterChars} chars).`);
@@ -1393,6 +2012,8 @@
     busy = v;
     btnSend.disabled = v;
     btnClear.disabled = v;
+    btnSbNew.disabled = v;
+    sbListEl.classList.toggle("busy", v);
     btnStop.style.display = v ? "inline-block" : "none";
     btnRegen.disabled = v || messages.length < 2;
     btnBannerCompact.disabled = v || messages.length < 2;
@@ -1419,6 +2040,7 @@
           aborter = null;
           setBusy(false);
           statusEl.textContent = "Stopped";
+          saveSession({ touch: true });
           updateMemoryBanner();
           promptEl.focus();
           return;
@@ -1598,7 +2220,7 @@
         if (metaText) msg.meta = metaText;
         messages.push(msg);
       }
-      saveSession();
+      saveSession({ touch: true });
       aborter = null;
       setBusy(false);
       updateMemoryBanner();
@@ -1625,23 +2247,46 @@
     }
   }
 
-  function clearChat() {
+  function startNewChat() {
     if (busy) return;
-    messages = [];
-    summaryText = "";
-    hasCompacted = false;
-    sessionCtxUsed = 0;
-    sessionLastTiming = null;
-    try { localStorage.removeItem(SESSION_KEY); } catch {}
-    clearSavedDraft();
-    promptEl.value = "";
-    promptEl.style.height = "auto";
-    updateCharCount();
-    chatEl.innerHTML = '<div class="empty" id="empty-state"><h2>ArcAngel Local Chat</h2><div>OpenAI-compatible SSE streaming with live thinking, token speed, and context tracking.</div></div>';
-    btnRegen.disabled = true;
-    renderSessionPills();
-    updateMemoryBanner();
-    promptEl.focus();
+    clearPendingDelete();
+    renamingId = null;
+    flushPersist();
+    syncActiveSession({ touch: false });
+
+    const cur = getActiveSession();
+    if (cur && messages.length === 0 && !summaryText && !hasCompacted) {
+      cur.draft = "";
+      promptEl.value = "";
+      promptEl.style.height = "auto";
+      clearSavedDraft();
+      updateCharCount();
+      saveSession({ touch: true });
+      if (isNarrowViewport()) setSidebarOpen(false, { persist: false });
+      if (!isCoarsePointer()) promptEl.focus();
+      return;
+    }
+
+    const reusable = sessions.find((s) =>
+      s.id !== activeSessionId &&
+      s.messages.length === 0 &&
+      !s.summaryText &&
+      !s.hasCompacted &&
+      !s.draft &&
+      !s.customTitle
+    );
+    if (reusable) {
+      reusable.system = "";
+      reusable.title = "New Chat";
+      reusable.updatedAt = Date.now();
+      sortSessions();
+      switchToSession(reusable.id, { syncCurrent: false, closeMobile: isNarrowViewport() });
+    } else {
+      const blank = createBlankSession({ system: "" });
+      sessions.unshift(blank);
+      pruneSessions();
+      switchToSession(blank.id, { syncCurrent: false, closeMobile: isNarrowViewport() });
+    }
   }
 
   function sendPrompt() {
@@ -1657,7 +2302,7 @@
     clearSavedDraft();
     updateCharCount();
     messages.push({ role: "user", content: text });
-    saveSession();
+    saveSession({ touch: true });
     addUserMsg(text);
     updateMemoryBanner();
     runCompletion();
@@ -1671,13 +2316,24 @@
     try { localStorage.setItem(THEME_KEY, next); } catch {}
     applyTheme(next);
   });
-  btnClear.addEventListener("click", clearChat);
-  btnBannerNew.addEventListener("click", clearChat);
+  btnSbToggle.addEventListener("click", () => {
+    setSidebarOpen(!appShellEl.classList.contains("sb-open"));
+  });
+  btnSbClose.addEventListener("click", () => {
+    setSidebarOpen(false);
+  });
+  sidebarBackdropEl.addEventListener("click", () => {
+    setSidebarOpen(false, { persist: false });
+  });
+  btnSbNew.addEventListener("click", startNewChat);
+  btnClear.addEventListener("click", startNewChat);
+  btnBannerNew.addEventListener("click", startNewChat);
+  sbSearchEl.addEventListener("input", renderSidebar);
 
   btnRegen.addEventListener("click", () => {
     if (busy || messages.length < 2) return;
     if (messages[messages.length - 1].role === "assistant") messages.pop();
-    saveSession();
+    saveSession({ touch: true });
     const lastEl = chatEl.lastElementChild;
     if (lastEl && lastEl.classList.contains("assistant")) lastEl.remove();
     updateMemoryBanner();
@@ -1686,10 +2342,12 @@
 
   function clearSysPrompt() {
     cfgEls.system.value = "";
+    const s = getActiveSession();
+    if (s) s.system = "";
     saveCfg();
     updateSysUI();
     updateMemoryBanner();
-    saveSession();
+    saveSession({ touch: false });
   }
 
   btnSys.addEventListener("click", () => {
@@ -1714,10 +2372,14 @@
     cfgEls.system.focus();
   });
   cfgEls.system.addEventListener("input", () => {
+    const s = getActiveSession();
+    if (s) s.system = cfgEls.system.value;
     updateSysUI();
     updateMemoryBanner();
     saveCfg();
+    schedulePersist();
   });
+  cfgEls.system.addEventListener("change", () => saveSession({ touch: false }));
 
   btnRand.addEventListener("click", () => {
     randPopEl.classList.toggle("open");
@@ -1735,19 +2397,21 @@
     if (randPopEl.classList.contains("open") && !randWrapEl.contains(e.target)) {
       randPopEl.classList.remove("open");
     }
+    if (pendingDeleteId !== null && !e.target.closest(".sb-act-btn.confirm")) {
+      clearPendingDelete();
+      renderSidebar();
+    }
   });
 
   promptEl.addEventListener("input", () => {
     promptEl.style.height = "auto";
     promptEl.style.height = Math.min(200, promptEl.scrollHeight) + "px";
-    try {
-      if (promptEl.value) localStorage.setItem(DRAFT_KEY, promptEl.value);
-      else localStorage.removeItem(DRAFT_KEY);
-    } catch {}
+    const s = getActiveSession();
+    if (s) s.draft = promptEl.value;
+    schedulePersist();
     updateCharCount();
   });
 
-  const isCoarsePointer = () => Boolean(window.matchMedia && window.matchMedia("(pointer: coarse)").matches);
   if (isCoarsePointer()) {
     promptEl.placeholder = "Ask anything...";
   }
@@ -1759,12 +2423,15 @@
     }
   });
 
+  window.addEventListener("beforeunload", flushPersist);
+
   const katexJsEl = $("katex-js");
   if (katexJsEl) {
     katexJsEl.addEventListener("load", () => upgradePendingMath(chatEl));
   }
 
-  restoreSession();
+  initSidebarState();
+  restoreSessions();
   upgradePendingMath(chatEl);
   updateCharCount();
   updateMemoryBanner();
