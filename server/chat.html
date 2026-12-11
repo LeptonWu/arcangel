@@ -405,6 +405,8 @@
 
   const CFG_KEY = "arcangel_chat_cfg_v1";
   const THEME_KEY = "arcangel_chat_theme_v1";
+  const SESSION_KEY = "arcangel_chat_session_v1";
+  const DRAFT_KEY = "arcangel_chat_draft_v1";
   const DEFAULT_RANDOMNESS = 0.35;
   let messages = [];
 
@@ -891,6 +893,82 @@
     scrollBottom();
   }
 
+  function saveSession() {
+    const payload = { v: 1, messages, summaryText, hasCompacted };
+    try {
+      localStorage.setItem(SESSION_KEY, JSON.stringify(payload));
+      return;
+    } catch {}
+    try {
+      const slim = messages.map((m) => (m && m.think ? { role: m.role, content: m.content || "", meta: m.meta || "", err: m.err || "" } : m));
+      localStorage.setItem(SESSION_KEY, JSON.stringify({ v: 1, messages: slim, summaryText, hasCompacted }));
+    } catch {}
+  }
+
+  function clearSavedDraft() {
+    try { localStorage.removeItem(DRAFT_KEY); } catch {}
+  }
+
+  function renderSavedAssistant(m) {
+    const view = addAssistantMsg();
+    if (m.think) {
+      view.thinkEl.style.display = "block";
+      view.thinkBody.textContent = m.think;
+      view.thinkSum.textContent = `Thinking (${m.think.length} chars)`;
+    }
+    if (m.content) {
+      view.mdEl.innerHTML = renderMarkdown(m.content, true);
+      autoOpenPreviews(view.mdEl);
+    } else if (!m.err) {
+      view.mdEl.innerHTML = m.think ? '<span style="color:var(--muted)">(no final text)</span>' : "";
+    } else if (!m.think && m.err) {
+      view.mdEl.innerHTML = `<span class="err">${esc(m.err)}</span>`;
+    }
+    if (m.meta || m.err) {
+      view.metaEl.innerHTML =
+        (m.meta ? `<span>${esc(m.meta)}</span>` : "") +
+        (m.err ? `<span class="err">${esc(m.err)}</span>` : "");
+    }
+  }
+
+  function restoreSession() {
+    try {
+      const raw = localStorage.getItem(SESSION_KEY);
+      if (raw) {
+        const saved = JSON.parse(raw);
+        if (saved && Array.isArray(saved.messages)) {
+          messages = saved.messages
+            .filter((m) => m && (m.role === "user" || m.role === "assistant") && typeof m.content === "string")
+            .map((m) => {
+              const item = { role: m.role, content: m.content };
+              if (typeof m.think === "string" && m.think) item.think = m.think;
+              if (typeof m.meta === "string" && m.meta) item.meta = m.meta;
+              if (typeof m.err === "string" && m.err) item.err = m.err;
+              return item;
+            });
+          summaryText = typeof saved.summaryText === "string" ? saved.summaryText : "";
+          hasCompacted = Boolean(saved.hasCompacted);
+          if (hasCompacted) {
+            addSysNotice("Restored compacted conversation from previous session.");
+          }
+          for (const m of messages) {
+            if (m.role === "user") addUserMsg(m.content);
+            else renderSavedAssistant(m);
+          }
+        }
+      }
+    } catch {}
+    try {
+      const draft = localStorage.getItem(DRAFT_KEY);
+      if (draft) {
+        promptEl.value = draft;
+        promptEl.style.height = "auto";
+        promptEl.style.height = Math.min(200, promptEl.scrollHeight) + "px";
+      }
+    } catch {}
+    btnRegen.disabled = messages.length < 2;
+  }
+
   function truncateForCompact(text, limit) {
     if (!text || text.length <= limit) return text || "";
     const marker = "\n...[truncated]...\n";
@@ -984,6 +1062,7 @@
       }
     }
     updateMemoryBanner();
+    saveSession();
   }
 
   async function formatHttpError(resp) {
@@ -1021,6 +1100,7 @@
     summaryText = trimmed.slice(0, MAX_SUMMARY_CHARS);
     messages = toKeep;
     hasCompacted = true;
+    saveSession();
     updateMemoryBanner();
     const afterChars = getConversationChars();
     addSysNotice(`Context compacted: summarized ${toSummarize.length} messages (${beforeChars} -> ${afterChars} chars).`);
@@ -1070,7 +1150,7 @@
     const reqMsgs = [];
     const sys = buildSystemContent();
     if (sys) reqMsgs.push({ role: "system", content: sys });
-    for (const m of messages) reqMsgs.push(m);
+    for (const m of messages) reqMsgs.push({ role: m.role, content: m.content });
 
     const randRaw = Number(cfgEls.randomness.value);
     const randomness = Number.isFinite(randRaw) ? Math.min(1, Math.max(0, randRaw)) : 0.35;
@@ -1198,11 +1278,6 @@
       }
     } finally {
       flushView(true);
-      if (contentText) messages.push({ role: "assistant", content: contentText });
-      else if (messages.length && messages[messages.length - 1].role === "user" && errText) {
-        // Keep history valid for retry/regenerate
-        messages.push({ role: "assistant", content: "" });
-      }
       const st = await refreshStats();
       const parts = [];
       if (st && st.last) {
@@ -1216,7 +1291,22 @@
         parts.push(`${dt}s`);
       }
       if (tFirst !== null) parts.push(`TTFT ${((tFirst - t0) / 1000).toFixed(2)}s`);
-      view.metaEl.innerHTML = `<span>${esc(parts.join(" · "))}</span>` + (errText ? `<span class="err">${esc(errText)}</span>` : "");
+      const metaText = parts.join(" · ");
+      view.metaEl.innerHTML = `<span>${esc(metaText)}</span>` + (errText ? `<span class="err">${esc(errText)}</span>` : "");
+      if (contentText) {
+        const msg = { role: "assistant", content: contentText };
+        if (thinkText) msg.think = thinkText;
+        if (metaText) msg.meta = metaText;
+        if (errText) msg.err = errText;
+        messages.push(msg);
+      } else if (messages.length && messages[messages.length - 1].role === "user" && errText) {
+        // Keep history valid for retry/regenerate
+        const msg = { role: "assistant", content: "", err: errText };
+        if (thinkText) msg.think = thinkText;
+        if (metaText) msg.meta = metaText;
+        messages.push(msg);
+      }
+      saveSession();
       aborter = null;
       setBusy(false);
       updateMemoryBanner();
@@ -1248,6 +1338,11 @@
     messages = [];
     summaryText = "";
     hasCompacted = false;
+    try { localStorage.removeItem(SESSION_KEY); } catch {}
+    clearSavedDraft();
+    promptEl.value = "";
+    promptEl.style.height = "auto";
+    updateCharCount();
     chatEl.innerHTML = '<div class="empty" id="empty-state"><h2>ArcAngel Local Chat</h2><div>OpenAI-compatible SSE streaming with live thinking, token speed, and context tracking.</div></div>';
     btnRegen.disabled = true;
     updateMemoryBanner();
@@ -1264,8 +1359,10 @@
     }
     promptEl.value = "";
     promptEl.style.height = "auto";
+    clearSavedDraft();
     updateCharCount();
     messages.push({ role: "user", content: text });
+    saveSession();
     addUserMsg(text);
     updateMemoryBanner();
     runCompletion();
@@ -1285,6 +1382,7 @@
   btnRegen.addEventListener("click", () => {
     if (busy || messages.length < 2) return;
     if (messages[messages.length - 1].role === "assistant") messages.pop();
+    saveSession();
     const lastEl = chatEl.lastElementChild;
     if (lastEl && lastEl.classList.contains("assistant")) lastEl.remove();
     updateMemoryBanner();
@@ -1296,6 +1394,7 @@
     saveCfg();
     updateSysUI();
     updateMemoryBanner();
+    saveSession();
   }
 
   btnSys.addEventListener("click", () => {
@@ -1346,6 +1445,10 @@
   promptEl.addEventListener("input", () => {
     promptEl.style.height = "auto";
     promptEl.style.height = Math.min(200, promptEl.scrollHeight) + "px";
+    try {
+      if (promptEl.value) localStorage.setItem(DRAFT_KEY, promptEl.value);
+      else localStorage.removeItem(DRAFT_KEY);
+    } catch {}
     updateCharCount();
   });
 
@@ -1356,6 +1459,7 @@
     }
   });
 
+  restoreSession();
   updateCharCount();
   updateMemoryBanner();
   refreshStats();
