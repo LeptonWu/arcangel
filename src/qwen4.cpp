@@ -1997,7 +1997,12 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
             nattn += !h.recurrent[il];
         }
         const double fr = (double) est_free();
-        const double margin = (double) ((uint64_t) (getenv("Q4_MARGIN_MB") ? atoi(getenv("Q4_MARGIN_MB")) : 320) << 20);
+#ifdef INK_XE_HPG
+        constexpr int def_margin_mb = 448;
+#else
+        constexpr int def_margin_mb = 320;
+#endif
+        const double margin = (double) ((uint64_t) (getenv("Q4_MARGIN_MB") ? atoi(getenv("Q4_MARGIN_MB")) : def_margin_mb) << 20);
         const double kv = (double) nattn * ((double) n_ctx * h.n_head_kv * kv_rb(kv_bits_) * 2 + (double) (n_ctx / h.idx_pool + 1) * h.idx_dim * 4) +
                           (double) SQ * (n_ctx / h.idx_pool + 1) * 4 + (double) n_ctx * h.n_head * 4;
         const double other = 450.0 * (1 << 20) + 24.0 * maxe;  // snapshots, MTP rows, attention partials, decode staging
@@ -2196,7 +2201,12 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
     eng_dev_bytes += (size_t) stage_n_ * max_expert_ + 3 * h.n_used * sizeof(void *);
     size_t per_slot = 0;
     for (const auto & es : esz_) per_slot += es.total;
-    const uint64_t margin = (uint64_t) (getenv("Q4_MARGIN_MB") ? atoi(getenv("Q4_MARGIN_MB")) : 320) << 20;  // measured: a long prompt uses ~90 MB of it (GEMM scratch)
+#ifdef INK_XE_HPG
+    constexpr int def_margin_mb = 448;
+#else
+    constexpr int def_margin_mb = 320;
+#endif
+    const uint64_t margin = (uint64_t) (getenv("Q4_MARGIN_MB") ? atoi(getenv("Q4_MARGIN_MB")) : def_margin_mb) << 20;  // measured: a long prompt uses ~90 MB of it (GEMM scratch) + graph lists
     const uint64_t fr = est_free();
     // the prompt staging areas (two when streaming prefetch engages, one otherwise) hold a
     // layer's uncached experts each: (n_expert - slots) of them. Skip reserving staging when zerocopy is active
@@ -4750,32 +4760,40 @@ void Engine::index_step(int il, int T, int pos0, const float * x, bool update, c
         // Long prompts: the head products as fp32 GEMMs over block ranges (q [nq * NI][ID] . kp^T), then the relu-sum
 #ifdef INK_MKL
         static const bool igemm = !getenv("Q4_NO_IDX_GEMM");
+        bool used_igemm = false;
         if (!posp && igemm && nq * nbmax >= 65536) {
             constexpr int BC = 16384;  // blocks a GEMM (scratch [SQ * NI][BC])
             if (!ic_) {
-                ic_ = sycl::malloc_device<float>((size_t) SQ * NI * BC, q_);
-                if (!ic_) throw std::runtime_error("qwen4: indexer scratch: out of device memory");
-                allocs_.push_back(ic_);
+                try {
+                    ic_ = sycl::malloc_device<float>((size_t) SQ * NI * BC, q_);
+                } catch (const sycl::exception &) {
+                    ic_ = nullptr;
+                }
+                if (ic_) allocs_.push_back(ic_);
             }
-            float * C = ic_;
-            for (int b0 = 0; b0 < nbmax; b0 += BC) {
-                const int nb = std::min(BC, nbmax - b0);
-                using namespace oneapi::mkl;
-                blas::row_major::gemm(q_, transpose::nontrans, transpose::trans, (int64_t) nq * NI, nb, ID, 1.0f,
-                                      qi + (size_t) g0 * NI * ID, ID, kp + (size_t) b0 * ID, ID, 0.0f, C, nb);
-                q_.parallel_for(sycl::range<2>((size_t) nq, (size_t) nb), [=](sycl::item<2> it) {
-                    const int tq = (int) it[0], bl = (int) it[1], b = b0 + bl, t = g0 + tq;
-                    const int nv = (pos0 + t + 1) / P;
-                    float sv = -INFINITY;
-                    if (b < nv) {
-                        sv = 0.0f;
-                        for (int hh = 0; hh < NI; ++hh) sv += sycl::fmax(C[((size_t) tq * NI + hh) * nb + bl], 0.0f);
-                        sv *= isq;
-                    }
-                    sc[(size_t) tq * sc_stride + b] = sv;
-                });
+            if (ic_) {
+                used_igemm = true;
+                float * C = ic_;
+                for (int b0 = 0; b0 < nbmax; b0 += BC) {
+                    const int nb = std::min(BC, nbmax - b0);
+                    using namespace oneapi::mkl;
+                    blas::row_major::gemm(q_, transpose::nontrans, transpose::trans, (int64_t) nq * NI, nb, ID, 1.0f,
+                                          qi + (size_t) g0 * NI * ID, ID, kp + (size_t) b0 * ID, ID, 0.0f, C, nb);
+                    q_.parallel_for(sycl::range<2>((size_t) nq, (size_t) nb), [=](sycl::item<2> it) {
+                        const int tq = (int) it[0], bl = (int) it[1], b = b0 + bl, t = g0 + tq;
+                        const int nv = (pos0 + t + 1) / P;
+                        float sv = -INFINITY;
+                        if (b < nv) {
+                            sv = 0.0f;
+                            for (int hh = 0; hh < NI; ++hh) sv += sycl::fmax(C[((size_t) tq * NI + hh) * nb + bl], 0.0f);
+                            sv *= isq;
+                        }
+                        sc[(size_t) tq * sc_stride + b] = sv;
+                    });
+                }
             }
-        } else
+        }
+        if (!used_igemm)
 #endif
         if (ID == 128 && NI == 4 && !getenv("Q4_OLD_IDXSC")) {
 #ifdef INK_XE_HPG
@@ -8437,12 +8455,15 @@ struct Engine::FGraph {
     std::vector<int> split_il;  // after segment i: the indexer step of layer split_il[i]
     std::unique_ptr<Mod> cur;
     sycl::queue * q = nullptr;
+    bool recording = false;
     void cut(int il) {
         cur->end_recording(*q);
+        recording = false;
         segs.push_back(std::make_unique<Exec>(cur->finalize()));
         split_il.push_back(il);
         cur = std::make_unique<Mod>(q->get_context(), q->get_device());
         cur->begin_recording(*q);
+        recording = true;
     }
 };
 
@@ -8513,7 +8534,7 @@ void Engine::fforward(int T, int pos0, bool copy_logits) {
     // Avoid recording a heavy 40-layer SYCL graph for an isolated T=1 tail token when spec graphs already exist.
     const bool lazy_t1 = !nograph && !(cpu_t && !cpu_graph) && T == 1 && !fgraphs_.empty() &&
                          !fgraphs_.count(gkey) && fgraph_hits_[gkey]++ == 0;
-    if (nograph || (cpu_t && !cpu_graph) || lazy_t1) {
+    if (nograph || graph_oom_ || (cpu_t && !cpu_graph) || lazy_t1) {
         if (cpu_t) cpuj_host_[CPUJ_INTS] = 0;
         static const bool hp = getenv("Q4_HOSTPROF") != nullptr;
         const auto h0 = std::chrono::steady_clock::now();
@@ -8546,47 +8567,71 @@ void Engine::fforward(int T, int pos0, bool copy_logits) {
                     ++it;
                 }
             }
-            auto g = std::make_shared<FGraph>();
-            g->q = &q_;
-            g->cur = std::make_unique<FGraph::Mod>(q_.get_context(), q_.get_device());
-            g->cur->begin_recording(q_);
-            fbody(T, pos0, copy_logits, sel, g.get());
-            g->cur->end_recording(q_);
-            g->segs.push_back(std::make_unique<FGraph::Exec>(g->cur->finalize()));
-            g->cur.reset();
-            fgraphs_[gkey] = g;
-            G = g;
+            std::shared_ptr<FGraph> g;
+            try {
+                g = std::make_shared<FGraph>();
+                g->q = &q_;
+                g->cur = std::make_unique<FGraph::Mod>(q_.get_context(), q_.get_device());
+                g->cur->begin_recording(q_);
+                g->recording = true;
+                fbody(T, pos0, copy_logits, sel, g.get());
+                g->cur->end_recording(q_);
+                g->recording = false;
+                g->segs.push_back(std::make_unique<FGraph::Exec>(g->cur->finalize()));
+                g->cur.reset();
+                fgraphs_[gkey] = g;
+                G = g;
+            } catch (const sycl::exception & e) {
+                if (g && g->recording && g->cur) {
+                    try { g->cur->end_recording(q_); } catch (...) {}
+                    g->recording = false;
+                }
+                g.reset();
+                fgraphs_.clear();
+                fgraph_hits_.clear();
+                mgraphs_.clear();
+                try { q_.wait(); } catch (...) {}
+                graph_oom_ = true;
+                std::fprintf(stderr,
+                             "qwen4: SYCL graph recording/finalize failed (%s); cleared cached graphs and falling back to non-graph decode\n",
+                             e.what());
+            }
         }
-        if (cpu_ && cpuj_host_ && !cpu_t) {
-            // Drain any deferred copy-engine fills from prior CPU passes before replaying a GPU-only graph.
-            for (int il = 0; il < nld_; ++il) {
-                if (fill_pend_[il]) {
-                    q_.ext_oneapi_submit_barrier({fill_ev_[il]});
-                    fill_pend_[il] = 0;
+        if (!G) {
+            if (cpu_t) cpuj_host_[CPUJ_INTS] = 0;
+            fbody(T, pos0, copy_logits, sel, nullptr);
+        } else {
+            if (cpu_ && cpuj_host_ && !cpu_t) {
+                // Drain any deferred copy-engine fills from prior CPU passes before replaying a GPU-only graph.
+                for (int il = 0; il < nld_; ++il) {
+                    if (fill_pend_[il]) {
+                        q_.ext_oneapi_submit_barrier({fill_ev_[il]});
+                        fill_pend_[il] = 0;
+                    }
                 }
             }
-        }
-        int next_router = 0;  // CPU mode: the layer whose router the next segment runs
-        for (size_t i = 0; i < G->segs.size(); ++i) {
-            if (cpu_t) {
-                if (next_router < h.n_layer && fill_pend_[next_router]) {  // its slots admitted last pass are filled
-                    q_.ext_oneapi_submit_barrier({fill_ev_[next_router]});
-                    fill_pend_[next_router] = 0;
+            int next_router = 0;  // CPU mode: the layer whose router the next segment runs
+            for (size_t i = 0; i < G->segs.size(); ++i) {
+                if (cpu_t) {
+                    if (next_router < h.n_layer && fill_pend_[next_router]) {  // its slots admitted last pass are filled
+                        q_.ext_oneapi_submit_barrier({fill_ev_[next_router]});
+                        fill_pend_[next_router] = 0;
+                    }
+                    cpuj_host_[CPUJ_INTS] = 0;
                 }
-                cpuj_host_[CPUJ_INTS] = 0;
+                sycl::event gev = q_.ext_oneapi_graph(*G->segs[i]);
+                if (i < G->split_il.size()) {
+                    const int op = G->split_il[i];
+                    if (op >= 2000) {
+                        cpu_host(op - 2000, T, op - 2000 + 1, &gev);
+                        next_router = op - 2000 + 1;
+                    } else if (op >= 1000) fill_layer(op - 1000, T);  // the expert copies: measured slower inside a graph
+                    else index_step(op, T, pos0, f_mixed_, false);
+                }
             }
-            sycl::event gev = q_.ext_oneapi_graph(*G->segs[i]);
-            if (i < G->split_il.size()) {
-                const int op = G->split_il[i];
-                if (op >= 2000) {
-                    cpu_host(op - 2000, T, op - 2000 + 1, &gev);
-                    next_router = op - 2000 + 1;
-                } else if (op >= 1000) fill_layer(op - 1000, T);  // the expert copies: measured slower inside a graph
-                else index_step(op, T, pos0, f_mixed_, false);
-            }
+            sel_on_ = sel;
+            if (dcache_) dcache_dirty_ = true;
         }
-        sel_on_ = sel;
-        if (dcache_) dcache_dirty_ = true;
     }
     q_.wait();
     static const bool missprof = getenv("Q4_MISSPROF") && std::string(getenv("Q4_MISSPROF")) != "0";
@@ -9273,7 +9318,7 @@ bool Engine::mtp_fused(int R, int pos0, const int32_t * toks, const float * hin)
 #else
     static const bool no_mtp_graph = getenv("Q4_NO_MTP_GRAPH") ? atoi(getenv("Q4_NO_MTP_GRAPH")) != 0 : false;
 #endif
-    if (R < 1 || R > FT || !dcache_ || nld_ <= il || !fused_ || cpu_ || no_mtp_graph) return false;
+    if (R < 1 || R > FT || !dcache_ || nld_ <= il || !fused_ || cpu_ || no_mtp_graph || graph_oom_) return false;
     if (L.hc_attn_down.ktype != q::Q8_0R || L.hc_attn_up.ktype != q::Q8_0R ||
         L.hc_ffn_down.ktype != q::Q8_0R || L.hc_ffn_up.ktype != q::Q8_0R ||
         L.head_down.ktype != q::Q8_0R || L.head_up.ktype != q::Q8_0R) return false;

@@ -1751,6 +1751,7 @@ def make_handler(server, public=False):
                         print("client went away: generation stopped", flush=True)
                         return
                 except Exception as e:
+                    print(f"error: {e}", flush=True)
                     return self._json(500, {"error": {"message": str(e)}})
                 msg = {"role": "assistant", "content": "".join(parts["content"]) or (None if res["tool_calls"] else "")}
                 if parts["reasoning"]:

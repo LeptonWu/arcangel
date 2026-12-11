@@ -214,6 +214,7 @@ private:
     std::map<int, std::shared_ptr<FGraph>> fgraphs_;
     std::map<int, int> fgraph_hits_;
     std::map<int, std::shared_ptr<FGraph>> mgraphs_;
+    bool graph_oom_ = false;
     float * f_lhost_ = nullptr, * f_res2_ = nullptr, * f_uw_ = nullptr;
     int32_t * f_nu_ = nullptr;
     int32_t * f_miss_ = nullptr;  // pinned logits of the last fused pass [FT][n_vocab]
