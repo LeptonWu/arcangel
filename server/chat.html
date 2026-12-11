@@ -129,7 +129,7 @@
   .meta {
     margin-top: 5px; font-size: 11.5px; color: var(--muted); display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
   }
-  .meta .err { color: #f87171; }
+  .meta .err, .md .err { color: #f87171; }
   .cursor { display: inline-block; width: 7px; height: 14px; background: var(--accent); vertical-align: -2px; animation: blink .9s steps(1) infinite; }
   @keyframes blink { 50% { opacity: 0; } }
 
@@ -145,7 +145,10 @@
     font: inherit; line-height: 1.45; outline: none;
   }
   #prompt:focus { border-color: var(--accent); }
-  .hint { max-width: 860px; margin: 5px auto 0; font-size: 11.5px; color: var(--muted); display: flex; justify-content: space-between; }
+  .hint { max-width: 860px; margin: 5px auto 0; font-size: 11.5px; color: var(--muted); display: flex; justify-content: space-between; gap: 12px; }
+  .hint-right { display: inline-flex; align-items: center; gap: 12px; }
+  .char-warn { color: #f59e0b; }
+  .char-max { color: #f87171; }
 </style>
 </head>
 <body>
@@ -207,13 +210,13 @@
 
 <footer>
   <div class="composer">
-    <textarea id="prompt" rows="1" placeholder="Ask anything... (Enter to send, Shift+Enter for newline)"></textarea>
+    <textarea id="prompt" rows="1" maxlength="8192" placeholder="Ask anything... (Enter to send, Shift+Enter for newline)"></textarea>
     <button id="btn-stop" class="danger" style="display:none">Stop</button>
     <button id="btn-send" class="primary">Send</button>
   </div>
   <div class="hint">
     <span>Single-request engine: prefix cache &amp; speculative decoding active automatically</span>
-    <span id="status-text">Ready</span>
+    <span class="hint-right"><span id="char-count">0 / 8192</span><span id="status-text">Ready</span></span>
   </div>
 </footer>
 
@@ -229,6 +232,11 @@
   const btnSettings = $("btn-settings");
   const settingsEl = $("settings");
   const statusEl = $("status-text");
+  const charCountEl = $("char-count");
+
+  const MAX_INPUT_CHARS = Number(document.body.dataset.maxInputChars || 8192);
+  const MAX_TOKENS_CAP = Number(document.body.dataset.maxTokens || 0);
+  promptEl.maxLength = MAX_INPUT_CHARS;
 
   const CFG_KEY = "arcangel_chat_cfg_v1";
   let messages = [];
@@ -264,6 +272,16 @@
   }
   for (const el of Object.values(cfgEls)) el.addEventListener("change", saveCfg);
   loadCfg();
+  if (MAX_TOKENS_CAP > 0) {
+    cfgEls.maxtok.max = String(MAX_TOKENS_CAP);
+    cfgEls.maxtok.placeholder = `auto (max ${MAX_TOKENS_CAP})`;
+  }
+
+  function updateCharCount() {
+    const n = promptEl.value.length;
+    charCountEl.textContent = `${n} / ${MAX_INPUT_CHARS}`;
+    charCountEl.className = n >= MAX_INPUT_CHARS ? "char-max" : (n >= MAX_INPUT_CHARS * 0.9 ? "char-warn" : "");
+  }
 
   btnSettings.addEventListener("click", () => settingsEl.classList.toggle("open"));
 
@@ -457,6 +475,16 @@
     statusEl.textContent = v ? "Generating..." : "Ready";
   }
 
+  async function formatHttpError(resp) {
+    const txt = await resp.text();
+    try {
+      const parsed = JSON.parse(txt);
+      const msg = parsed && parsed.error && parsed.error.message;
+      if (msg) return `HTTP ${resp.status}: ${msg}`;
+    } catch {}
+    return `HTTP ${resp.status}: ${txt}`;
+  }
+
   async function runCompletion() {
     const reqMsgs = [];
     const sys = cfgEls.system.value.trim();
@@ -505,7 +533,7 @@
       } else if (final && !errText) {
         view.mdEl.innerHTML = thinkText ? '<span style="color:var(--muted)">(no final text)</span>' : "";
       } else if (final && !thinkText && errText) {
-        view.mdEl.innerHTML = "";
+        view.mdEl.innerHTML = `<span class="err">${esc(errText)}</span>`;
       }
       scrollBottom();
     };
@@ -526,7 +554,7 @@
         body: JSON.stringify(body),
         signal: aborter.signal,
       });
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}: ${await resp.text()}`);
+      if (!resp.ok) throw new Error(await formatHttpError(resp));
 
       const reader = resp.body.getReader();
       const dec = new TextDecoder();
@@ -542,7 +570,7 @@
           buf = buf.slice(nl + 1);
           if (line.startsWith(": queued")) {
             const m = line.match(/pos=(\d+)/);
-            const label = m ? `Waiting in queue (#${m[1]})...` : "Waiting in queue...";
+            const label = m ? `Waiting in queue (#${m[1]}) — please hold on...` : "Waiting in queue — please hold on...";
             statusEl.textContent = label;
             if (!thinkText && !contentText) {
               view.mdEl.innerHTML = `<span style="color:var(--muted)">${esc(label)}</span>`;
@@ -609,8 +637,13 @@
     if (busy) return;
     const text = promptEl.value.trim();
     if (!text) return;
+    if (text.length > MAX_INPUT_CHARS) {
+      statusEl.textContent = `Input exceeds ${MAX_INPUT_CHARS} chars`;
+      return;
+    }
     promptEl.value = "";
     promptEl.style.height = "auto";
+    updateCharCount();
     messages.push({ role: "user", content: text });
     addUserMsg(text);
     runCompletion();
@@ -638,6 +671,7 @@
   promptEl.addEventListener("input", () => {
     promptEl.style.height = "auto";
     promptEl.style.height = Math.min(200, promptEl.scrollHeight) + "px";
+    updateCharCount();
   });
 
   promptEl.addEventListener("keydown", (e) => {
@@ -647,6 +681,7 @@
     }
   });
 
+  updateCharCount();
   refreshStats();
   promptEl.focus();
 })();

@@ -14,6 +14,7 @@ import ctypes
 import hashlib
 import ipaddress
 import json
+import math
 import os
 import re
 import select
@@ -1287,9 +1288,137 @@ def _is_localhost(addr):
         return False
 
 
-def make_handler(server):
+def _msg_char_len(msg):
+    """Count text characters in one chat message (string or list content)."""
+    if not isinstance(msg, dict):
+        return 0
+    c = msg.get("content")
+    if isinstance(c, str):
+        return len(c)
+    if isinstance(c, list):
+        return sum(len(p.get("text", "")) for p in c if isinstance(p, dict) and isinstance(p.get("text"), str))
+    return 0
+
+
+class TokenBucket:
+    """Thread-unsafe monotonic token bucket; callers must hold a lock."""
+
+    def __init__(self, capacity, rate_per_sec):
+        self.capacity = max(0.0, float(capacity))
+        self.rate = max(0.0, float(rate_per_sec))
+        self.tokens = self.capacity
+        self.last = time.monotonic()
+
+    def _refill(self, now):
+        if self.capacity <= 0.0:
+            return
+        dt = max(0.0, now - self.last)
+        self.last = now
+        if self.rate > 0.0 and dt > 0.0:
+            self.tokens = min(self.capacity, self.tokens + dt * self.rate)
+
+    def check(self, cost, now):
+        if self.capacity <= 0.0 and self.rate <= 0.0:
+            return True, 0.0
+        self._refill(now)
+        need = min(float(cost), self.capacity) if self.capacity > 0.0 else float(cost)
+        if self.tokens >= need:
+            return True, 0.0
+        deficit = need - self.tokens
+        wait_s = (deficit / self.rate) if self.rate > 0.0 else 60.0
+        return False, wait_s
+
+    def consume(self, cost):
+        if self.capacity <= 0.0 and self.rate <= 0.0:
+            return
+        need = min(float(cost), self.capacity) if self.capacity > 0.0 else float(cost)
+        self.tokens = max(0.0, self.tokens - need)
+
+
+class PublicGuard:
+    """Rate limits, input-bandwidth shaping, and max-waiting cap for --public-unix-socket."""
+
+    def __init__(self, args):
+        self.lock = threading.Lock()
+        self.max_waiting = max(0, int(getattr(args, "public_max_queue", 3)))
+        self.max_in_flight = self.max_waiting + 1  # 1 active + max_waiting queued
+        self.in_flight = 0
+        self.get_bucket = TokenBucket(
+            int(getattr(args, "public_get_burst", 120)),
+            float(getattr(args, "public_get_per_min", 180.0)) / 60.0,
+        )
+        self.req_bucket = TokenBucket(
+            int(getattr(args, "public_req_burst", 10)),
+            float(getattr(args, "public_req_per_min", 20.0)) / 60.0,
+        )
+        self.input_chars_bucket = TokenBucket(
+            int(getattr(args, "public_input_chars_burst", 24576)),
+            float(getattr(args, "public_input_chars_per_min", 18000.0)) / 60.0,
+        )
+        self.body_bytes_bucket = TokenBucket(
+            int(getattr(args, "public_body_bytes_burst", 524288)),
+            float(getattr(args, "public_body_bytes_per_min", 393216.0)) / 60.0,
+        )
+
+    def allow_get(self):
+        with self.lock:
+            now = time.monotonic()
+            ok, wait_s = self.get_bucket.check(1, now)
+            if not ok:
+                return False, max(1, math.ceil(wait_s))
+            self.get_bucket.consume(1)
+            return True, 0
+
+    def allow_body_bytes(self, n_bytes):
+        if n_bytes <= 0:
+            return True, 0
+        with self.lock:
+            now = time.monotonic()
+            ok, wait_s = self.body_bytes_bucket.check(n_bytes, now)
+            if not ok:
+                return False, max(1, math.ceil(wait_s))
+            self.body_bytes_bucket.consume(n_bytes)
+            return True, 0
+
+    def allow_chat_input(self, input_chars):
+        cost_chars = max(1, int(input_chars))
+        with self.lock:
+            now = time.monotonic()
+            ok_req, wait_req = self.req_bucket.check(1, now)
+            ok_chr, wait_chr = self.input_chars_bucket.check(cost_chars, now)
+            if not ok_req or not ok_chr:
+                if not ok_chr and wait_chr >= wait_req:
+                    return False, max(1, math.ceil(wait_chr)), "input bandwidth"
+                return False, max(1, math.ceil(wait_req)), "request rate"
+            self.req_bucket.consume(1)
+            self.input_chars_bucket.consume(cost_chars)
+            return True, 0, ""
+
+    def try_acquire_slot(self, queued_waiting):
+        with self.lock:
+            if queued_waiting >= self.max_waiting or self.in_flight >= self.max_in_flight:
+                return False
+            self.in_flight += 1
+            return True
+
+    def release_slot(self):
+        with self.lock:
+            self.in_flight = max(0, self.in_flight - 1)
+
+    def stats(self):
+        with self.lock:
+            return {
+                "public_in_flight": self.in_flight,
+                "public_max_waiting": self.max_waiting,
+            }
+
+
+def make_handler(server, public=False):
+    pub_guard = PublicGuard(server.args) if public else None
+
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        timeout = 15 if public else None
 
         def log_message(self, fmt, *a):
             pass
@@ -1307,11 +1436,14 @@ def make_handler(server):
             except OSError:
                 return True
 
-        def _json(self, code, obj, close=False):
+        def _json(self, code, obj, close=False, headers=None):
             data = json.dumps(obj).encode()
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
+            if headers:
+                for k, v in headers.items():
+                    self.send_header(k, str(v))
             if close:
                 self.send_header("Connection", "close")
                 self.close_connection = True
@@ -1319,11 +1451,28 @@ def make_handler(server):
             self.wfile.write(data)
 
         def do_GET(self):
+            if pub_guard is not None:
+                ok, retry_s = pub_guard.allow_get()
+                if not ok:
+                    return self._json(
+                        429,
+                        {"error": {"message": f"rate limit exceeded: please wait {retry_s}s"}},
+                        close=True,
+                        headers={"Retry-After": str(retry_s)},
+                    )
             path = self.path.split("?", 1)[0]
             if path in ("/", "/index.html"):
                 ui = HERE / "chat.html"
                 if ui.is_file():
                     data = ui.read_bytes()
+                    max_in = int(getattr(server.args, "public_max_input_chars", 8192))
+                    max_tot = int(getattr(server.args, "public_max_total_chars", 65536))
+                    max_tok = int(getattr(server.args, "public_max_tokens", 8192))
+                    tag = (
+                        f'<body data-max-input-chars="{max_in}" '
+                        f'data-max-total-chars="{max_tot}" data-max-tokens="{max_tok}">'
+                    ).encode()
+                    data = data.replace(b"<body>", tag, 1)
                     self.send_response(200)
                     self.send_header("Content-Type", "text/html; charset=utf-8")
                     self.send_header("Content-Length", str(len(data)))
@@ -1332,10 +1481,30 @@ def make_handler(server):
                     self.wfile.write(data)
                     return
             if path == "/health":
-                return self._json(200, {"status": "ok", "version": server.version})
+                return self._json(200, {"status": "ok"} if public else {"status": "ok", "version": server.version})
             if path.rstrip("/") == "/v1/models":
                 return self._json(200, {"object": "list", "data": [server.model_info]})
             if path.rstrip("/") == "/stats":
+                if public:
+                    last = server.stats.get("last")
+                    pub_last = None
+                    if isinstance(last, dict):
+                        pub_last = {
+                            k: last[k]
+                            for k in ("gen_tok_s", "spec_drafted", "spec_accepted",
+                                      "prompt_tokens", "prompt_processed", "prompt_s", "completion_tokens")
+                            if k in last
+                        }
+                    st = {
+                        "n_ctx": server.eng.n_ctx,
+                        "ctx_used": len(server.eng.tokens),
+                        "kv_bits": server.args.kv_bits,
+                        "name": server.args.name,
+                        "last": pub_last,
+                        **server.sched.stats(),
+                        **pub_guard.stats(),
+                    }
+                    return self._json(200, st)
                 st = dict(server.stats)
                 st["gen_tok_s"] = round(st["completion_tokens"] / st["gen_s"], 2) if st["gen_s"] > 0 else None
                 st["gen_s"] = round(st["gen_s"], 3)
@@ -1348,6 +1517,8 @@ def make_handler(server):
         def do_POST(self):
             path = self.path.split("?", 1)[0].rstrip("/")
             if path == "/exit":
+                if public:
+                    return self._json(403, {"error": {"message": "forbidden: /exit is disabled on public socket"}}, close=True)
                 is_local = (
                     self.connection.family == socket.AF_UNIX
                     or (isinstance(self.client_address, tuple) and bool(self.client_address) and _is_localhost(self.client_address[0]))
@@ -1362,12 +1533,38 @@ def make_handler(server):
                 print("shutdown requested via /exit", flush=True)
                 threading.Thread(target=self.server.shutdown, daemon=True).start()
                 return
+            if path in ("/tokenize", "/v1/tokenize") and public:
+                return self._json(403, {"error": {"message": "forbidden: /tokenize is disabled on public socket"}}, close=True)
             if path not in ("/v1/chat/completions", "/tokenize", "/v1/tokenize"):
                 return self._json(404, {"error": {"message": "not found"}})
             try:
-                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+                clen = int(self.headers.get("Content-Length", 0))
+            except (TypeError, ValueError):
+                return self._json(400, {"error": {"message": "invalid Content-Length"}}, close=True)
+            if clen < 0:
+                return self._json(400, {"error": {"message": "invalid Content-Length"}}, close=True)
+            if public:
+                max_body = int(getattr(server.args, "public_max_body_bytes", 524288))
+                if clen > max_body:
+                    return self._json(413, {"error": {"message": f"request body too large (limit {max_body} bytes)"}}, close=True)
+                ok_bw, retry_bw = pub_guard.allow_body_bytes(clen)
+                if not ok_bw:
+                    return self._json(
+                        429,
+                        {"error": {"message": f"input bandwidth limit exceeded: please wait {retry_bw}s"}},
+                        close=True,
+                        headers={"Retry-After": str(retry_bw)},
+                    )
+            try:
+                raw_body = self.rfile.read(clen) if clen > 0 else b"{}"
+            except (socket.timeout, TimeoutError):
+                return self._json(408, {"error": {"message": "request body read timed out"}}, close=True)
+            try:
+                body = json.loads(raw_body or b"{}")
             except json.JSONDecodeError as e:
                 return self._json(400, {"error": {"message": f"bad JSON: {e}"}})
+            if not isinstance(body, dict):
+                return self._json(400, {"error": {"message": "request body must be a JSON object"}})
             if path != "/v1/chat/completions":
                 # plain text to token ids with the model's tokenizer (no chat template), for clients that count
                 # tokens themselves: {"prompt": text} or {"content": text} -> {"tokens": [...], "count": n}
@@ -1376,11 +1573,64 @@ def make_handler(server):
                     return self._json(400, {"error": {"message": "prompt must be a string"}})
                 ids = server.tok.encode(text, add_special_tokens=False).ids
                 return self._json(200, {"tokens": ids, "count": len(ids)})
+            if public:
+                msgs = body.get("messages")
+                if not isinstance(msgs, list) or not msgs:
+                    return self._json(400, {"error": {"message": "messages must be a non-empty list"}})
+                max_in = int(getattr(server.args, "public_max_input_chars", 8192))
+                max_tot = int(getattr(server.args, "public_max_total_chars", 65536))
+                total_chars = sum(_msg_char_len(m) for m in msgs)
+                if total_chars > max_tot:
+                    return self._json(400, {"error": {"message": f"conversation too long ({total_chars} > {max_tot} chars)"}})
+                last_user = next((m for m in reversed(msgs) if isinstance(m, dict) and m.get("role") == "user"), None)
+                last_user_chars = _msg_char_len(last_user) if last_user is not None else 0
+                if last_user is not None and last_user_chars > max_in:
+                    return self._json(400, {"error": {"message": f"input too long ({last_user_chars} > {max_in} chars)"}})
+                max_tok_cap = int(getattr(server.args, "public_max_tokens", 8192))
+                req_max = body.get("max_completion_tokens") or body.get("max_tokens")
+                try:
+                    clamped = max(1, min(int(req_max), max_tok_cap)) if req_max is not None else max_tok_cap
+                except (TypeError, ValueError):
+                    return self._json(400, {"error": {"message": "invalid max_tokens"}})
+                body = dict(body)
+                body["max_tokens"] = clamped
+                body.pop("max_completion_tokens", None)
+                ok_in, retry_in, reason = pub_guard.allow_chat_input(last_user_chars)
+                if not ok_in:
+                    return self._json(
+                        429,
+                        {"error": {"message": f"rate limit exceeded ({reason}): please wait {retry_in}s before sending another message"}},
+                        close=True,
+                        headers={"Retry-After": str(retry_in)},
+                    )
+                qst = server.sched.stats()
+                if not pub_guard.try_acquire_slot(qst["queued_high"]):
+                    return self._json(
+                        503,
+                        {"error": {"message": f"Server is busy right now ({pub_guard.max_waiting} users already waiting). Please try again later."}},
+                        close=True,
+                        headers={"Retry-After": "5"},
+                    )
+            try:
+                self._serve_chat_completion(body)
+            finally:
+                if pub_guard is not None:
+                    pub_guard.release_slot()
+
+        def _serve_chat_completion(self, body):
             cid = "chatcmpl-" + uuid.uuid4().hex[:24]
             created = int(time.time())
             stream = bool(body.get("stream"))
-            p_hdr = (self.headers.get("X-Priority") or str(body.get("priority") or "")).strip().lower()
-            priority = "high" if p_hdr == "high" else "low"
+            if public:
+                pub_prio = str(getattr(server.args, "public_priority", "auto")).strip().lower()
+                if pub_prio in ("high", "low"):
+                    priority = pub_prio
+                else:
+                    p_hdr = (self.headers.get("X-Priority") or str(body.get("priority") or "")).strip().lower()
+                    priority = "high" if p_hdr == "high" else "low"
+            else:
+                p_hdr = (self.headers.get("X-Priority") or str(body.get("priority") or "")).strip().lower()
+                priority = "high" if p_hdr == "high" else "low"
 
             def drain_stale():
                 for sid in server.sched.take_stale_stashes():
@@ -1519,41 +1769,49 @@ def make_handler(server):
     return Handler
 
 
+def create_unix_http_server(socket_path, handler_cls):
+    """Create a ThreadingUnixStreamServer on `socket_path` (0600 permissions, safe stale-socket unlink)."""
+    class _QuietUnix(socketserver.ThreadingUnixStreamServer):
+        daemon_threads = True
+        server_name = "localhost"
+        server_port = 0
+
+        def handle_error(self, request, client_address):
+            if isinstance(sys.exc_info()[1], (ConnectionResetError, BrokenPipeError)):
+                return
+            super().handle_error(request, client_address)
+
+    sock_path = Path(socket_path)
+    try:
+        st = os.lstat(sock_path)
+    except FileNotFoundError:
+        st = None
+    if st is not None:
+        if not stat.S_ISSOCK(st.st_mode):
+            raise RuntimeError(f"refusing to overwrite non-socket path: {sock_path}")
+        os.unlink(sock_path)
+    sock_path.parent.mkdir(parents=True, exist_ok=True)
+    old_umask = os.umask(0o177)
+    try:
+        httpd = _QuietUnix(str(sock_path), handler_cls)
+    finally:
+        os.umask(old_umask)
+    os.chmod(sock_path, 0o600)
+    return httpd, f"unix://{sock_path}", sock_path
+
+
 def create_http_server(args, handler_cls):
-    """Create the TCP or Unix domain socket HTTP server configured by CLI args."""
-    class _QuietMixin:
+    """Create the primary TCP or Unix domain socket HTTP server configured by CLI args."""
+    if args.unix_socket:
+        return create_unix_http_server(args.unix_socket, handler_cls)
+
+    class QuietTCP(ThreadingHTTPServer):
         daemon_threads = True
 
         def handle_error(self, request, client_address):
             if isinstance(sys.exc_info()[1], (ConnectionResetError, BrokenPipeError)):
                 return  # a client hung up mid-request: nothing to report
             super().handle_error(request, client_address)
-
-    class QuietTCP(_QuietMixin, ThreadingHTTPServer):
-        pass
-
-    class QuietUnix(_QuietMixin, socketserver.ThreadingUnixStreamServer):
-        server_name = "localhost"
-        server_port = 0
-
-    if args.unix_socket:
-        sock_path = Path(args.unix_socket)
-        try:
-            st = os.lstat(sock_path)
-        except FileNotFoundError:
-            st = None
-        if st is not None:
-            if not stat.S_ISSOCK(st.st_mode):
-                raise RuntimeError(f"refusing to overwrite non-socket path: {sock_path}")
-            os.unlink(sock_path)
-        sock_path.parent.mkdir(parents=True, exist_ok=True)
-        old_umask = os.umask(0o177)
-        try:
-            httpd = QuietUnix(str(sock_path), handler_cls)
-        finally:
-            os.umask(old_umask)
-        os.chmod(sock_path, 0o600)
-        return httpd, f"unix://{sock_path}", sock_path
 
     httpd = QuietTCP((args.host, args.port), handler_cls)
     return httpd, f"http://{args.host}:{args.port}", None
@@ -1572,7 +1830,33 @@ def main():
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8082)
     ap.add_argument("--unix-socket", default=os.environ.get("ARCANGEL_UNIX_SOCKET") or None,
-                    help="listen on a Unix domain socket path instead of TCP --host/--port")
+                    help="listen on an internal Unix domain socket path instead of TCP --host/--port")
+    ap.add_argument("--public-unix-socket", default=os.environ.get("ARCANGEL_PUBLIC_UNIX_SOCKET") or None,
+                    help="also listen on a restricted public Unix domain socket (disables /exit and /tokenize, enforces limits)")
+    ap.add_argument("--public-max-body-bytes", type=int, default=524288,
+                    help="max HTTP POST body bytes accepted on --public-unix-socket (default: 524288)")
+    ap.add_argument("--public-max-input-chars", type=int, default=8192,
+                    help="max characters in the latest user message on --public-unix-socket (default: 8192)")
+    ap.add_argument("--public-max-total-chars", type=int, default=65536,
+                    help="max total characters across all messages on --public-unix-socket (default: 65536)")
+    ap.add_argument("--public-max-tokens", type=int, default=8192,
+                    help="max completion tokens per request on --public-unix-socket (default: 8192)")
+    ap.add_argument("--public-max-queue", type=int, default=3,
+                    help="max waiting users in queue before returning 503 busy on --public-unix-socket (default: 3)")
+    ap.add_argument("--public-req-per-min", type=float, default=20.0,
+                    help="sustained chat requests per minute on --public-unix-socket (default: 20)")
+    ap.add_argument("--public-req-burst", type=int, default=10,
+                    help="burst chat requests allowed on --public-unix-socket (default: 10)")
+    ap.add_argument("--public-input-chars-per-min", type=float, default=18000.0,
+                    help="sustained new user input chars per minute on --public-unix-socket (default: 18000)")
+    ap.add_argument("--public-input-chars-burst", type=int, default=24576,
+                    help="burst new user input chars allowed on --public-unix-socket (default: 24576)")
+    ap.add_argument("--public-body-bytes-per-min", type=float, default=393216.0,
+                    help="sustained POST body bytes per minute on --public-unix-socket (default: 393216)")
+    ap.add_argument("--public-body-bytes-burst", type=int, default=524288,
+                    help="burst POST body bytes allowed on --public-unix-socket (default: 524288)")
+    ap.add_argument("--public-priority", choices=("auto", "high", "low"), default="auto",
+                    help="scheduling priority policy on --public-unix-socket (default: auto)")
     ap.add_argument("--name", default="inkling-2-mini")
     ap.add_argument("--reasoning-effort", default="low")
     ap.add_argument("--temperature", type=float, default=1.0)
@@ -1593,14 +1877,35 @@ def main():
     ap.add_argument("--spec-draft-k", type=int, default=int(os.environ.get("ARCANGEL_SPEC_K", "3")), choices=range(1, 8), help="max draft tokens per speculative step (1..7)")
     ap.add_argument("--spec-min-match", type=int, default=8, help="minimum suffix match length for copy drafting")
     args = ap.parse_args()
+    if args.unix_socket and args.public_unix_socket:
+        if Path(args.unix_socket).resolve() == Path(args.public_unix_socket).resolve():
+            ap.error("--unix-socket and --public-unix-socket must be different paths")
     server = Server(args)
-    httpd, listen_desc, sock_path = create_http_server(args, make_handler(server))
-    print(f"listening on {listen_desc}", flush=True)
+    httpd, listen_desc, sock_path = create_http_server(args, make_handler(server, public=False))
+    print(f"listening (internal) on {listen_desc}", flush=True)
+    pub_httpd, pub_sock_path = None, None
+    if args.public_unix_socket:
+        pub_httpd, pub_desc, pub_sock_path = create_unix_http_server(
+            args.public_unix_socket, make_handler(server, public=True)
+        )
+        threading.Thread(target=pub_httpd.serve_forever, daemon=True).start()
+        print(f"listening (public) on {pub_desc}", flush=True)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        if pub_httpd is not None:
+            try:
+                pub_httpd.shutdown()
+            except Exception:
+                pass
+            pub_httpd.server_close()
+            if pub_sock_path is not None:
+                try:
+                    os.unlink(pub_sock_path)
+                except FileNotFoundError:
+                    pass
         httpd.server_close()
         if sock_path is not None:
             try:
