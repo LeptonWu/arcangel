@@ -37,6 +37,11 @@ import numpy as np
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 from tokenizers import Tokenizer
 
+try:
+    from . import web_search
+except ImportError:
+    import web_search
+
 HERE = Path(__file__).resolve().parent
 
 # The release: stable releases are tagged vX.Y.Z on main; the nightly branch carries the next version with "-dev".
@@ -1040,9 +1045,22 @@ class Server:
             "meta": {"n_ctx": self.eng.n_ctx, "n_vocab": self.eng.n_vocab},
         }
         self.sched = PriorityTurn()
+        key_arg = getattr(args, "tavily_key_file", None)
+        key_files = [key_arg] if key_arg else [HERE.parent / "build" / "sk", Path("/models/sk")]
+        tavily_sock = getattr(args, "tavily_unix_socket", None) or None
+        daily_cap = int(getattr(args, "tavily_daily_cap", 35))
+        self.tavily = web_search.TavilyClient(key_files=key_files, unix_socket=tavily_sock, daily_cap=daily_cap)
         # running totals for GET /stats (the Omarchy panel's speed line); written only while holding GPU turn
         self.stats = {"started": int(time.time()), "requests": 0, "prompt_tokens": 0, "completion_tokens": 0,
                       "gen_s": 0.0, "last": None, "last_at": None}
+
+    def web_search_available(self, public=False, pub_guard=None):
+        tavily = getattr(self, "tavily", None)
+        if tavily is None:
+            return False
+        if public and (pub_guard is None or not getattr(pub_guard, "search_enabled", False)):
+            return False
+        return tavily.is_available()
 
     def _render_prompt(self, body):
         kw = dict(body.get("chat_template_kwargs") or {})
@@ -1380,6 +1398,13 @@ class PublicGuard:
             int(getattr(args, "public_body_bytes_burst", 524288)),
             float(getattr(args, "public_body_bytes_per_min", 393216.0)) / 60.0,
         )
+        search_rate = float(getattr(args, "public_search_per_min", 6.0))
+        self.search_enabled = (not bool(getattr(args, "no_public_search", False))) and search_rate > 0.0
+        self.search_bucket = (
+            TokenBucket(max(1, int(getattr(args, "public_search_burst", 3))), search_rate / 60.0)
+            if self.search_enabled
+            else None
+        )
 
     def allow_get(self):
         with self.lock:
@@ -1425,6 +1450,17 @@ class PublicGuard:
     def release_slot(self):
         with self.lock:
             self.in_flight = max(0, self.in_flight - 1)
+
+    def allow_search(self):
+        if not self.search_enabled or self.search_bucket is None:
+            return False, 60
+        with self.lock:
+            now = time.monotonic()
+            ok, wait_s = self.search_bucket.check(1, now)
+            if not ok:
+                return False, max(1, math.ceil(wait_s))
+            self.search_bucket.consume(1)
+            return True, 0
 
     def stats(self):
         with self.lock:
@@ -1489,9 +1525,11 @@ def make_handler(server, public=False):
                     max_in = int(getattr(server.args, "public_max_input_chars", 8192))
                     max_tot = int(getattr(server.args, "public_max_total_chars", 65536))
                     max_tok = int(getattr(server.args, "public_max_tokens", 8192))
+                    ws_flag = "1" if server.web_search_available(public=public, pub_guard=pub_guard) else "0"
                     tag = (
                         f'<body data-max-input-chars="{max_in}" '
-                        f'data-max-total-chars="{max_tot}" data-max-tokens="{max_tok}">'
+                        f'data-max-total-chars="{max_tot}" data-max-tokens="{max_tok}" '
+                        f'data-web-search="{ws_flag}">'
                     ).encode()
                     data = data.replace(b"<body>", tag, 1)
                     self.send_response(200)
@@ -1643,10 +1681,181 @@ def make_handler(server, public=False):
                 if pub_guard is not None:
                     pub_guard.release_slot()
 
+        def _parse_web_search_query(self, tc, fallback):
+            fn = tc.get("function") or {}
+            raw_args = fn.get("arguments", "")
+            args = {}
+            if isinstance(raw_args, dict):
+                args = raw_args
+            elif isinstance(raw_args, str) and raw_args.strip():
+                try:
+                    parsed = json.loads(raw_args)
+                    if isinstance(parsed, dict):
+                        args = parsed
+                except (json.JSONDecodeError, ValueError):
+                    pass
+            q = args.get("query") or args.get("q") or args.get("keywords") or fallback
+            return " ".join(str(q or "").split())[:300]
+
+        def _run_web_search_rounds(self, body, emit, client_gone, preempt, on_searching=None, on_search_result=None):
+            max_searches = max(
+                1,
+                int(getattr(server.args, "public_max_web_searches", 1) if public else getattr(server.args, "max_web_searches", 2)),
+            )
+            msgs = list(body.get("messages") or [])
+            fallback_q = next(
+                (m.get("content", "") for m in reversed(msgs) if isinstance(m, dict) and m.get("role") == "user" and isinstance(m.get("content"), str)),
+                "",
+            )
+            work_body = dict(body)
+            work_body["messages"] = msgs
+            work_body["tools"] = [web_search.web_search_tool_schema()]
+            orig_max_tokens = body.get("max_completion_tokens") or body.get("max_tokens")
+
+            searches_done = 0
+            agg_gen_tokens = 0
+            agg_gen_s = 0.0
+            agg_prompt_processed = 0
+            agg_prompt_s = 0.0
+            agg_paused_s = 0.0
+            agg_spec_steps = 0
+            agg_spec_drafted = 0
+            agg_spec_accepted = 0
+            last_timing = {}
+            had_prev_reasoning = False
+            had_prev_content = False
+            final_res = None
+
+            for round_idx in range(max_searches + 1):
+                if orig_max_tokens is not None and round_idx > 0:
+                    work_body["max_tokens"] = max(1, int(orig_max_tokens) - agg_gen_tokens)
+                    work_body.pop("max_completion_tokens", None)
+
+                round_reasoning = []
+                round_content = []
+                first_r = [True]
+                first_c = [True]
+
+                def round_emit(kind, val):
+                    if kind == "tool":
+                        return
+                    if kind == "reasoning":
+                        prefix = "\n\n" if (first_r[0] and had_prev_reasoning and val) else ""
+                        if val:
+                            first_r[0] = False
+                        round_reasoning.append(val)
+                        emit("reasoning", prefix + val)
+                    elif kind == "content":
+                        prefix = "\n\n" if (first_c[0] and had_prev_content and val) else ""
+                        if val:
+                            first_c[0] = False
+                        round_content.append(val)
+                        emit("content", prefix + val)
+                    else:
+                        emit(kind, val)
+
+                res = server.generate(work_body, round_emit, client_gone, preempt=preempt)
+                final_res = res
+                t = res.get("timing") or {}
+                last_timing = t
+                agg_gen_tokens += int(t.get("completion_tokens", 0) or 0)
+                agg_gen_s += float(t.get("gen_s", 0.0) or 0.0)
+                agg_prompt_processed += int(t.get("prompt_processed", 0) or 0)
+                agg_prompt_s += float(t.get("prompt_s", 0.0) or 0.0)
+                agg_paused_s += float(t.get("paused_s", 0.0) or 0.0)
+                agg_spec_steps += int(t.get("spec_steps", 0) or 0)
+                agg_spec_drafted += int(t.get("spec_drafted", 0) or 0)
+                agg_spec_accepted += int(t.get("spec_accepted", 0) or 0)
+
+                if round_reasoning:
+                    had_prev_reasoning = True
+                if round_content:
+                    had_prev_content = True
+
+                if res.get("finish") == "cancelled":
+                    break
+
+                ws_calls = [tc for tc in (res.get("tool_calls") or []) if (tc.get("function") or {}).get("name") == "web_search"]
+                if not ws_calls or round_idx >= max_searches or searches_done >= max_searches:
+                    if final_res.get("finish") == "tool_calls":
+                        final_res = dict(final_res, finish="stop", tool_calls=[])
+                    break
+
+                asst_msg = {
+                    "role": "assistant",
+                    "content": "".join(round_content),
+                    "tool_calls": ws_calls,
+                }
+                if round_reasoning:
+                    asst_msg["reasoning_content"] = "".join(round_reasoning)
+                work_body["messages"].append(asst_msg)
+
+                cancelled_mid_search = False
+                for tc in ws_calls:
+                    if client_gone():
+                        final_res = dict(final_res, finish="cancelled")
+                        cancelled_mid_search = True
+                        break
+                    if searches_done >= max_searches:
+                        work_body["messages"].append({
+                            "role": "tool",
+                            "tool_call_id": tc.get("id", ""),
+                            "name": "web_search",
+                            "content": "[Search limit reached for this turn. Answer using the search results already provided.]",
+                        })
+                        continue
+
+                    query = self._parse_web_search_query(tc, fallback_q)
+                    searches_done += 1
+                    limit_now = searches_done >= max_searches
+                    sres = None
+                    if public and pub_guard is not None:
+                        ok_s, retry_s = pub_guard.allow_search()
+                        if not ok_s:
+                            sres = {
+                                "query": query,
+                                "results": [],
+                                "cached": False,
+                                "error": f"search rate limit exceeded (wait {retry_s}s)",
+                            }
+                    if sres is None:
+                        if on_searching is not None:
+                            on_searching(query)
+                        sres = server.tavily.search(query)
+                    if on_search_result is not None:
+                        on_search_result(sres)
+                    work_body["messages"].append({
+                        "role": "tool",
+                        "tool_call_id": tc.get("id", ""),
+                        "name": "web_search",
+                        "content": web_search.format_tool_result(sres, limit_reached=limit_now),
+                    })
+                if cancelled_mid_search:
+                    break
+
+            if final_res is None:
+                return {"finish": "stop", "tool_calls": [], "timing": {"prompt_tokens": 0, "prompt_processed": 0, "prompt_s": 0.0, "completion_tokens": 0, "gen_s": 0.0, "gen_tok_s": 0.0}}
+            agg_timing = {
+                "prompt_tokens": int(last_timing.get("prompt_tokens", 0) or 0),
+                "prompt_processed": agg_prompt_processed,
+                "prompt_s": round(agg_prompt_s, 3),
+                "completion_tokens": agg_gen_tokens,
+                "gen_s": round(agg_gen_s, 3),
+                "gen_tok_s": round(agg_gen_tokens / max(agg_gen_s, 1e-9), 2),
+            }
+            if agg_paused_s > 0:
+                agg_timing["paused_s"] = round(agg_paused_s, 3)
+            if agg_spec_steps > 0:
+                agg_timing["spec_steps"] = agg_spec_steps
+                agg_timing["spec_drafted"] = agg_spec_drafted
+                agg_timing["spec_accepted"] = agg_spec_accepted
+            return {"finish": final_res.get("finish", "stop"), "tool_calls": final_res.get("tool_calls", []), "timing": agg_timing}
+
         def _serve_chat_completion(self, body):
             cid = "chatcmpl-" + uuid.uuid4().hex[:24]
             created = int(time.time())
             stream = bool(body.get("stream"))
+            use_web_search = bool(body.get("web_search")) and not body.get("tools") and server.web_search_available(public=public, pub_guard=pub_guard)
             if public:
                 pub_prio = str(getattr(server.args, "public_priority", "auto")).strip().lower()
                 if pub_prio in ("high", "low"):
@@ -1734,7 +1943,28 @@ def make_handler(server, public=False):
                 try:
                     drain_stale()
                     chunk({"role": "assistant", "content": ""})
-                    res = server.generate(body, emit, client_gone, preempt=make_preempt(ticket, client_gone, lambda: send_comment("paused")))
+                    if use_web_search:
+                        def on_searching(q):
+                            send_comment(f"searching {q[:120]}")
+
+                        def on_search_result(sres):
+                            send({
+                                "id": cid,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": server.args.name,
+                                "choices": [{"index": 0, "delta": {}, "finish_reason": None}],
+                                "web_search": sres,
+                            })
+
+                        res = self._run_web_search_rounds(
+                            body, emit, client_gone,
+                            make_preempt(ticket, client_gone, lambda: send_comment("paused")),
+                            on_searching=on_searching,
+                            on_search_result=on_search_result,
+                        )
+                    else:
+                        res = server.generate(body, emit, client_gone, preempt=make_preempt(ticket, client_gone, lambda: send_comment("paused")))
                     if res["finish"] == "cancelled":
                         print("client went away: generation stopped", flush=True)
                         return
@@ -1769,13 +1999,21 @@ def make_handler(server, public=False):
             try:
                 drain_stale()
                 parts = {"content": [], "reasoning": []}
+                search_events = []
 
                 def emit(kind, val):
                     if kind in parts:
                         parts[kind].append(val)
 
                 try:
-                    res = server.generate(body, emit, self.gone, preempt=make_preempt(ticket, self.gone, None))
+                    if use_web_search:
+                        res = self._run_web_search_rounds(
+                            body, emit, self.gone,
+                            make_preempt(ticket, self.gone, None),
+                            on_search_result=search_events.append,
+                        )
+                    else:
+                        res = server.generate(body, emit, self.gone, preempt=make_preempt(ticket, self.gone, None))
                     if res["finish"] == "cancelled":
                         print("client went away: generation stopped", flush=True)
                         return
@@ -1788,11 +2026,14 @@ def make_handler(server, public=False):
                 if res["tool_calls"]:
                     msg["tool_calls"] = res["tool_calls"]
                 t = res["timing"]
-                self._json(200, {"id": cid, "object": "chat.completion", "created": created, "model": server.args.name,
-                                 "choices": [{"index": 0, "message": msg, "finish_reason": res["finish"]}],
-                                 "usage": {"prompt_tokens": t["prompt_tokens"], "completion_tokens": t["completion_tokens"],
-                                           "total_tokens": t["prompt_tokens"] + t["completion_tokens"]},
-                                 "timings": t})
+                resp_obj = {"id": cid, "object": "chat.completion", "created": created, "model": server.args.name,
+                            "choices": [{"index": 0, "message": msg, "finish_reason": res["finish"]}],
+                            "usage": {"prompt_tokens": t["prompt_tokens"], "completion_tokens": t["completion_tokens"],
+                                      "total_tokens": t["prompt_tokens"] + t["completion_tokens"]},
+                            "timings": t}
+                if search_events:
+                    resp_obj["web_search"] = search_events
+                self._json(200, resp_obj)
             finally:
                 server.sched.release(ticket)
 
@@ -1887,6 +2128,22 @@ def main():
                     help="burst POST body bytes allowed on --public-unix-socket (default: 524288)")
     ap.add_argument("--public-priority", choices=("auto", "high", "low"), default="auto",
                     help="scheduling priority policy on --public-unix-socket (default: auto)")
+    ap.add_argument("--tavily-key-file", default=os.environ.get("ARCANGEL_TAVILY_KEY_FILE") or None,
+                    help="path to file containing Tavily API key (default: build/sk or /models/sk)")
+    ap.add_argument("--tavily-unix-socket", default=os.environ.get("ARCANGEL_TAVILY_UNIX_SOCKET") or None,
+                    help="Unix domain socket forwarding to api.tavily.com:443 (default: direct HTTPS)")
+    ap.add_argument("--tavily-daily-cap", type=int, default=35,
+                    help="max Tavily API calls per UTC day (0: unlimited, default: 35)")
+    ap.add_argument("--max-web-searches", type=int, default=2,
+                    help="max web_search tool calls per turn on internal socket (default: 2)")
+    ap.add_argument("--public-max-web-searches", type=int, default=1,
+                    help="max web_search tool calls per turn on --public-unix-socket (default: 1)")
+    ap.add_argument("--public-search-per-min", type=float, default=6.0,
+                    help="sustained web searches per minute on --public-unix-socket (0 disables public search, default: 6)")
+    ap.add_argument("--public-search-burst", type=int, default=3,
+                    help="burst web searches allowed on --public-unix-socket (default: 3)")
+    ap.add_argument("--no-public-search", action="store_true",
+                    help="disable web_search on --public-unix-socket")
     ap.add_argument("--name", default="inkling-2-mini")
     ap.add_argument("--reasoning-effort", default="low")
     ap.add_argument("--temperature", type=float, default=1.0)
