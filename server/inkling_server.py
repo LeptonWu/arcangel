@@ -56,6 +56,27 @@ def version_string():
 
 TEMPLATE_SHA256 = (HERE / "chat_template.sha256").read_text(encoding="ascii").strip()
 
+APP_ICON_SVG_BYTES = (
+    b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192">'
+    b'<rect width="192" height="192" rx="42" fill="#2563eb"/>'
+    b'<path d="M96 34 48 152h22l10-26h32l10 26h22L96 34zm-9 74 9-26 9 26H87z" fill="#ffffff"/>'
+    b'</svg>\n'
+)
+
+WEB_MANIFEST_BYTES = (json.dumps({
+    "name": "ArcAngel Chat",
+    "short_name": "ArcAngel",
+    "description": "Local AI chat with live thinking, math, and HTML/SVG previews",
+    "start_url": "/",
+    "scope": "/",
+    "display": "standalone",
+    "background_color": "#f6f8fa",
+    "theme_color": "#ffffff",
+    "icons": [
+        {"src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable"},
+    ],
+}) + "\n").encode("utf-8")
+
 # special tokens of the Inkling 2 vocabulary
 T_MODEL = "<|message_model|>"
 T_THINK = "<|content_thinking|>"
@@ -1480,6 +1501,22 @@ def make_handler(server, public=False):
                     self.end_headers()
                     self.wfile.write(data)
                     return
+            if path == "/manifest.webmanifest":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/manifest+json; charset=utf-8")
+                self.send_header("Content-Length", str(len(WEB_MANIFEST_BYTES)))
+                self.send_header("Cache-Control", "public, max-age=3600")
+                self.end_headers()
+                self.wfile.write(WEB_MANIFEST_BYTES)
+                return
+            if path in ("/icon.svg", "/favicon.svg"):
+                self.send_response(200)
+                self.send_header("Content-Type", "image/svg+xml; charset=utf-8")
+                self.send_header("Content-Length", str(len(APP_ICON_SVG_BYTES)))
+                self.send_header("Cache-Control", "public, max-age=86400")
+                self.end_headers()
+                self.wfile.write(APP_ICON_SVG_BYTES)
+                return
             if path == "/health":
                 return self._json(200, {"status": "ok"} if public else {"status": "ok", "version": server.version})
             if path.rstrip("/") == "/v1/models":

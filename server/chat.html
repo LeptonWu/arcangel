@@ -2,8 +2,18 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>ArcAngel Chat</title>
+<meta name="theme-color" content="#ffffff" id="meta-theme-color">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="ArcAngel">
+<meta name="mobile-web-app-capable" content="yes">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" type="image/svg+xml" href="/icon.svg">
+<link rel="apple-touch-icon" id="apple-touch-icon" href="/icon.svg">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" crossorigin="anonymous">
+<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js" crossorigin="anonymous" id="katex-js"></script>
 <style>
   :root {
     color-scheme: light;
@@ -70,15 +80,17 @@
     --notice-bg: rgba(59, 130, 246, 0.08);
   }
   * { box-sizing: border-box; }
-  html, body { height: 100%; margin: 0; background: var(--bg); color: var(--text); font: 14px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Ubuntu, sans-serif; }
+  html, body { height: 100%; height: 100dvh; margin: 0; background: var(--bg); color: var(--text); font: 14px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Ubuntu, sans-serif; }
   body { display: flex; flex-direction: column; overflow: hidden; }
+  button, select { touch-action: manipulation; }
 
   header {
     display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
-    padding: 10px 16px; background: var(--panel); border-bottom: 1px solid var(--border); flex-shrink: 0;
+    padding: max(10px, env(safe-area-inset-top)) 16px 10px; background: var(--panel); border-bottom: 1px solid var(--border); flex-shrink: 0;
   }
   .brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
-  .brand h1 { margin: 0; font-size: 15px; font-weight: 600; letter-spacing: .2px; }
+  .brand h1 { margin: 0; font-size: 15px; font-weight: 600; letter-spacing: .2px; white-space: nowrap; }
+  .pills { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
   .pill {
     display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px;
     border-radius: 999px; background: var(--panel2); border: 1px solid var(--border);
@@ -148,6 +160,9 @@
     background: var(--panel2); border: 1px solid var(--border); border-radius: 4px;
     padding: 1px 5px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px;
   }
+  .math-block { margin: 8px 0; overflow-x: auto; overflow-y: hidden; max-width: 100%; padding: 2px 0; }
+  .md .katex-display { margin: 0.45em 0; overflow-x: auto; overflow-y: hidden; max-width: 100%; padding: 2px 0; }
+  .md .katex { font-size: 1.04em; }
   .code-blk {
     margin: 8px 0; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: var(--code-bg);
   }
@@ -190,11 +205,12 @@
   @keyframes blink { 50% { opacity: 0; } }
 
   footer {
-    padding: 10px 16px 14px; background: var(--panel); border-top: 1px solid var(--border); flex-shrink: 0;
+    padding: 10px 16px max(14px, env(safe-area-inset-bottom)); background: var(--panel); border-top: 1px solid var(--border); flex-shrink: 0;
   }
   .composer {
     max-width: 860px; margin: 0 auto; display: flex; gap: 8px; align-items: flex-end; flex-wrap: wrap;
   }
+  .composer-break { display: none; }
   #prompt {
     flex: 1 1 200px; min-width: 200px; resize: none; min-height: 42px; max-height: 200px; padding: 10px 12px;
     border-radius: 9px; border: 1px solid var(--border); background: var(--bg); color: var(--text);
@@ -277,18 +293,53 @@
     border: 1px dashed var(--border); background: var(--notice-bg);
     color: var(--muted); font-size: 12px; text-align: center;
   }
+
+  @media (max-width: 640px) {
+    header { padding: max(8px, env(safe-area-inset-top)) 10px 8px; gap: 6px; }
+    .brand { display: contents; }
+    .brand h1 { order: 1; margin-right: auto; font-size: 15px; }
+    .actions { order: 2; gap: 5px; flex-shrink: 0; }
+    .actions button { padding: 4px 8px; font-size: 12px; }
+    .pills { order: 3; width: 100%; gap: 5px; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
+    .pills::-webkit-scrollbar { display: none; }
+    .pill { padding: 2px 7px; font-size: 11px; }
+    .model-extra, .ctx-bar { display: none; }
+
+    #mem-banner { padding: 7px 10px; gap: 8px; font-size: 12px; }
+    .mem-banner-text { flex: 1 1 100%; }
+
+    #chat { padding: 10px 10px 14px; gap: 10px; }
+    .empty { padding: 18px 14px; }
+    .bubble { padding: 9px 11px; }
+    .msg.user .bubble { max-width: 88%; }
+    .preview-wrap { height: 50dvh; max-height: 360px; min-height: 200px; }
+    .code-hdr { flex-wrap: wrap; gap: 6px; }
+
+    footer { padding: 8px 10px max(10px, env(safe-area-inset-bottom)); }
+    .composer { gap: 6px; align-items: center; }
+    #btn-sys, .thinking-select, .rand-wrap { order: 1; }
+    #btn-sys, .thinking-select, #btn-rand { height: 32px; font-size: 12px; padding: 0 8px; }
+    .composer-break { display: block; flex-basis: 100%; height: 0; order: 2; }
+    #prompt { order: 3; flex: 1 1 0; min-width: 0; font-size: 16px; min-height: 44px; max-height: 140px; padding: 9px 11px; }
+    #btn-stop, #btn-send { order: 4; height: 44px; padding: 0 14px; font-size: 14px; flex-shrink: 0; }
+    #rand-pop { position: fixed; left: 12px; right: 12px; bottom: 116px; width: auto; max-width: 320px; margin: 0 auto; }
+    .hint-desc { display: none; }
+    .hint { justify-content: flex-end; margin-top: 4px; font-size: 11px; }
+  }
 </style>
 </head>
 <body>
 <header>
   <div class="brand">
     <h1>ArcAngel</h1>
-    <span class="pill" id="model-pill">Connecting...</span>
-    <span class="pill ctx-wrap" id="ctx-pill" title="Engine context used">
-      <span id="ctx-text">ctx 0/0</span>
-      <span class="ctx-bar"><span class="ctx-fill" id="ctx-fill"></span></span>
-    </span>
-    <span class="pill" id="speed-pill" style="display:none"></span>
+    <div class="pills">
+      <span class="pill" id="model-pill">Connecting...</span>
+      <span class="pill ctx-wrap" id="ctx-pill" title="Engine context used">
+        <span id="ctx-text">ctx 0/0</span>
+        <span class="ctx-bar"><span class="ctx-fill" id="ctx-fill"></span></span>
+      </span>
+      <span class="pill" id="speed-pill" style="display:none"></span>
+    </div>
   </div>
   <div class="actions">
     <button id="btn-regen" title="Regenerate last reply" disabled>Regenerate</button>
@@ -355,11 +406,12 @@
         </div>
       </div>
     </div>
+    <div class="composer-break" aria-hidden="true"></div>
     <button id="btn-stop" class="danger" style="display:none">Stop</button>
     <button id="btn-send" class="primary">Send</button>
   </div>
   <div class="hint">
-    <span>Single-request engine: prefix cache &amp; speculative decoding active automatically</span>
+    <span class="hint-desc">Single-request engine: prefix cache &amp; speculative decoding active automatically</span>
     <span class="hint-right"><span id="char-count">0 / 8192</span><span id="status-text">Ready</span></span>
   </div>
 </footer>
@@ -414,6 +466,53 @@
     const isDark = theme === "dark";
     document.documentElement.dataset.theme = isDark ? "dark" : "";
     btnTheme.textContent = isDark ? "Light" : "Dark";
+    const metaTheme = $("meta-theme-color");
+    if (metaTheme) metaTheme.setAttribute("content", isDark ? "#161b22" : "#ffffff");
+  }
+
+  function initAppleTouchIcon() {
+    try {
+      const link = $("apple-touch-icon");
+      if (!link) return;
+      const c = document.createElement("canvas");
+      c.width = 180;
+      c.height = 180;
+      const ctx = c.getContext("2d");
+      if (!ctx) return;
+      const r = 40;
+      ctx.fillStyle = "#2563eb";
+      ctx.beginPath();
+      ctx.moveTo(r, 0);
+      ctx.lineTo(180 - r, 0);
+      ctx.quadraticCurveTo(180, 0, 180, r);
+      ctx.lineTo(180, 180 - r);
+      ctx.quadraticCurveTo(180, 180, 180 - r, 180);
+      ctx.lineTo(r, 180);
+      ctx.quadraticCurveTo(0, 180, 0, 180 - r);
+      ctx.lineTo(0, r);
+      ctx.quadraticCurveTo(0, 0, r, 0);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = "#ffffff";
+      ctx.beginPath();
+      ctx.moveTo(90, 32);
+      ctx.lineTo(45, 142);
+      ctx.lineTo(66, 142);
+      ctx.lineTo(75, 118);
+      ctx.lineTo(105, 118);
+      ctx.lineTo(114, 142);
+      ctx.lineTo(135, 142);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = "#2563eb";
+      ctx.beginPath();
+      ctx.moveTo(81, 101);
+      ctx.lineTo(90, 77);
+      ctx.lineTo(99, 101);
+      ctx.closePath();
+      ctx.fill();
+      link.href = c.toDataURL("image/png");
+    } catch {}
   }
 
   let savedTheme = "light";
@@ -421,6 +520,7 @@
     if (localStorage.getItem(THEME_KEY) === "dark") savedTheme = "dark";
   } catch {}
   applyTheme(savedTheme);
+  initAppleTouchIcon();
   let summaryText = "";
   let hasCompacted = false;
   let modelName = "default";
@@ -489,7 +589,162 @@
     return s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
   }
 
-  function renderInline(line) {
+  function isEscapedAt(s, idx) {
+    let n = 0;
+    for (let j = idx - 1; j >= 0 && s[j] === "\\"; j--) n++;
+    return (n % 2) === 1;
+  }
+
+  function renderMathTex(tex, display, raw) {
+    if (window.katex && typeof window.katex.renderToString === "function") {
+      try {
+        const rendered = window.katex.renderToString(tex, {
+          displayMode: Boolean(display),
+          throwOnError: false,
+          strict: false,
+        });
+        return display ? `<div class="math-block">${rendered}</div>` : rendered;
+      } catch {}
+    }
+    const cls = display ? "math-pending math-block" : "math-pending";
+    const tag = display ? "div" : "span";
+    return `<${tag} class="${cls}" data-display="${display ? "1" : "0"}" data-tex="${esc(tex)}">${esc(raw)}</${tag}>`;
+  }
+
+  function upgradePendingMath(root = chatEl) {
+    if (!window.katex || typeof window.katex.renderToString !== "function") return;
+    for (const el of root.querySelectorAll(".math-pending[data-tex]")) {
+      const tex = el.dataset.tex || "";
+      const display = el.dataset.display === "1";
+      try {
+        const rendered = window.katex.renderToString(tex, {
+          displayMode: display,
+          throwOnError: false,
+          strict: false,
+        });
+        el.innerHTML = rendered;
+        el.classList.remove("math-pending");
+        delete el.dataset.tex;
+        delete el.dataset.display;
+      } catch {}
+    }
+  }
+
+  function extractMathTokens(text) {
+    const tokens = [];
+    let out = "";
+    let i = 0;
+    const n = text.length;
+
+    const pushToken = (tex, display, raw) => {
+      const id = tokens.length;
+      tokens.push({ tex: tex.trim(), display, raw });
+      out += display ? `\n@@KA_B_${id}@@\n` : `@@KA_M_${id}@@`;
+    };
+
+    while (i < n) {
+      if (text[i] === "`") {
+        let len = 1;
+        while (i + len < n && text[i + len] === "`") len++;
+        const fence = text.slice(i, i + len);
+        let j = i + len;
+        let close = -1;
+        while ((j = text.indexOf(fence, j)) !== -1) {
+          if (text[j - 1] !== "`" && text[j + len] !== "`") {
+            close = j;
+            break;
+          }
+          j += len;
+        }
+        if (close !== -1) {
+          out += text.slice(i, close + len);
+          i = close + len;
+        } else {
+          out += fence;
+          i += len;
+        }
+        continue;
+      }
+      if (text[i] === "\\" && text[i + 1] === "$" && !isEscapedAt(text, i)) {
+        out += "@@KA_D@@";
+        i += 2;
+        continue;
+      }
+      if (text[i] === "\\" && (text[i + 1] === "[" || text[i + 1] === "(") && !isEscapedAt(text, i)) {
+        const isDisplay = text[i + 1] === "[";
+        const closeSeq = isDisplay ? "\\]" : "\\)";
+        let j = i + 2;
+        let found = -1;
+        while ((j = text.indexOf(closeSeq, j)) !== -1) {
+          if (!isEscapedAt(text, j)) {
+            found = j;
+            break;
+          }
+          j += 2;
+        }
+        if (found !== -1) {
+          const inner = text.slice(i + 2, found);
+          if (isDisplay || !/\n\s*\n/.test(inner)) {
+            pushToken(inner, isDisplay, text.slice(i, found + 2));
+            i = found + 2;
+            continue;
+          }
+        }
+      }
+      if (text.startsWith("$$", i) && !isEscapedAt(text, i)) {
+        let j = i + 2;
+        let found = -1;
+        while ((j = text.indexOf("$$", j)) !== -1) {
+          if (!isEscapedAt(text, j)) {
+            found = j;
+            break;
+          }
+          j += 2;
+        }
+        if (found !== -1 && found > i + 2) {
+          pushToken(text.slice(i + 2, found), true, text.slice(i, found + 2));
+          i = found + 2;
+          continue;
+        }
+      }
+      if (text[i] === "$" && text[i + 1] !== "$" && !isEscapedAt(text, i)) {
+        const nextCh = text[i + 1];
+        if (nextCh && !/[ \t\r\n]/.test(nextCh)) {
+          let j = i + 1;
+          let found = -1;
+          while (j < n && text[j] !== "\n") {
+            if (text[j] === "$" && !isEscapedAt(text, j) && text[j + 1] !== "$") {
+              if (j > i + 1 && !/[ \t]/.test(text[j - 1]) && !(j + 1 < n && /\d/.test(text[j + 1]))) {
+                found = j;
+                break;
+              }
+            }
+            j++;
+          }
+          if (found !== -1) {
+            pushToken(text.slice(i + 1, found), false, text.slice(i, found + 1));
+            i = found + 1;
+            continue;
+          }
+        }
+      }
+      out += text[i];
+      i++;
+    }
+    return { text: out, tokens };
+  }
+
+  function restoreMathInHtml(html, mathTokens) {
+    let out = html.replace(/@@KA_D@@/g, "$");
+    if (!mathTokens || !mathTokens.length) return out;
+    return out.replace(/@@KA_([MB])_(\d+)@@/g, (m, kind, idStr) => {
+      const tok = mathTokens[Number(idStr)];
+      if (!tok) return m;
+      return renderMathTex(tok.tex, tok.display || kind === "B", tok.raw);
+    });
+  }
+
+  function renderInline(line, mathTokens) {
     let out = "";
     const parts = line.split(/(`[^`]+`)/g);
     for (const part of parts) {
@@ -499,21 +754,22 @@
         let h = esc(part);
         h = h.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
         h = h.replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>");
-        out += h;
+        out += restoreMathInHtml(h, mathTokens);
       }
     }
     return out;
   }
 
   function renderTextBlock(text) {
-    const lines = text.split("\n");
+    const { text: safeText, tokens: mathTokens } = extractMathTokens(text);
+    const lines = safeText.split("\n");
     let html = "";
     let listTag = null;
     let para = [];
 
     const flushPara = () => {
       if (!para.length) return;
-      html += `<p>${para.map(renderInline).join("<br>")}</p>`;
+      html += `<p>${para.map((ln) => renderInline(ln, mathTokens)).join("<br>")}</p>`;
       para = [];
     };
     const closeList = () => {
@@ -521,25 +777,32 @@
     };
 
     for (const ln of lines) {
+      const mb = ln.trim().match(/^@@KA_B_(\d+)@@$/);
+      if (mb) {
+        flushPara(); closeList();
+        const tok = mathTokens[Number(mb[1])];
+        if (tok) html += renderMathTex(tok.tex, true, tok.raw);
+        continue;
+      }
       const mh = ln.match(/^(#{1,3})\s+(.*)$/);
       if (mh) {
         flushPara(); closeList();
         const lvl = mh[1].length;
-        html += `<h${lvl}>${renderInline(mh[2])}</h${lvl}>`;
+        html += `<h${lvl}>${renderInline(mh[2], mathTokens)}</h${lvl}>`;
         continue;
       }
       const mul = ln.match(/^\s*[-*]\s+(.*)$/);
       if (mul) {
         flushPara();
         if (listTag !== "ul") { closeList(); html += "<ul>"; listTag = "ul"; }
-        html += `<li>${renderInline(mul[1])}</li>`;
+        html += `<li>${renderInline(mul[1], mathTokens)}</li>`;
         continue;
       }
       const mol = ln.match(/^\s*\d+\.\s+(.*)$/);
       if (mol) {
         flushPara();
         if (listTag !== "ol") { closeList(); html += "<ol>"; listTag = "ol"; }
-        html += `<li>${renderInline(mol[1])}</li>`;
+        html += `<li>${renderInline(mol[1], mathTokens)}</li>`;
         continue;
       }
       if (!ln.trim()) {
@@ -796,7 +1059,7 @@
       if (st.name) modelName = st.name;
       const kv = st.kv_bits ? ` · ${st.kv_bits}-bit KV` : "";
       const ver = hl.version ? ` · ${hl.version}` : "";
-      $("model-pill").innerHTML = `<strong>${esc(modelName)}</strong>${esc(kv + ver)}`;
+      $("model-pill").innerHTML = `<strong>${esc(modelName)}</strong><span class="model-extra">${esc(kv + ver)}</span>`;
       const used = Number(st.ctx_used || 0);
       const max = Number(st.n_ctx || 0);
       const pct = max > 0 ? Math.min(100, (100 * used) / max) : 0;
@@ -1452,14 +1715,25 @@
     updateCharCount();
   });
 
+  const isCoarsePointer = () => Boolean(window.matchMedia && window.matchMedia("(pointer: coarse)").matches);
+  if (isCoarsePointer()) {
+    promptEl.placeholder = "Ask anything...";
+  }
+
   promptEl.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && !e.shiftKey) {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing && !isCoarsePointer()) {
       e.preventDefault();
       sendPrompt();
     }
   });
 
+  const katexJsEl = $("katex-js");
+  if (katexJsEl) {
+    katexJsEl.addEventListener("load", () => upgradePendingMath(chatEl));
+  }
+
   restoreSession();
+  upgradePendingMath(chatEl);
   updateCharCount();
   updateMemoryBanner();
   refreshStats();
