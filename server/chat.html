@@ -169,6 +169,21 @@
   .hint-right { display: inline-flex; align-items: center; gap: 12px; }
   .char-warn { color: #f59e0b; }
   .char-max { color: #f87171; }
+
+  #mem-banner {
+    display: none; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    padding: 8px 16px; background: rgba(245, 158, 11, 0.12); border-bottom: 1px solid rgba(245, 158, 11, 0.4);
+    color: #fde68a; font-size: 12.5px; flex-shrink: 0;
+  }
+  #mem-banner.show { display: flex; }
+  .mem-banner-text { display: flex; align-items: center; gap: 8px; flex: 1 1 320px; }
+  .mem-banner-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+  .mem-pct { font-size: 11.5px; color: #fcd34d; opacity: .9; white-space: nowrap; }
+  .sys-notice {
+    max-width: 860px; width: 100%; margin: 2px auto; padding: 6px 12px; border-radius: 8px;
+    border: 1px dashed var(--border); background: rgba(59, 130, 246, 0.08);
+    color: var(--muted); font-size: 12px; text-align: center;
+  }
 </style>
 </head>
 <body>
@@ -221,6 +236,18 @@
   </label>
 </section>
 
+<div id="mem-banner" role="alert">
+  <span class="mem-banner-text">
+    <span>⚠️</span>
+    <span>I am only a rookie AI, I have limited memory, and I could forget things you already told me from now on. Feel free to open a new chat anytime.</span>
+  </span>
+  <span class="mem-banner-actions">
+    <span class="mem-pct" id="mem-pct"></span>
+    <button type="button" id="btn-banner-compact" title="Summarize earlier turns to free memory">Compact</button>
+    <button type="button" id="btn-banner-new">New Chat</button>
+  </span>
+</div>
+
 <main id="chat">
   <div class="empty" id="empty-state">
     <h2>ArcAngel Local Chat</h2>
@@ -253,13 +280,25 @@
   const settingsEl = $("settings");
   const statusEl = $("status-text");
   const charCountEl = $("char-count");
+  const memBannerEl = $("mem-banner");
+  const memPctEl = $("mem-pct");
+  const btnBannerCompact = $("btn-banner-compact");
+  const btnBannerNew = $("btn-banner-new");
 
   const MAX_INPUT_CHARS = Number(document.body.dataset.maxInputChars || 8192);
+  const MAX_TOTAL_CHARS = Number(document.body.dataset.maxTotalChars || 65536);
+  const HALF_BUDGET_CHARS = Math.floor(MAX_TOTAL_CHARS * 0.5);
+  const COMPACT_TRIGGER_CHARS = Math.floor(MAX_TOTAL_CHARS * 0.78);
+  const KEEP_RECENT_CHARS = Math.floor(MAX_TOTAL_CHARS * 0.25);
+  const MAX_SUMMARY_CHARS = Math.min(4000, Math.floor(MAX_TOTAL_CHARS * 0.15));
   const MAX_TOKENS_CAP = Number(document.body.dataset.maxTokens || 0);
+  const COMPACT_INSTRUCTION = "[Context compaction] Summarize our conversation above concisely (under 1500 characters) in plain text so we can continue without losing important context. Preserve key facts, user goals, constraints, decisions, names, and important code or design details. Output only the summary.";
   promptEl.maxLength = MAX_INPUT_CHARS;
 
   const CFG_KEY = "arcangel_chat_cfg_v1";
   let messages = [];
+  let summaryText = "";
+  let hasCompacted = false;
   let modelName = "default";
   let aborter = null;
   let busy = false;
@@ -669,13 +708,132 @@
     return { wrap, thinkEl, thinkSum, thinkBody, mdEl, metaEl };
   }
 
-  function setBusy(v) {
-    busy = v;
-    btnSend.disabled = v;
-    btnClear.disabled = v;
-    btnStop.style.display = v ? "inline-block" : "none";
-    btnRegen.disabled = v || messages.length < 2;
-    statusEl.textContent = v ? "Generating..." : "Ready";
+  function buildSystemContent() {
+    const sys = cfgEls.system.value.trim();
+    const sum = summaryText ? `Summary of earlier conversation:\n${summaryText}` : "";
+    if (sys && sum) return `${sys}\n\n${sum}`;
+    return sys || sum;
+  }
+
+  function getConversationChars() {
+    let total = buildSystemContent().length;
+    for (const m of messages) total += (m.content || "").length;
+    return total;
+  }
+
+  function updateMemoryBanner() {
+    const used = getConversationChars();
+    const pct = Math.round((100 * used) / Math.max(1, MAX_TOTAL_CHARS));
+    memBannerEl.classList.toggle("show", used > HALF_BUDGET_CHARS || hasCompacted);
+    memPctEl.textContent = (hasCompacted ? "Compacted · " : "") + `Memory ${pct}%`;
+    const canCompact = !busy && messages.length >= 2;
+    btnBannerCompact.disabled = !canCompact;
+    btnBannerNew.disabled = busy;
+  }
+
+  function addSysNotice(text) {
+    const empty = $("empty-state");
+    if (empty) empty.remove();
+    const el = document.createElement("div");
+    el.className = "sys-notice";
+    el.textContent = text;
+    chatEl.appendChild(el);
+    scrollBottom();
+  }
+
+  function truncateForCompact(text, limit) {
+    if (!text || text.length <= limit) return text || "";
+    const marker = "\n...[truncated]...\n";
+    if (limit <= marker.length + 16) return text.slice(0, Math.max(0, limit));
+    const budget = limit - marker.length;
+    const head = Math.floor(budget * 0.65);
+    const tail = budget - head;
+    return text.slice(0, head) + marker + text.slice(text.length - tail);
+  }
+
+  function splitForCompact(manual, keepPendingUser) {
+    if (manual) return { toSummarize: messages.slice(), toKeep: [] };
+    const hasPending = keepPendingUser && messages.length > 0 && messages[messages.length - 1].role === "user";
+    const remaining = hasPending ? messages.slice(0, -1) : messages.slice();
+    const pending = hasPending ? [messages[messages.length - 1]] : [];
+    if (remaining.length < 2) return { toSummarize: [], toKeep: messages.slice() };
+
+    let cut = remaining.length;
+    let keptChars = pending.reduce((s, m) => s + (m.content || "").length, 0);
+    let i = remaining.length - 1;
+    while (i >= 2) {
+      let start = i;
+      if (remaining[i].role === "assistant" && i - 1 >= 0 && remaining[i - 1].role === "user") {
+        start = i - 1;
+      }
+      if (start < 2) break;
+      let turnChars = 0;
+      for (let j = start; j <= i; j++) turnChars += (remaining[j].content || "").length;
+      if (keptChars + turnChars > KEEP_RECENT_CHARS) break;
+      keptChars += turnChars;
+      cut = start;
+      i = start - 1;
+    }
+    while (cut > 2 && remaining[cut - 1].role !== "assistant") {
+      cut--;
+    }
+    let toSummarize = remaining.slice(0, cut);
+    let toKeep = remaining.slice(cut).concat(pending);
+    if (toSummarize.length === 0 && remaining.length >= 2) {
+      toSummarize = remaining.slice();
+      toKeep = pending;
+    }
+    return { toSummarize, toKeep };
+  }
+
+  function buildCompactMessages(toSummarize) {
+    let sysText = buildSystemContent();
+    const maxReqChars = Math.max(2048, MAX_TOTAL_CHARS - 512);
+    if (sysText.length + COMPACT_INSTRUCTION.length + 1024 > maxReqChars) {
+      sysText = truncateForCompact(sysText, Math.max(0, maxReqChars - COMPACT_INSTRUCTION.length - 1024));
+    }
+    const avail = maxReqChars - sysText.length - COMPACT_INSTRUCTION.length;
+    let copy = toSummarize.map((m) => ({ role: m.role, content: m.content || "" }));
+    let total = copy.reduce((s, m) => s + m.content.length, 0);
+    if (total > avail && copy.length > 0) {
+      const perMsgCap = Math.max(256, Math.floor((avail * 0.9) / copy.length));
+      copy = copy.map((m) => ({
+        role: m.role,
+        content: m.content.length > perMsgCap ? truncateForCompact(m.content, perMsgCap) : m.content,
+      }));
+      total = copy.reduce((s, m) => s + m.content.length, 0);
+      while (total > avail && copy.length > 1) {
+        total -= copy[0].content.length;
+        copy.shift();
+      }
+      if (total > avail && copy.length === 1) {
+        copy[0].content = truncateForCompact(copy[0].content, avail);
+      }
+    }
+    const req = [];
+    if (sysText) req.push({ role: "system", content: sysText });
+    for (const m of copy) req.push(m);
+    req.push({ role: "user", content: COMPACT_INSTRUCTION });
+    return req;
+  }
+
+  function enforceBudgetFallback(keepPendingUser) {
+    const limit = MAX_TOTAL_CHARS - 256;
+    while (getConversationChars() > limit) {
+      const minLen = keepPendingUser ? 1 : 0;
+      if (messages.length > minLen) {
+        const drop = messages.length - minLen >= 2 ? 2 : 1;
+        messages.splice(0, drop);
+        hasCompacted = true;
+      } else if (summaryText.length > 500) {
+        const over = getConversationChars() - limit;
+        summaryText = summaryText.slice(0, Math.max(500, summaryText.length - over));
+        hasCompacted = true;
+      } else {
+        break;
+      }
+    }
+    updateMemoryBanner();
   }
 
   async function formatHttpError(resp) {
@@ -688,9 +846,79 @@
     return `HTTP ${resp.status}: ${txt}`;
   }
 
+  async function compactHistory({ manual = false, keepPendingUser = false, signal = undefined } = {}) {
+    const { toSummarize, toKeep } = splitForCompact(manual, keepPendingUser);
+    if (toSummarize.length < 2) return false;
+    const beforeChars = getConversationChars();
+    const resp = await fetch("/v1/chat/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Priority": "high" },
+      body: JSON.stringify({
+        model: modelName,
+        messages: buildCompactMessages(toSummarize),
+        stream: false,
+        temperature: 0.2,
+        reasoning_effort: "off",
+        max_tokens: Math.min(768, MAX_TOKENS_CAP || 768),
+      }),
+      signal,
+    });
+    if (!resp.ok) throw new Error(await formatHttpError(resp));
+    const data = await resp.json();
+    const raw = (((data.choices || [])[0] || {}).message || {}).content || "";
+    const trimmed = raw.trim();
+    if (!trimmed) throw new Error("empty summary from model");
+    summaryText = trimmed.slice(0, MAX_SUMMARY_CHARS);
+    messages = toKeep;
+    hasCompacted = true;
+    updateMemoryBanner();
+    const afterChars = getConversationChars();
+    addSysNotice(`Context compacted: summarized ${toSummarize.length} messages (${beforeChars} -> ${afterChars} chars).`);
+    return true;
+  }
+
+  function setBusy(v) {
+    busy = v;
+    btnSend.disabled = v;
+    btnClear.disabled = v;
+    btnStop.style.display = v ? "inline-block" : "none";
+    btnRegen.disabled = v || messages.length < 2;
+    btnBannerCompact.disabled = v || messages.length < 2;
+    btnBannerNew.disabled = v;
+    statusEl.textContent = v ? "Generating..." : "Ready";
+  }
+
   async function runCompletion() {
+    aborter = new AbortController();
+    setBusy(true);
+
+    const needsCompact =
+      (getConversationChars() > COMPACT_TRIGGER_CHARS && messages.length >= 3) ||
+      (getConversationChars() > MAX_TOTAL_CHARS - 256 && messages.length >= 2);
+    if (needsCompact) {
+      statusEl.textContent = "Compacting memory...";
+      try {
+        await compactHistory({ manual: false, keepPendingUser: true, signal: aborter.signal });
+      } catch (e) {
+        if (e.name === "AbortError") {
+          if (messages.length && messages[messages.length - 1].role === "user") {
+            messages.push({ role: "assistant", content: "" });
+          }
+          aborter = null;
+          setBusy(false);
+          statusEl.textContent = "Stopped";
+          updateMemoryBanner();
+          promptEl.focus();
+          return;
+        }
+        enforceBudgetFallback(true);
+        addSysNotice("Auto-compact failed; trimmed oldest turns to stay within memory limit.");
+      }
+    }
+    enforceBudgetFallback(true);
+
     const reqMsgs = [];
-    const sys = cfgEls.system.value.trim();
+    const sys = buildSystemContent();
     if (sys) reqMsgs.push({ role: "system", content: sys });
     for (const m of messages) reqMsgs.push(m);
 
@@ -712,9 +940,8 @@
     const maxTok = Number(cfgEls.maxtok.value);
     if (maxTok > 0) body.max_tokens = Math.round(maxTok);
 
+    statusEl.textContent = "Generating...";
     const view = addAssistantMsg();
-    aborter = new AbortController();
-    setBusy(true);
 
     let thinkText = "";
     let contentText = "";
@@ -844,8 +1071,39 @@
       view.metaEl.innerHTML = `<span>${esc(parts.join(" · "))}</span>` + (errText ? `<span class="err">${esc(errText)}</span>` : "");
       aborter = null;
       setBusy(false);
+      updateMemoryBanner();
       promptEl.focus();
     }
+  }
+
+  async function runManualCompact() {
+    if (busy || messages.length < 2) return;
+    aborter = new AbortController();
+    setBusy(true);
+    statusEl.textContent = "Compacting memory...";
+    try {
+      await compactHistory({ manual: true, keepPendingUser: false, signal: aborter.signal });
+    } catch (e) {
+      if (e.name !== "AbortError") {
+        addSysNotice("Compact failed: " + (e.message || String(e)));
+      }
+    } finally {
+      aborter = null;
+      setBusy(false);
+      updateMemoryBanner();
+      promptEl.focus();
+    }
+  }
+
+  function clearChat() {
+    if (busy) return;
+    messages = [];
+    summaryText = "";
+    hasCompacted = false;
+    chatEl.innerHTML = '<div class="empty" id="empty-state"><h2>ArcAngel Local Chat</h2><div>OpenAI-compatible SSE streaming with live thinking, token speed, and context tracking.</div></div>';
+    btnRegen.disabled = true;
+    updateMemoryBanner();
+    promptEl.focus();
   }
 
   function sendPrompt() {
@@ -861,27 +1119,26 @@
     updateCharCount();
     messages.push({ role: "user", content: text });
     addUserMsg(text);
+    updateMemoryBanner();
     runCompletion();
   }
 
   btnSend.addEventListener("click", sendPrompt);
   btnStop.addEventListener("click", () => { if (aborter) aborter.abort(); });
-
-  btnClear.addEventListener("click", () => {
-    if (busy) return;
-    messages = [];
-    chatEl.innerHTML = '<div class="empty" id="empty-state"><h2>ArcAngel Local Chat</h2><div>OpenAI-compatible SSE streaming with live thinking, token speed, and context tracking.</div></div>';
-    btnRegen.disabled = true;
-    promptEl.focus();
-  });
+  btnBannerCompact.addEventListener("click", runManualCompact);
+  btnClear.addEventListener("click", clearChat);
+  btnBannerNew.addEventListener("click", clearChat);
 
   btnRegen.addEventListener("click", () => {
     if (busy || messages.length < 2) return;
     if (messages[messages.length - 1].role === "assistant") messages.pop();
     const lastEl = chatEl.lastElementChild;
     if (lastEl && lastEl.classList.contains("assistant")) lastEl.remove();
+    updateMemoryBanner();
     runCompletion();
   });
+
+  cfgEls.system.addEventListener("input", updateMemoryBanner);
 
   promptEl.addEventListener("input", () => {
     promptEl.style.height = "auto";
@@ -897,6 +1154,7 @@
   });
 
   updateCharCount();
+  updateMemoryBanner();
   refreshStats();
   promptEl.focus();
 })();
