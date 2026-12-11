@@ -1523,21 +1523,10 @@ def make_handler(server, public=False):
                 return self._json(200, {"object": "list", "data": [server.model_info]})
             if path.rstrip("/") == "/stats":
                 if public:
-                    last = server.stats.get("last")
-                    pub_last = None
-                    if isinstance(last, dict):
-                        pub_last = {
-                            k: last[k]
-                            for k in ("gen_tok_s", "spec_drafted", "spec_accepted",
-                                      "prompt_tokens", "prompt_processed", "prompt_s", "completion_tokens")
-                            if k in last
-                        }
                     st = {
                         "n_ctx": server.eng.n_ctx,
-                        "ctx_used": len(server.eng.tokens),
                         "kv_bits": server.args.kv_bits,
                         "name": server.args.name,
-                        "last": pub_last,
                         **server.sched.stats(),
                         **pub_guard.stats(),
                     }
@@ -1719,11 +1708,13 @@ def make_handler(server, public=False):
                 def send_comment(txt):
                     write_chunk(f": {txt}\n\n".encode())
 
-                def chunk(delta, finish=None, usage=None):
+                def chunk(delta, finish=None, usage=None, timings=None):
                     c = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": server.args.name,
                          "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
                     if usage is not None:
                         c["usage"] = usage
+                    if timings is not None:
+                        c["timings"] = timings
                     send(c)
 
                 def emit(kind, val):
@@ -1748,9 +1739,10 @@ def make_handler(server, public=False):
                         print("client went away: generation stopped", flush=True)
                         return
                     t = res["timing"]
+                    include_usage = bool((body.get("stream_options") or {}).get("include_usage"))
                     usage = {"prompt_tokens": t["prompt_tokens"], "completion_tokens": t["completion_tokens"],
                              "total_tokens": t["prompt_tokens"] + t["completion_tokens"]}
-                    chunk({}, res["finish"], usage if (body.get("stream_options") or {}).get("include_usage") else None)
+                    chunk({}, res["finish"], usage if include_usage else None, t if include_usage else None)
                     send("[DONE]")
                     if not stream_broken[0]:
                         try:

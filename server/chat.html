@@ -334,7 +334,7 @@
     <h1>ArcAngel</h1>
     <div class="pills">
       <span class="pill" id="model-pill">Connecting...</span>
-      <span class="pill ctx-wrap" id="ctx-pill" title="Engine context used">
+      <span class="pill ctx-wrap" id="ctx-pill" title="Session context used">
         <span id="ctx-text">ctx 0/0</span>
         <span class="ctx-bar"><span class="ctx-fill" id="ctx-fill"></span></span>
       </span>
@@ -524,6 +524,9 @@
   let summaryText = "";
   let hasCompacted = false;
   let modelName = "default";
+  let serverMaxCtx = 0;
+  let sessionCtxUsed = 0;
+  let sessionLastTiming = null;
   let aborter = null;
   let busy = false;
 
@@ -1050,6 +1053,25 @@
     chatEl.scrollTop = chatEl.scrollHeight;
   }
 
+  function renderSessionPills() {
+    const used = Math.max(0, Number(sessionCtxUsed || 0));
+    const max = Math.max(0, Number(serverMaxCtx || 0));
+    const pct = max > 0 ? Math.min(100, (100 * used) / max) : 0;
+    $("ctx-text").textContent = `ctx ${used}/${max}`;
+    $("ctx-fill").style.width = `${pct.toFixed(1)}%`;
+    const sp = $("speed-pill");
+    if (sessionLastTiming && sessionLastTiming.gen_tok_s) {
+      const acc = sessionLastTiming.spec_drafted > 0
+        ? ` · spec ${Math.round((100 * sessionLastTiming.spec_accepted) / sessionLastTiming.spec_drafted)}%`
+        : "";
+      sp.style.display = "inline-flex";
+      sp.innerHTML = `<strong>${Number(sessionLastTiming.gen_tok_s).toFixed(1)}</strong> tok/s${esc(acc)}`;
+    } else {
+      sp.style.display = "none";
+      sp.textContent = "";
+    }
+  }
+
   async function refreshStats() {
     try {
       const [stR, hlR] = await Promise.all([fetch("/stats"), fetch("/health")]);
@@ -1057,22 +1079,11 @@
       const st = await stR.json();
       const hl = hlR.ok ? await hlR.json() : {};
       if (st.name) modelName = st.name;
+      if (st.n_ctx) serverMaxCtx = Number(st.n_ctx);
       const kv = st.kv_bits ? ` · ${st.kv_bits}-bit KV` : "";
       const ver = hl.version ? ` · ${hl.version}` : "";
       $("model-pill").innerHTML = `<strong>${esc(modelName)}</strong><span class="model-extra">${esc(kv + ver)}</span>`;
-      const used = Number(st.ctx_used || 0);
-      const max = Number(st.n_ctx || 0);
-      const pct = max > 0 ? Math.min(100, (100 * used) / max) : 0;
-      $("ctx-text").textContent = `ctx ${used}/${max}`;
-      $("ctx-fill").style.width = `${pct.toFixed(1)}%`;
-      if (st.last && st.last.gen_tok_s) {
-        const sp = $("speed-pill");
-        const acc = st.last.spec_drafted > 0
-          ? ` · spec ${Math.round((100 * st.last.spec_accepted) / st.last.spec_drafted)}%`
-          : "";
-        sp.style.display = "inline-flex";
-        sp.innerHTML = `<strong>${Number(st.last.gen_tok_s).toFixed(1)}</strong> tok/s${esc(acc)}`;
-      }
+      renderSessionPills();
       return st;
     } catch {
       return null;
@@ -1157,14 +1168,16 @@
   }
 
   function saveSession() {
-    const payload = { v: 1, messages, summaryText, hasCompacted };
+    const payload = { v: 1, messages, summaryText, hasCompacted, ctxUsed: sessionCtxUsed, lastTiming: sessionLastTiming };
     try {
       localStorage.setItem(SESSION_KEY, JSON.stringify(payload));
       return;
     } catch {}
     try {
       const slim = messages.map((m) => (m && m.think ? { role: m.role, content: m.content || "", meta: m.meta || "", err: m.err || "" } : m));
-      localStorage.setItem(SESSION_KEY, JSON.stringify({ v: 1, messages: slim, summaryText, hasCompacted }));
+      localStorage.setItem(SESSION_KEY, JSON.stringify({
+        v: 1, messages: slim, summaryText, hasCompacted, ctxUsed: sessionCtxUsed, lastTiming: sessionLastTiming,
+      }));
     } catch {}
   }
 
@@ -1211,6 +1224,9 @@
             });
           summaryText = typeof saved.summaryText === "string" ? saved.summaryText : "";
           hasCompacted = Boolean(saved.hasCompacted);
+          const cu = Number(saved.ctxUsed);
+          sessionCtxUsed = Number.isFinite(cu) && cu >= 0 ? cu : 0;
+          sessionLastTiming = (saved.lastTiming && typeof saved.lastTiming === "object") ? saved.lastTiming : null;
           if (hasCompacted) {
             addSysNotice("Restored compacted conversation from previous session.");
           }
@@ -1229,6 +1245,7 @@
         promptEl.style.height = Math.min(200, promptEl.scrollHeight) + "px";
       }
     } catch {}
+    renderSessionPills();
     btnRegen.disabled = messages.length < 2;
   }
 
@@ -1363,6 +1380,8 @@
     summaryText = trimmed.slice(0, MAX_SUMMARY_CHARS);
     messages = toKeep;
     hasCompacted = true;
+    sessionCtxUsed = 0;
+    renderSessionPills();
     saveSession();
     updateMemoryBanner();
     const afterChars = getConversationChars();
@@ -1437,6 +1456,8 @@
     let thinkText = "";
     let contentText = "";
     let errText = "";
+    let streamTimings = null;
+    let streamUsage = null;
     const t0 = performance.now();
     let tFirst = null;
     let renderPending = false;
@@ -1515,6 +1536,8 @@
           if (payload === "[DONE]") continue;
           const ev = JSON.parse(payload);
           if (ev.error) throw new Error(ev.error.message || JSON.stringify(ev.error));
+          if (ev.timings) streamTimings = ev.timings;
+          if (ev.usage) streamUsage = ev.usage;
           if (statusEl.textContent !== "Generating...") {
             statusEl.textContent = "Generating...";
             if (!thinkText && !contentText) {
@@ -1541,19 +1564,25 @@
       }
     } finally {
       flushView(true);
-      const st = await refreshStats();
       const parts = [];
-      if (st && st.last) {
-        const l = st.last;
+      if (streamTimings) {
+        const l = streamTimings;
         const cached = Math.max(0, (l.prompt_tokens || 0) - (l.prompt_processed || 0));
         parts.push(`prompt ${l.prompt_processed} new` + (cached ? ` / ${cached} cached` : "") + ` (${Number(l.prompt_s || 0).toFixed(2)}s)`);
         parts.push(`out ${l.completion_tokens} tok @ ${Number(l.gen_tok_s || 0).toFixed(1)} tok/s`);
         if (l.spec_drafted > 0) parts.push(`spec ${l.spec_accepted}/${l.spec_drafted} (${Math.round((100 * l.spec_accepted) / l.spec_drafted)}%)`);
+        sessionLastTiming = l;
+        sessionCtxUsed = Number(l.prompt_tokens || 0) + Number(l.completion_tokens || 0);
+      } else if (streamUsage && streamUsage.total_tokens) {
+        sessionCtxUsed = Number(streamUsage.total_tokens);
+        const dt = ((performance.now() - t0) / 1000).toFixed(2);
+        parts.push(`${dt}s`);
       } else {
         const dt = ((performance.now() - t0) / 1000).toFixed(2);
         parts.push(`${dt}s`);
       }
       if (tFirst !== null) parts.push(`TTFT ${((tFirst - t0) / 1000).toFixed(2)}s`);
+      renderSessionPills();
       const metaText = parts.join(" · ");
       view.metaEl.innerHTML = `<span>${esc(metaText)}</span>` + (errText ? `<span class="err">${esc(errText)}</span>` : "");
       if (contentText) {
@@ -1601,6 +1630,8 @@
     messages = [];
     summaryText = "";
     hasCompacted = false;
+    sessionCtxUsed = 0;
+    sessionLastTiming = null;
     try { localStorage.removeItem(SESSION_KEY); } catch {}
     clearSavedDraft();
     promptEl.value = "";
@@ -1608,6 +1639,7 @@
     updateCharCount();
     chatEl.innerHTML = '<div class="empty" id="empty-state"><h2>ArcAngel Local Chat</h2><div>OpenAI-compatible SSE streaming with live thinking, token speed, and context tracking.</div></div>';
     btnRegen.disabled = true;
+    renderSessionPills();
     updateMemoryBanner();
     promptEl.focus();
   }
