@@ -50,4 +50,25 @@ esac
 for v in ARCANGEL_TP ARCANGEL_TP_DEVS ARCANGEL_TP_P2P; do [ -n "${!v}" ] && export "$v"; done
 [ -n "$ARCANGEL_DEVICE" ] && export ARCANGEL_DEVICE  # one GPU, in Level Zero numbering (src/device.cpp)
 [ -n "$ARCANGEL_STASH_RAM_GB" ] && args+=(--stash-ram-gb "$ARCANGEL_STASH_RAM_GB")
-exec "$here/.venv/bin/python" -u "$here/inkling_server.py" "${args[@]}" "$@"
+# Optional: disable 100% single-core busy-wait on Intel Linux xe by falling back to kernel user-fence
+# wait after a 500us poll (safe no-op on i915/WDDM; configurable via ARCANGEL_DISABLE_BUSY_LOOP=1 or
+# --disable-busy-loop).
+disable_busy_loop=${ARCANGEL_DISABLE_BUSY_LOOP:-0}
+pass_args=()
+for arg in "$@"; do
+  if [ "$arg" = "--disable-busy-loop" ]; then
+    disable_busy_loop=1
+  else
+    pass_args+=("$arg")
+  fi
+done
+case $disable_busy_loop in
+  1|true|yes|on)
+    export NEOReadDebugKeys="${NEOReadDebugKeys:-1}"
+    export EventHostSynchronizeWaitStrategy="${EventHostSynchronizeWaitStrategy:-3}"
+    export EventHostSynchronizeLinuxUserFenceKmdWait="${EventHostSynchronizeLinuxUserFenceKmdWait:-1}"
+    export EventHostSynchronizeKmdWaitInitialPollMicroseconds="${EventHostSynchronizeKmdWaitInitialPollMicroseconds:-500}"
+    export EventHostSynchronizeLinuxUserFenceKmdWaitTimeoutNanoseconds="${EventHostSynchronizeLinuxUserFenceKmdWaitTimeoutNanoseconds:-2000000}"
+    ;;
+esac
+exec "$here/.venv/bin/python" -u "$here/inkling_server.py" "${args[@]}" "${pass_args[@]}"
