@@ -6,6 +6,39 @@
 <title>ArcAngel Chat</title>
 <style>
   :root {
+    color-scheme: light;
+    --bg: #f6f8fa;
+    --panel: #ffffff;
+    --panel2: #f0f3f6;
+    --border: #d0d7de;
+    --text: #1f2328;
+    --muted: #59636e;
+    --accent: #2563eb;
+    --accent-hover: #1d4ed8;
+    --danger: #dc2626;
+    --user-bg: #dbeafe;
+    --user-border: #93c5fd;
+    --code-bg: #f6f8fa;
+    --ok: #16a34a;
+    --ctx-bar-bg: #e5e7eb;
+    --btn-hover-bg: #e2e8f0;
+    --btn-hover-border: #94a3b8;
+    --danger-bg: #fef2f2;
+    --danger-border: #fca5a5;
+    --danger-text: #b91c1c;
+    --danger-hover-bg: #fee2e2;
+    --think-bg: #f8fafc;
+    --think-text: #4b5563;
+    --err: #dc2626;
+    --warn: #b45309;
+    --banner-bg: #fffbeb;
+    --banner-border: #fcd34d;
+    --banner-text: #92400e;
+    --banner-pct: #b45309;
+    --notice-bg: #eff6ff;
+  }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
     --bg: #0d1117;
     --panel: #161b22;
     --panel2: #1f2631;
@@ -16,8 +49,25 @@
     --accent-hover: #2563eb;
     --danger: #ef4444;
     --user-bg: #1d3a66;
+    --user-border: #2c528c;
     --code-bg: #0b0f14;
     --ok: #22c55e;
+    --ctx-bar-bg: #0a0d12;
+    --btn-hover-bg: #293241;
+    --btn-hover-border: #484f58;
+    --danger-bg: rgba(239,68,68,.15);
+    --danger-border: rgba(239,68,68,.45);
+    --danger-text: #fca5a5;
+    --danger-hover-bg: rgba(239,68,68,.28);
+    --think-bg: rgba(255,255,255,.02);
+    --think-text: #a5b1be;
+    --err: #f87171;
+    --warn: #f59e0b;
+    --banner-bg: rgba(245, 158, 11, 0.12);
+    --banner-border: rgba(245, 158, 11, 0.4);
+    --banner-text: #fde68a;
+    --banner-pct: #fcd34d;
+    --notice-bg: rgba(59, 130, 246, 0.08);
   }
   * { box-sizing: border-box; }
   html, body { height: 100%; margin: 0; background: var(--bg); color: var(--text); font: 14px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Ubuntu, sans-serif; }
@@ -36,7 +86,7 @@
   }
   .pill strong { color: var(--text); font-weight: 600; }
   .ctx-wrap { display: inline-flex; align-items: center; gap: 8px; }
-  .ctx-bar { width: 72px; height: 6px; border-radius: 3px; background: #0a0d12; overflow: hidden; border: 1px solid var(--border); }
+  .ctx-bar { width: 72px; height: 6px; border-radius: 3px; background: var(--ctx-bar-bg); overflow: hidden; border: 1px solid var(--border); }
   .ctx-fill { height: 100%; width: 0%; background: var(--accent); transition: width .2s ease; }
 
   .actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
@@ -45,26 +95,12 @@
     border-radius: 7px; padding: 6px 11px; font: inherit; font-size: 12.5px; cursor: pointer;
     transition: background .15s, border-color .15s;
   }
-  button:hover:not(:disabled) { background: #293241; border-color: #484f58; }
+  button:hover:not(:disabled) { background: var(--btn-hover-bg); border-color: var(--btn-hover-border); }
   button:disabled { opacity: .45; cursor: not-allowed; }
   button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
   button.primary:hover:not(:disabled) { background: var(--accent-hover); }
-  button.danger { background: rgba(239,68,68,.15); border-color: rgba(239,68,68,.45); color: #fca5a5; }
-  button.danger:hover:not(:disabled) { background: rgba(239,68,68,.28); }
-
-  #settings {
-    display: none; padding: 12px 16px; background: var(--panel); border-bottom: 1px solid var(--border);
-    gap: 12px; flex-wrap: wrap; align-items: flex-end; flex-shrink: 0;
-  }
-  #settings.open { display: flex; }
-  .field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
-  .field input, .field select, .field textarea {
-    background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 6px;
-    padding: 5px 8px; font: inherit; font-size: 12.5px;
-  }
-  .field input[type="number"] { width: 84px; }
-  .field.sys { flex: 1 1 320px; }
-  .field.sys textarea { resize: vertical; min-height: 32px; max-height: 120px; width: 100%; }
+  button.danger { background: var(--danger-bg); border-color: var(--danger-border); color: var(--danger-text); }
+  button.danger:hover:not(:disabled) { background: var(--danger-hover-bg); }
 
   #chat {
     flex: 1 1 auto; overflow-y: auto; padding: 18px 16px 24px;
@@ -84,12 +120,12 @@
     padding: 10px 14px; border-radius: 12px; border: 1px solid var(--border);
     background: var(--panel); max-width: 100%; overflow-wrap: anywhere;
   }
-  .msg.user .bubble { background: var(--user-bg); border-color: #2c528c; max-width: 82%; white-space: pre-wrap; }
+  .msg.user .bubble { background: var(--user-bg); border-color: var(--user-border); max-width: 82%; white-space: pre-wrap; }
   .msg.assistant .bubble { width: 100%; }
 
   details.think {
     margin-bottom: 10px; border: 1px solid var(--border); border-radius: 8px;
-    background: rgba(255,255,255,.02); overflow: hidden;
+    background: var(--think-bg); overflow: hidden;
   }
   details.think summary {
     cursor: pointer; padding: 6px 10px; font-size: 12px; color: var(--muted);
@@ -99,7 +135,7 @@
   details.think summary::before { content: "▸"; display: inline-block; transition: transform .15s; }
   details.think[open] summary::before { transform: rotate(90deg); }
   .think-body {
-    padding: 8px 10px 10px; border-top: 1px solid var(--border); color: #a5b1be;
+    padding: 8px 10px 10px; border-top: 1px solid var(--border); color: var(--think-text);
     font-size: 12.5px; white-space: pre-wrap; max-height: 280px; overflow-y: auto;
   }
 
@@ -144,12 +180,12 @@
     display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
     padding: 14px 16px; color: var(--muted); font-size: 12.5px; cursor: pointer;
   }
-  .preview-paused:hover { background: #293241; }
+  .preview-paused:hover { background: var(--btn-hover-bg); }
 
   .meta {
     margin-top: 5px; font-size: 11.5px; color: var(--muted); display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
   }
-  .meta .err, .md .err { color: #f87171; }
+  .meta .err, .md .err { color: var(--err); }
   .cursor { display: inline-block; width: 7px; height: 14px; background: var(--accent); vertical-align: -2px; animation: blink .9s steps(1) infinite; }
   @keyframes blink { 50% { opacity: 0; } }
 
@@ -157,31 +193,88 @@
     padding: 10px 16px 14px; background: var(--panel); border-top: 1px solid var(--border); flex-shrink: 0;
   }
   .composer {
-    max-width: 860px; margin: 0 auto; display: flex; gap: 8px; align-items: flex-end;
+    max-width: 860px; margin: 0 auto; display: flex; gap: 8px; align-items: flex-end; flex-wrap: wrap;
   }
   #prompt {
-    flex: 1; resize: none; min-height: 42px; max-height: 200px; padding: 10px 12px;
+    flex: 1 1 200px; min-width: 200px; resize: none; min-height: 42px; max-height: 200px; padding: 10px 12px;
     border-radius: 9px; border: 1px solid var(--border); background: var(--bg); color: var(--text);
     font: inherit; line-height: 1.45; outline: none;
   }
   #prompt:focus { border-color: var(--accent); }
+  .composer-btn { height: 36px; flex-shrink: 0; white-space: nowrap; }
+  .composer-btn.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .thinking-select {
+    height: 36px; padding: 0 10px; border-radius: 7px; border: 1px solid var(--border);
+    background: var(--panel2); color: var(--text); font: inherit; font-size: 12.5px;
+    cursor: pointer; outline: none; flex-shrink: 0;
+  }
+  .thinking-select:hover { background: var(--btn-hover-bg); border-color: var(--btn-hover-border); }
+  .thinking-select:focus { border-color: var(--accent); }
+  #sys-panel {
+    display: none; max-width: 860px; margin: 0 auto 8px; padding: 8px 10px;
+    border-radius: 9px; border: 1px solid var(--border); background: var(--bg);
+  }
+  #sys-panel.open { display: block; }
+  .sys-panel-hdr {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    margin-bottom: 6px; font-size: 12px; color: var(--muted);
+  }
+  .sys-panel-hdr strong { color: var(--text); font-weight: 600; }
+  .sys-panel-actions { display: flex; align-items: center; gap: 6px; }
+  .sys-panel-actions button { padding: 2px 8px; font-size: 11.5px; }
+  #cfg-system {
+    width: 100%; resize: vertical; min-height: 44px; max-height: 140px; padding: 7px 10px;
+    border-radius: 7px; border: 1px solid var(--border); background: var(--panel); color: var(--text);
+    font: inherit; font-size: 13px; line-height: 1.4; outline: none;
+  }
+  #cfg-system:focus { border-color: var(--accent); }
+  #sys-preview {
+    display: none; max-width: 860px; margin: 0 auto 8px; padding: 5px 10px;
+    border-radius: 8px; border: 1px solid var(--border); background: var(--notice-bg);
+    align-items: center; gap: 8px; font-size: 12px; cursor: pointer;
+  }
+  #sys-preview.show { display: flex; }
+  .sys-badge { font-weight: 600; color: var(--accent); white-space: nowrap; flex-shrink: 0; }
+  .sys-preview-text {
+    flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text);
+  }
+  .sys-plus { color: var(--muted); white-space: nowrap; flex-shrink: 0; }
+  #btn-sys-x { padding: 1px 6px; font-size: 11.5px; line-height: 1.3; flex-shrink: 0; }
+  .rand-wrap { position: relative; flex-shrink: 0; }
+  #rand-pop {
+    display: none; position: absolute; bottom: calc(100% + 8px); right: 0; width: 230px;
+    padding: 10px 12px; border-radius: 10px; border: 1px solid var(--border);
+    background: var(--panel); box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18); z-index: 50;
+  }
+  #rand-pop.open { display: block; }
+  .rand-hdr {
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 12px; margin-bottom: 6px; color: var(--muted);
+  }
+  .rand-hdr strong { color: var(--text); font-variant-numeric: tabular-nums; }
+  #cfg-randomness { width: 100%; accent-color: var(--accent); cursor: pointer; margin: 2px 0; }
+  .rand-scale {
+    display: flex; justify-content: space-between; font-size: 10.5px; color: var(--muted); margin-top: 2px;
+  }
+  .rand-foot { display: flex; justify-content: flex-end; margin-top: 8px; }
+  .rand-foot button { padding: 3px 9px; font-size: 11.5px; }
   .hint { max-width: 860px; margin: 5px auto 0; font-size: 11.5px; color: var(--muted); display: flex; justify-content: space-between; gap: 12px; }
   .hint-right { display: inline-flex; align-items: center; gap: 12px; }
-  .char-warn { color: #f59e0b; }
-  .char-max { color: #f87171; }
+  .char-warn { color: var(--warn); }
+  .char-max { color: var(--err); }
 
   #mem-banner {
     display: none; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
-    padding: 8px 16px; background: rgba(245, 158, 11, 0.12); border-bottom: 1px solid rgba(245, 158, 11, 0.4);
-    color: #fde68a; font-size: 12.5px; flex-shrink: 0;
+    padding: 8px 16px; background: var(--banner-bg); border-bottom: 1px solid var(--banner-border);
+    color: var(--banner-text); font-size: 12.5px; flex-shrink: 0;
   }
   #mem-banner.show { display: flex; }
   .mem-banner-text { display: flex; align-items: center; gap: 8px; flex: 1 1 320px; }
   .mem-banner-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
-  .mem-pct { font-size: 11.5px; color: #fcd34d; opacity: .9; white-space: nowrap; }
+  .mem-pct { font-size: 11.5px; color: var(--banner-pct); opacity: .9; white-space: nowrap; }
   .sys-notice {
     max-width: 860px; width: 100%; margin: 2px auto; padding: 6px 12px; border-radius: 8px;
-    border: 1px dashed var(--border); background: rgba(59, 130, 246, 0.08);
+    border: 1px dashed var(--border); background: var(--notice-bg);
     color: var(--muted); font-size: 12px; text-align: center;
   }
 </style>
@@ -199,42 +292,10 @@
   </div>
   <div class="actions">
     <button id="btn-regen" title="Regenerate last reply" disabled>Regenerate</button>
-    <button id="btn-settings">Settings</button>
     <button id="btn-clear">New Chat</button>
+    <button id="btn-theme" title="Toggle light/dark theme">Dark</button>
   </div>
 </header>
-
-<section id="settings">
-  <label class="field">
-    Reasoning
-    <select id="cfg-reasoning">
-      <option value="low">low</option>
-      <option value="off">off</option>
-      <option value="high">high</option>
-      <option value="xhigh">xhigh</option>
-    </select>
-  </label>
-  <label class="field">
-    Temp
-    <input id="cfg-temp" type="number" step="0.05" min="0" max="2" value="0.7">
-  </label>
-  <label class="field">
-    top_p
-    <input id="cfg-topp" type="number" step="0.05" min="0" max="1" value="0.95">
-  </label>
-  <label class="field">
-    top_k
-    <input id="cfg-topk" type="number" step="1" min="0" max="512" value="20">
-  </label>
-  <label class="field">
-    max_tokens
-    <input id="cfg-maxtok" type="number" step="256" min="1" placeholder="auto">
-  </label>
-  <label class="field sys">
-    System prompt
-    <textarea id="cfg-system" rows="1" placeholder="Optional system prompt..."></textarea>
-  </label>
-</section>
 
 <div id="mem-banner" role="alert">
   <span class="mem-banner-text">
@@ -256,8 +317,44 @@
 </main>
 
 <footer>
+  <div id="sys-panel">
+    <div class="sys-panel-hdr">
+      <span><strong>System prompt</strong> + chat box below will be sent to AI</span>
+      <span class="sys-panel-actions">
+        <button type="button" id="btn-sys-clear" style="display:none">Clear</button>
+        <button type="button" id="btn-sys-done" class="primary">Done</button>
+      </span>
+    </div>
+    <textarea id="cfg-system" rows="2" placeholder="Optional instruction prepended to every turn (e.g. Reply in Chinese, Be concise)..."></textarea>
+  </div>
+  <div id="sys-preview" title="Click to edit system prompt">
+    <span class="sys-badge">System prompt</span>
+    <span class="sys-preview-text" id="sys-preview-text"></span>
+    <span class="sys-plus">+ chat box below</span>
+    <button type="button" id="btn-sys-x" title="Clear system prompt">×</button>
+  </div>
   <div class="composer">
+    <button type="button" id="btn-sys" class="composer-btn" title="Add or edit system prompt">System</button>
     <textarea id="prompt" rows="1" maxlength="8192" placeholder="Ask anything... (Enter to send, Shift+Enter for newline)"></textarea>
+    <select id="cfg-reasoning" class="thinking-select" title="Thinking effort">
+      <option value="off">Think: Off</option>
+      <option value="low" selected>Think: Low</option>
+      <option value="high">Think: High</option>
+    </select>
+    <div class="rand-wrap" id="rand-wrap">
+      <button type="button" id="btn-rand" class="composer-btn" title="Adjust response randomness">Rand 0.35</button>
+      <div id="rand-pop">
+        <div class="rand-hdr">
+          <span>Randomness</span>
+          <strong id="rand-val">0.35</strong>
+        </div>
+        <input id="cfg-randomness" type="range" min="0" max="1" step="0.05" value="0.35">
+        <div class="rand-scale"><span>0 (exact)</span><span>0.35</span><span>1 (creative)</span></div>
+        <div class="rand-foot">
+          <button type="button" id="btn-rand-reset">Reset default</button>
+        </div>
+      </div>
+    </div>
     <button id="btn-stop" class="danger" style="display:none">Stop</button>
     <button id="btn-send" class="primary">Send</button>
   </div>
@@ -275,9 +372,20 @@
   const btnSend = $("btn-send");
   const btnStop = $("btn-stop");
   const btnRegen = $("btn-regen");
+  const btnTheme = $("btn-theme");
   const btnClear = $("btn-clear");
-  const btnSettings = $("btn-settings");
-  const settingsEl = $("settings");
+  const btnSys = $("btn-sys");
+  const sysPanelEl = $("sys-panel");
+  const btnSysClear = $("btn-sys-clear");
+  const btnSysDone = $("btn-sys-done");
+  const sysPreviewEl = $("sys-preview");
+  const sysPreviewTextEl = $("sys-preview-text");
+  const btnSysX = $("btn-sys-x");
+  const randWrapEl = $("rand-wrap");
+  const btnRand = $("btn-rand");
+  const randPopEl = $("rand-pop");
+  const randValEl = $("rand-val");
+  const btnRandReset = $("btn-rand-reset");
   const statusEl = $("status-text");
   const charCountEl = $("char-count");
   const memBannerEl = $("mem-banner");
@@ -296,7 +404,21 @@
   promptEl.maxLength = MAX_INPUT_CHARS;
 
   const CFG_KEY = "arcangel_chat_cfg_v1";
+  const THEME_KEY = "arcangel_chat_theme_v1";
+  const DEFAULT_RANDOMNESS = 0.35;
   let messages = [];
+
+  function applyTheme(theme) {
+    const isDark = theme === "dark";
+    document.documentElement.dataset.theme = isDark ? "dark" : "";
+    btnTheme.textContent = isDark ? "Light" : "Dark";
+  }
+
+  let savedTheme = "light";
+  try {
+    if (localStorage.getItem(THEME_KEY) === "dark") savedTheme = "dark";
+  } catch {}
+  applyTheme(savedTheme);
   let summaryText = "";
   let hasCompacted = false;
   let modelName = "default";
@@ -305,21 +427,21 @@
 
   const cfgEls = {
     reasoning: $("cfg-reasoning"),
-    temp: $("cfg-temp"),
-    topp: $("cfg-topp"),
-    topk: $("cfg-topk"),
-    maxtok: $("cfg-maxtok"),
+    randomness: $("cfg-randomness"),
     system: $("cfg-system"),
   };
 
   function loadCfg() {
     try {
       const saved = JSON.parse(localStorage.getItem(CFG_KEY) || "{}");
-      if (saved.reasoning !== undefined) cfgEls.reasoning.value = saved.reasoning;
-      if (saved.temp !== undefined) cfgEls.temp.value = saved.temp;
-      if (saved.topp !== undefined) cfgEls.topp.value = saved.topp;
-      if (saved.topk !== undefined) cfgEls.topk.value = saved.topk;
-      if (saved.maxtok !== undefined) cfgEls.maxtok.value = saved.maxtok;
+      if (saved.reasoning === "off" || saved.reasoning === "low" || saved.reasoning === "high") {
+        cfgEls.reasoning.value = saved.reasoning;
+      }
+      if (saved.randomness !== undefined && Number.isFinite(Number(saved.randomness))) {
+        cfgEls.randomness.value = String(Math.min(1, Math.max(0, Number(saved.randomness))));
+      } else if (saved.temp !== undefined && Number.isFinite(Number(saved.temp))) {
+        cfgEls.randomness.value = String(Number(Math.min(1, Math.max(0, Number(saved.temp) / 2)).toFixed(2)));
+      }
       if (saved.system !== undefined) cfgEls.system.value = saved.system;
     } catch {}
   }
@@ -331,18 +453,35 @@
   }
   for (const el of Object.values(cfgEls)) el.addEventListener("change", saveCfg);
   loadCfg();
-  if (MAX_TOKENS_CAP > 0) {
-    cfgEls.maxtok.max = String(MAX_TOKENS_CAP);
-    cfgEls.maxtok.placeholder = `auto (max ${MAX_TOKENS_CAP})`;
+
+  function updateSysUI() {
+    const val = cfgEls.system.value.trim();
+    const hasSys = val.length > 0;
+    const isOpen = sysPanelEl.classList.contains("open");
+    btnSys.classList.toggle("active", hasSys || isOpen);
+    btnSys.textContent = hasSys && !isOpen ? "System ✓" : "System";
+    btnSysClear.style.display = hasSys ? "" : "none";
+    sysPreviewTextEl.textContent = val;
+    sysPreviewEl.classList.toggle("show", hasSys && !isOpen);
   }
+
+  function updateRandUI() {
+    const raw = Number(cfgEls.randomness.value);
+    const val = Number.isFinite(raw) ? Math.min(1, Math.max(0, raw)) : DEFAULT_RANDOMNESS;
+    const label = val.toFixed(2);
+    randValEl.textContent = label;
+    btnRand.textContent = `Rand ${label}`;
+    btnRand.classList.toggle("active", Math.abs(val - DEFAULT_RANDOMNESS) > 1e-6);
+  }
+
+  updateSysUI();
+  updateRandUI();
 
   function updateCharCount() {
     const n = promptEl.value.length;
     charCountEl.textContent = `${n} / ${MAX_INPUT_CHARS}`;
     charCountEl.className = n >= MAX_INPUT_CHARS ? "char-max" : (n >= MAX_INPUT_CHARS * 0.9 ? "char-warn" : "");
   }
-
-  btnSettings.addEventListener("click", () => settingsEl.classList.toggle("open"));
 
   function esc(s) {
     return s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
@@ -619,7 +758,18 @@
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
       const fs = chatEl.querySelector(".code-blk.fullscreen");
-      if (fs) setPreviewFullscreen(fs, false);
+      if (fs) {
+        setPreviewFullscreen(fs, false);
+        return;
+      }
+      if (randPopEl.classList.contains("open")) {
+        randPopEl.classList.remove("open");
+        return;
+      }
+      if (sysPanelEl.classList.contains("open")) {
+        sysPanelEl.classList.remove("open");
+        updateSysUI();
+      }
     }
   });
 
@@ -922,7 +1072,9 @@
     if (sys) reqMsgs.push({ role: "system", content: sys });
     for (const m of messages) reqMsgs.push(m);
 
-    const temp = Math.max(0, Number(cfgEls.temp.value || 0));
+    const randRaw = Number(cfgEls.randomness.value);
+    const randomness = Number.isFinite(randRaw) ? Math.min(1, Math.max(0, randRaw)) : 0.35;
+    const temp = Number((randomness * 2).toFixed(4));
     const body = {
       model: modelName,
       messages: reqMsgs,
@@ -932,13 +1084,9 @@
       reasoning_effort: cfgEls.reasoning.value,
     };
     if (temp > 0) {
-      const tp = Number(cfgEls.topp.value);
-      const tk = Number(cfgEls.topk.value);
-      if (tp > 0 && tp <= 1) body.top_p = tp;
-      if (tk > 0) body.top_k = Math.round(tk);
+      body.top_p = 0.95;
+      body.top_k = 20;
     }
-    const maxTok = Number(cfgEls.maxtok.value);
-    if (maxTok > 0) body.max_tokens = Math.round(maxTok);
 
     statusEl.textContent = "Generating...";
     const view = addAssistantMsg();
@@ -1126,6 +1274,11 @@
   btnSend.addEventListener("click", sendPrompt);
   btnStop.addEventListener("click", () => { if (aborter) aborter.abort(); });
   btnBannerCompact.addEventListener("click", runManualCompact);
+  btnTheme.addEventListener("click", () => {
+    const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+    try { localStorage.setItem(THEME_KEY, next); } catch {}
+    applyTheme(next);
+  });
   btnClear.addEventListener("click", clearChat);
   btnBannerNew.addEventListener("click", clearChat);
 
@@ -1138,7 +1291,57 @@
     runCompletion();
   });
 
-  cfgEls.system.addEventListener("input", updateMemoryBanner);
+  function clearSysPrompt() {
+    cfgEls.system.value = "";
+    saveCfg();
+    updateSysUI();
+    updateMemoryBanner();
+  }
+
+  btnSys.addEventListener("click", () => {
+    const open = sysPanelEl.classList.toggle("open");
+    updateSysUI();
+    if (open) cfgEls.system.focus();
+    else promptEl.focus();
+  });
+  btnSysDone.addEventListener("click", () => {
+    sysPanelEl.classList.remove("open");
+    updateSysUI();
+    promptEl.focus();
+  });
+  btnSysClear.addEventListener("click", clearSysPrompt);
+  btnSysX.addEventListener("click", (e) => {
+    e.stopPropagation();
+    clearSysPrompt();
+  });
+  sysPreviewEl.addEventListener("click", () => {
+    sysPanelEl.classList.add("open");
+    updateSysUI();
+    cfgEls.system.focus();
+  });
+  cfgEls.system.addEventListener("input", () => {
+    updateSysUI();
+    updateMemoryBanner();
+    saveCfg();
+  });
+
+  btnRand.addEventListener("click", () => {
+    randPopEl.classList.toggle("open");
+  });
+  cfgEls.randomness.addEventListener("input", () => {
+    updateRandUI();
+    saveCfg();
+  });
+  btnRandReset.addEventListener("click", () => {
+    cfgEls.randomness.value = String(DEFAULT_RANDOMNESS);
+    updateRandUI();
+    saveCfg();
+  });
+  document.addEventListener("click", (e) => {
+    if (randPopEl.classList.contains("open") && !randWrapEl.contains(e.target)) {
+      randPopEl.classList.remove("open");
+    }
+  });
 
   promptEl.addEventListener("input", () => {
     promptEl.style.height = "auto";
