@@ -121,10 +121,30 @@
     font-size: 11.5px; color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   }
   .code-hdr button { padding: 2px 8px; font-size: 11px; }
+  .code-hdr button.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .code-actions { display: flex; align-items: center; gap: 6px; }
   .code-blk pre {
     margin: 0; padding: 10px 12px; overflow-x: auto;
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; line-height: 1.45;
   }
+  .code-blk.previewing pre { display: none; }
+  .preview-wrap { width: 100%; height: 480px; min-height: 220px; max-height: 85vh; resize: vertical; overflow: hidden; background: #fff; }
+  .preview-frame { width: 100%; height: 100%; border: 0; display: block; background: #fff; }
+  .code-blk.fullscreen {
+    position: fixed; inset: 0; z-index: 1000; margin: 0; border: 0; border-radius: 0;
+    display: flex; flex-direction: column; background: var(--panel);
+  }
+  .code-blk.fullscreen .code-hdr { padding: 8px 14px; flex-shrink: 0; }
+  .code-blk.fullscreen .preview-wrap { flex: 1 1 auto; height: auto; min-height: 0; max-height: none; resize: none; }
+  .code-blk.fullscreen pre { flex: 1 1 auto; overflow: auto; }
+  .code-blk.paused .preview-wrap {
+    height: auto; min-height: 0; resize: none; background: var(--panel2);
+  }
+  .preview-paused {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    padding: 14px 16px; color: var(--muted); font-size: 12.5px; cursor: pointer;
+  }
+  .preview-paused:hover { background: #293241; }
 
   .meta {
     margin-top: 5px; font-size: 11.5px; color: var(--muted); display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
@@ -354,7 +374,143 @@
     return html;
   }
 
-  function renderMarkdown(src) {
+  function isPreviewable(lang, code) {
+    const l = (lang || "").toLowerCase();
+    const t = (code || "").trimStart();
+    if (l === "html" || l === "htm" || l === "svg") return true;
+    return (l === "code" || l === "" || l === "xml") && /^(?:<!doctype\s+html|<html\b|<svg\b)/i.test(t);
+  }
+
+  function shouldAutoPreview(lang, code) {
+    if (!isPreviewable(lang, code)) return false;
+    const l = (lang || "").toLowerCase();
+    const t = (code || "").trimStart();
+    if (l === "svg" || /^<svg\b/i.test(t)) return true;
+    if (/<!doctype\s+html|<html\b|<canvas\b|<svg\b/i.test(code)) return true;
+    return /<style\b/i.test(code) && /<script\b/i.test(code);
+  }
+
+  function isActivePreview(lang, code) {
+    return /<script\b|<canvas\b|<audio\b|<video\b|<animate(?:Transform|Motion)?\b|@keyframes\b|animation\s*:/i.test(code || "");
+  }
+
+  const ESC_BRIDGE = '<script>window.addEventListener("keydown",function(e){if(e.key==="Escape"&&window.parent!==window)window.parent.postMessage({type:"arcangel-exit-fullscreen"},"*");},true);<\/script>';
+
+  function injectEscBridge(html) {
+    if (/<\/body>/i.test(html)) return html.replace(/<\/body>/i, (m) => ESC_BRIDGE + m);
+    if (/<\/html>/i.test(html)) return html.replace(/<\/html>/i, (m) => ESC_BRIDGE + m);
+    return html + ESC_BRIDGE;
+  }
+
+  function buildPreviewDoc(lang, code) {
+    const l = (lang || "").toLowerCase();
+    const t = (code || "").trimStart();
+    if ((l === "svg" || /^<svg\b/i.test(t)) && !/<!doctype\s+html|<html\b/i.test(t)) {
+      return `<!DOCTYPE html><html><head><meta charset="utf-8"><style>html,body{margin:0;min-height:100%;display:grid;place-items:center;background:#fff;}svg{max-width:100%;height:auto;}</style></head><body>${code}${ESC_BRIDGE}</body></html>`;
+    }
+    return injectEscBridge(code);
+  }
+
+  function createPreviewFrame(lang, code) {
+    const iframe = document.createElement("iframe");
+    iframe.className = "preview-frame";
+    iframe.tabIndex = 0;
+    iframe.setAttribute("sandbox", "allow-scripts allow-pointer-lock allow-forms allow-modals");
+    iframe.setAttribute("referrerpolicy", "no-referrer");
+    iframe.srcdoc = buildPreviewDoc(lang, code);
+    return iframe;
+  }
+
+  function focusPreviewFrame(blk) {
+    const iframe = blk.querySelector("iframe.preview-frame");
+    if (!iframe) return;
+    const doFocus = () => {
+      try { iframe.focus(); } catch {}
+      try { if (iframe.contentWindow) iframe.contentWindow.focus(); } catch {}
+    };
+    doFocus();
+    requestAnimationFrame(doFocus);
+    iframe.addEventListener("load", doFocus, { once: true });
+  }
+
+  function pausePreview(blk) {
+    if (blk.classList.contains("fullscreen")) setPreviewFullscreen(blk, false);
+    const btn = blk.querySelector(".preview-btn");
+    const reloadBtn = blk.querySelector(".reload-btn");
+    const existing = blk.querySelector(".preview-wrap");
+    if (existing) existing.remove();
+    const wrap = document.createElement("div");
+    wrap.className = "preview-wrap";
+    wrap.innerHTML = '<div class="preview-paused"><span>Preview paused (another interactive preview is running)</span><button type="button" class="resume-btn primary">Resume</button></div>';
+    blk.appendChild(wrap);
+    blk.classList.add("previewing", "paused");
+    if (btn) {
+      btn.classList.add("active");
+      btn.textContent = "Code";
+    }
+    if (reloadBtn) reloadBtn.style.display = "none";
+  }
+
+  function setPreviewOpen(blk, open) {
+    const pre = blk.querySelector("pre");
+    const btn = blk.querySelector(".preview-btn");
+    const reloadBtn = blk.querySelector(".reload-btn");
+    const lang = blk.dataset.lang || "html";
+    const existing = blk.querySelector(".preview-wrap");
+    if (existing) existing.remove();
+    if (open) {
+      if (blk.dataset.activePreview === "1") {
+        for (const other of chatEl.querySelectorAll('.code-blk.previewing[data-active-preview="1"]')) {
+          if (other !== blk && !other.classList.contains("paused")) pausePreview(other);
+        }
+      }
+      blk.classList.remove("paused");
+      const wrap = document.createElement("div");
+      wrap.className = "preview-wrap";
+      wrap.appendChild(createPreviewFrame(lang, pre.textContent));
+      blk.appendChild(wrap);
+      blk.classList.add("previewing");
+      if (btn) {
+        btn.classList.add("active");
+        btn.textContent = "Code";
+      }
+      if (reloadBtn) reloadBtn.style.display = "";
+    } else {
+      blk.classList.remove("previewing", "paused");
+      if (btn) {
+        btn.classList.remove("active");
+        btn.textContent = "Preview";
+      }
+      if (reloadBtn) reloadBtn.style.display = "none";
+    }
+  }
+
+  function setPreviewFullscreen(blk, full) {
+    if (full) {
+      for (const other of chatEl.querySelectorAll(".code-blk.fullscreen")) {
+        if (other !== blk) setPreviewFullscreen(other, false);
+      }
+      if (!blk.classList.contains("previewing") || blk.classList.contains("paused")) setPreviewOpen(blk, true);
+      blk.classList.add("fullscreen");
+    } else {
+      blk.classList.remove("fullscreen");
+    }
+    const btn = blk.querySelector(".full-btn");
+    if (btn) {
+      btn.classList.toggle("active", full);
+      btn.textContent = full ? "Close (Esc)" : "Full Screen";
+      btn.blur();
+    }
+    if (full) focusPreviewFrame(blk);
+  }
+
+  function autoOpenPreviews(root) {
+    for (const blk of root.querySelectorAll('.code-blk[data-auto-preview="1"]')) {
+      setPreviewOpen(blk, true);
+    }
+  }
+
+  function renderMarkdown(src, isFinal = true) {
     if (!src) return "";
     const segs = src.split(/```/);
     let html = "";
@@ -370,23 +526,70 @@
           code = segs[i].slice(nl + 1);
         }
         code = code.replace(/\n$/, "");
-        html += `<div class="code-blk"><div class="code-hdr"><span>${esc(lang)}</span><button type="button" class="copy-btn">Copy</button></div><pre><code>${esc(code)}</code></pre></div>`;
+        const previewable = isPreviewable(lang, code);
+        const autoPrev = isFinal && shouldAutoPreview(lang, code);
+        const activePrev = previewable && isActivePreview(lang, code);
+        const dis = isFinal ? "" : " disabled";
+        const actions = previewable
+          ? `<div class="code-actions"><button type="button" class="preview-btn"${dis}>Preview</button><button type="button" class="reload-btn" style="display:none" title="Restart preview">Reload</button><button type="button" class="full-btn"${dis} title="Expand preview to full screen">Full Screen</button><button type="button" class="copy-btn">Copy</button></div>`
+          : '<div class="code-actions"><button type="button" class="copy-btn">Copy</button></div>';
+        const attrs = previewable
+          ? ` data-lang="${esc(lang)}" data-auto-preview="${autoPrev ? "1" : "0"}" data-active-preview="${activePrev ? "1" : "0"}"`
+          : "";
+        html += `<div class="code-blk"${attrs}><div class="code-hdr"><span>${esc(lang)}</span>${actions}</div><pre><code>${esc(code)}</code></pre></div>`;
       }
     }
     return html;
   }
 
   chatEl.addEventListener("click", async (e) => {
-    const btn = e.target.closest(".copy-btn");
-    if (!btn) return;
-    const pre = btn.closest(".code-blk").querySelector("pre");
-    try {
-      await navigator.clipboard.writeText(pre.textContent);
-      btn.textContent = "Copied";
-      setTimeout(() => { btn.textContent = "Copy"; }, 1200);
-    } catch {
-      btn.textContent = "Failed";
+    const pausedBanner = e.target.closest(".preview-paused");
+    const btn = e.target.closest("button");
+    if (!btn && pausedBanner) {
+      const blk = pausedBanner.closest(".code-blk");
+      if (blk) {
+        setPreviewOpen(blk, true);
+        focusPreviewFrame(blk);
+      }
+      return;
     }
+    if (!btn) return;
+    const blk = btn.closest(".code-blk");
+    if (!blk) return;
+    const pre = blk.querySelector("pre");
+    if (btn.classList.contains("copy-btn")) {
+      try {
+        await navigator.clipboard.writeText(pre.textContent);
+        btn.textContent = "Copied";
+        setTimeout(() => { btn.textContent = "Copy"; }, 1200);
+      } catch {
+        btn.textContent = "Failed";
+      }
+    } else if (btn.classList.contains("preview-btn")) {
+      setPreviewOpen(blk, !blk.classList.contains("previewing"));
+    } else if (btn.classList.contains("reload-btn") || btn.classList.contains("resume-btn")) {
+      btn.blur();
+      setPreviewOpen(blk, true);
+      focusPreviewFrame(blk);
+    } else if (btn.classList.contains("full-btn")) {
+      btn.blur();
+      setPreviewFullscreen(blk, !blk.classList.contains("fullscreen"));
+    }
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      const fs = chatEl.querySelector(".code-blk.fullscreen");
+      if (fs) setPreviewFullscreen(fs, false);
+    }
+  });
+
+  window.addEventListener("message", (e) => {
+    if (!e.data || e.data.type !== "arcangel-exit-fullscreen") return;
+    const fs = chatEl.querySelector(".code-blk.fullscreen");
+    if (!fs) return;
+    const iframe = fs.querySelector("iframe.preview-frame");
+    if (iframe && e.source === iframe.contentWindow) setPreviewFullscreen(fs, false);
   });
 
   function scrollBottom() {
@@ -519,8 +722,18 @@
     const t0 = performance.now();
     let tFirst = null;
     let renderPending = false;
+    let rafId = null;
+    let streamDone = false;
 
     const flushView = (final) => {
+      if (final) {
+        streamDone = true;
+        if (rafId !== null) {
+          cancelAnimationFrame(rafId);
+          rafId = null;
+        }
+        renderPending = false;
+      }
       if (thinkText) {
         view.thinkEl.style.display = "block";
         view.thinkBody.textContent = thinkText;
@@ -529,7 +742,8 @@
           : `Thinking... (${thinkText.length} chars)`;
       }
       if (contentText) {
-        view.mdEl.innerHTML = renderMarkdown(contentText) + (final ? "" : '<span class="cursor"></span>');
+        view.mdEl.innerHTML = renderMarkdown(contentText, final) + (final ? "" : '<span class="cursor"></span>');
+        if (final) autoOpenPreviews(view.mdEl);
       } else if (final && !errText) {
         view.mdEl.innerHTML = thinkText ? '<span style="color:var(--muted)">(no final text)</span>' : "";
       } else if (final && !thinkText && errText) {
@@ -539,11 +753,12 @@
     };
 
     const scheduleFlush = () => {
-      if (renderPending) return;
+      if (renderPending || streamDone) return;
       renderPending = true;
-      requestAnimationFrame(() => {
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
         renderPending = false;
-        flushView(false);
+        if (!streamDone) flushView(false);
       });
     };
 
