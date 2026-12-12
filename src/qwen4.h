@@ -180,6 +180,8 @@ private:
     // MTP: rows (token x_p, trunk residual h_{p-1}) at positions pos0..; out: its residual rows (m_res_) and, when
     // nlog > 0, the logits of the last nlog rows (host, mtp_logits_)
     void mtp_b(int R, int pos0, const int32_t * toks, const float * hin, int nlog);
+    bool mtp_fused_can(int R) const;
+    bool mtp_fused_run(int R, int pos0, const int32_t * toks, const float * hin, bool chain, bool wait_done);
     bool mtp_fused(int R, int pos0, const int32_t * toks, const float * hin);
     float * m_res_ = nullptr, * m_hin_ = nullptr, * pending_h_ = nullptr;  // pending_h_: trunk residual of the last processed position
     std::vector<float> mtp_logits_;

@@ -3457,7 +3457,13 @@ void Engine::forward_b(const int32_t * toks, int T, int pos0, bool all) {
 
 
 namespace {
-void k_argmax(sycl::queue & q, int T, const float * lg, int V, int32_t * out);
+void k_argmax(sycl::queue & q, int T, const float * lg, int V, int32_t * out, int dv = 0, int sp0 = 0);
+void k_mtp_emb_rms(sycl::queue & q, int R, int D, const int32_t * dt, const uint8_t * ep, size_t erb, const float * enorm, float eps,
+                   float * emb);
+void k_mtp_hcat_q8(sycl::queue & q, int D, int hc, const float * emb, const float * hin, const float * hnorm, float eps, int8_t * xq,
+                   float * xd, float * xs);
+void k_mtp_chain_prep(sycl::queue & q, int HD, const float * src_res, float * dst_hin, int32_t * m_am, int save_idx,
+                      int32_t * f_tok, int32_t * f_pos, int pos_delta);
 }
 
 void Engine::mtp_b(int R, int pos0, const int32_t * toks, const float * hin, int nlog) {
@@ -3785,6 +3791,26 @@ std::vector<int32_t> Engine::draft(int32_t y, int pos, int k) {
         hin = pending_h_;
     }
     const int R = (int) rows.size();
+    static const bool mp = getenv("Q4_MTPPROF") != nullptr;
+    if (!mp && !lent_ && k >= 1 && k <= 8 && mtp_fused_can(R) && mtp_fused_can(1)) {
+        const int topb = h.idx_top_k / h.idx_pool;
+        static const bool dense = getenv("Q4_DENSE") != nullptr;
+        const bool sel0 = (pos + 1) / h.idx_pool > topb && !dense;
+        const bool sel_last = (pos + k) / h.idx_pool > topb && !dense;
+        if (sel0 == sel_last) {
+            mtp_fused_run(R, pos - (R - 1), rows.data(), hin, false, false);
+            for (int i = 1; i < k; ++i) {
+                k_mtp_chain_prep(q_, (int) HD, m_res_ + (size_t) (R > 1 && i == 1 ? R - 1 : 0) * HD,
+                                 m_hin_, m_am_, i, f_tok_, f_pos_, i == 1 ? R : 1);
+                mtp_fused_run(1, pos + i, nullptr, m_hin_, true, false);
+            }
+            q_.memcpy(m_am_h_, m_am_, (size_t) k * sizeof(int32_t)).wait();
+            for (int i = 0; i < k - 1; ++i) out.push_back(m_am_h_[1 + i]);
+            out.push_back(m_am_h_[0]);
+            catch_n_ = 0;
+            return out;
+        }
+    }
     mtp_b(R, pos - (R - 1), rows.data(), hin, 1);
     catch_n_ = 0;
     int32_t d = m_am_h_[0];
@@ -8407,8 +8433,8 @@ void k_fdown3(sycl::queue & q, int T, int D, int FF, const uint8_t * const * pd,
     });
 }
 
-// greedy: the argmax of each token's logits
-void k_argmax(sycl::queue & q, int T, const float * lg, int V, int32_t * out) {
+// greedy: the argmax of each token's logits (with optional draft sub-vocab -> full-vocab remap)
+void k_argmax(sycl::queue & q, int T, const float * lg, int V, int32_t * out, int dv, int sp0) {
     q.parallel_for(sycl::nd_range<1>((size_t) T * 1024, 1024), [=](sycl::nd_item<1> it) {
         const int t = (int) it.get_group(0), l = (int) it.get_local_id(0);
         const float * v = lg + (size_t) t * V;
@@ -8421,7 +8447,90 @@ void k_argmax(sycl::queue & q, int T, const float * lg, int V, int32_t * out) {
             }
         const float m = sycl::reduce_over_group(it.get_group(), bv, sycl::maximum<float>());
         const int idx = sycl::reduce_over_group(it.get_group(), bv == m ? bi : 1 << 30, sycl::minimum<int>());
-        if (l == 0) out[t] = idx;
+        if (l == 0) out[t] = (dv > 0 && idx >= dv) ? (sp0 + (idx - dv)) : idx;
+    });
+}
+
+void k_mtp_emb_rms(sycl::queue & q, int R, int D, const int32_t * dt, const uint8_t * ep, size_t erb, const float * enorm, float eps,
+                   float * emb) {
+    const int nblk = D / 32;
+    q.submit([&](sycl::handler & cgh) {
+        sycl::local_accessor<float, 1> s_emb(D, cgh);
+        cgh.parallel_for(sycl::nd_range<1>((size_t) R * 256, 256), [=](sycl::nd_item<1> it) {
+            const int r = (int) it.get_group(0), l = (int) it.get_local_id(0);
+            for (int b = l; b < nblk; b += 256)
+                q::decode32(q::IQ4_NL, ep + (size_t) dt[r] * erb + (size_t) b * 18, 0, &s_emb[0] + b * 32);
+            sycl::group_barrier(it.get_group());
+            float ss = 0.0f;
+            for (int i = l; i < D; i += 256) {
+                const float v = s_emb[i];
+                ss += v * v;
+            }
+            ss = sycl::reduce_over_group(it.get_group(), ss, sycl::plus<float>());
+            const float inv = 1.0f / sycl::sqrt(ss / (float) D + eps);
+            for (int i = l; i < D; i += 256) emb[(size_t) r * D + i] = s_emb[i] * inv * enorm[i];
+        });
+    });
+}
+
+void k_mtp_hcat_q8(sycl::queue & q, int D, int hc, const float * emb, const float * hin, const float * hnorm, float eps, int8_t * xq,
+                   float * xd, float * xs) {
+    const int nb_half = D / 32, nb_row = 2 * nb_half;
+    q.submit([&](sycl::handler & cgh) {
+        sycl::local_accessor<float, 1> s_h(D, cgh);
+        cgh.parallel_for(sycl::nd_range<1>((size_t) hc * 256, 256), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+            const auto sg = it.get_sub_group();
+            const int s = (int) it.get_group(0), l = (int) it.get_local_id(0);
+            const int sgid = (int) sg.get_group_id()[0], lane = (int) sg.get_local_id()[0];
+            float ss = 0.0f;
+            for (int i = l; i < D; i += 256) {
+                const float v = hin[(size_t) s * D + i];
+                s_h[i] = v;
+                ss += v * v;
+            }
+            ss = sycl::reduce_over_group(it.get_group(), ss, sycl::plus<float>());
+            const float inv = 1.0f / sycl::sqrt(ss / (float) D + eps);
+            const float * hw = hnorm + (size_t) s * D;
+            for (int i = l; i < D; i += 256) s_h[i] = s_h[i] * inv * hw[i];
+            sycl::group_barrier(it.get_group());
+            for (int b = sgid; b < nb_half; b += 16) {
+                const float e0 = emb[b * 32 + 2 * lane], e1 = emb[b * 32 + 2 * lane + 1];
+                const float emax = sycl::reduce_over_group(sg, sycl::fmax(sycl::fabs(e0), sycl::fabs(e1)), sycl::maximum<float>());
+                const float esum = sycl::reduce_over_group(sg, e0 + e1, sycl::plus<float>());
+                const float ed = emax / 127.0f, eid = ed > 0.0f ? 1.0f / ed : 0.0f;
+                const size_t qo0 = (size_t) s * (2 * D) + b * 32 + 2 * lane;
+                xq[qo0] = (int8_t) sycl::round(e0 * eid);
+                xq[qo0 + 1] = (int8_t) sycl::round(e1 * eid);
+                if (lane == 0) {
+                    xd[(size_t) s * nb_row + b] = ed;
+                    xs[(size_t) s * nb_row + b] = esum;
+                }
+                const float h0 = s_h[b * 32 + 2 * lane], h1 = s_h[b * 32 + 2 * lane + 1];
+                const float hmax = sycl::reduce_over_group(sg, sycl::fmax(sycl::fabs(h0), sycl::fabs(h1)), sycl::maximum<float>());
+                const float hsum = sycl::reduce_over_group(sg, h0 + h1, sycl::plus<float>());
+                const float hd = hmax / 127.0f, hid = hd > 0.0f ? 1.0f / hd : 0.0f;
+                const size_t qo1 = (size_t) s * (2 * D) + D + b * 32 + 2 * lane;
+                xq[qo1] = (int8_t) sycl::round(h0 * hid);
+                xq[qo1 + 1] = (int8_t) sycl::round(h1 * hid);
+                if (lane == 0) {
+                    xd[(size_t) s * nb_row + nb_half + b] = hd;
+                    xs[(size_t) s * nb_row + nb_half + b] = hsum;
+                }
+            }
+        });
+    });
+}
+
+void k_mtp_chain_prep(sycl::queue & q, int HD, const float * src_res, float * dst_hin, int32_t * m_am, int save_idx,
+                      int32_t * f_tok, int32_t * f_pos, int pos_delta) {
+    q.parallel_for(sycl::range<1>((size_t) HD / 4), [=](sycl::id<1> i) {
+        ((sycl::float4 *) dst_hin)[i] = ((const sycl::float4 *) src_res)[i];
+        if (i[0] == 0) {
+            const int32_t tok = m_am[0];
+            m_am[save_idx] = tok;
+            f_tok[0] = tok;
+            f_pos[0] += pos_delta;
+        }
     });
 }
 
@@ -9497,21 +9606,58 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
     }
 }
 
+static bool is_fmv_ktype(uint32_t kt) {
+    return kt == q::Q8_0R || kt == q::Q4_KR || kt == q::Q5_KR || kt == q::Q6_KR || kt == Q6_KP;
+}
+
+static bool mtp_eager_default() {
+#ifdef INK_XE_HPG
+    static const bool env_eager = getenv("Q4_MTP_EAGER") ? atoi(getenv("Q4_MTP_EAGER")) != 0 : true;
+#else
+    static const bool env_eager = getenv("Q4_MTP_EAGER") && atoi(getenv("Q4_MTP_EAGER")) != 0;
+#endif
+    return env_eager;
+}
+
+bool Engine::mtp_fused_can(int R) const {
+    const Hp & h = m_.hp;
+    const int il = h.n_layer;
+    const Layer & L = m_.layers[il];
+    static const bool no_mtp_fused = getenv("Q4_NO_MTP_GRAPH") ? atoi(getenv("Q4_NO_MTP_GRAPH")) != 0 : false;
+    const bool eager = mtp_eager_default() || cpu_ != nullptr || graph_oom_;
+    const bool ok = R >= 1 && R <= FT && dcache_ && nld_ > il && fused_ && !lent_ && !no_mtp_fused &&
+                    m_.tok_embd.type == q::IQ4_NL &&
+                    L.wq.ne[1] == 8192 && L.wk.ne[1] == 512 && L.wv.ne[1] == 512 &&
+                    is_fmv_ktype(L.wq.ktype) && is_fmv_ktype(L.wk.ktype) && is_fmv_ktype(L.wv.ktype) && is_fmv_ktype(L.wo.ktype) &&
+                    (L.idx_k.ktype == q::F32 || L.idx_k.ktype == q::F16 || L.idx_k.ktype == q::BF16) &&
+                    is_fmv_ktype(m_.output.ktype);
+    if (fused_ && getenv("Q4_MTP_DBG")) {
+        static bool printed = false;
+        if (!printed) {
+            printed = true;
+            std::fprintf(stderr,
+                         "mtp_dbg: il=%d ok=%d cpu=%d eager=%d dcache=%d nld=%d | "
+                         "eh=%u hc_a=%u/%u hc_f=%u/%u head=%u/%u qkv=%u/%u/%u wo=%u idx=%u exp=%u/%u out=%u\n",
+                         il, ok ? 1 : 0, cpu_ ? 1 : 0, eager ? 1 : 0, dcache_ ? 1 : 0, nld_,
+                         L.eh_proj.ktype, L.hc_attn_down.ktype, L.hc_attn_up.ktype,
+                         L.hc_ffn_down.ktype, L.hc_ffn_up.ktype, L.head_down.ktype, L.head_up.ktype,
+                         L.wq.ktype, L.wk.ktype, L.wv.ktype, L.wo.ktype, L.idx_k.ktype,
+                         L.gate_exps.ktype, L.down_exps.ktype, m_.output.ktype);
+        }
+    }
+    return ok;
+}
+
 bool Engine::mtp_fused(int R, int pos0, const int32_t * toks, const float * hin) {
+    return mtp_fused_run(R, pos0, toks, hin, false, true);
+}
+
+bool Engine::mtp_fused_run(int R, int pos0, const int32_t * toks, const float * hin, bool chain, bool wait_done) {
+    if (!mtp_fused_can(R)) return false;
+    const ScopedNt3 nt3_guard(cpu_ != nullptr);
     const Hp & h = m_.hp;
     const int D = h.n_embd, hc = h.hc, HD = hc * D, il = h.n_layer;
     const Layer & L = m_.layers[il];
-#ifdef INK_XE_HPG
-    static const bool no_mtp_graph = getenv("Q4_NO_MTP_GRAPH") ? atoi(getenv("Q4_NO_MTP_GRAPH")) != 0 : true;
-#else
-    static const bool no_mtp_graph = getenv("Q4_NO_MTP_GRAPH") ? atoi(getenv("Q4_NO_MTP_GRAPH")) != 0 : false;
-#endif
-    if (R < 1 || R > FT || !dcache_ || nld_ <= il || !fused_ || cpu_ || no_mtp_graph || graph_oom_) return false;
-    if (L.hc_attn_down.ktype != q::Q8_0R || L.hc_attn_up.ktype != q::Q8_0R ||
-        L.hc_ffn_down.ktype != q::Q8_0R || L.hc_ffn_up.ktype != q::Q8_0R ||
-        L.head_down.ktype != q::Q8_0R || L.head_up.ktype != q::Q8_0R) return false;
-    if (L.wq.ktype != L.wk.ktype || L.wq.ktype != L.wv.ktype || L.wq.ne[1] != 8192 || L.wk.ne[1] != 512 || L.wv.ne[1] != 512) return false;
-    if (L.idx_k.ktype != q::F32 && L.idx_k.ktype != q::F16 && L.idx_k.ktype != q::BF16) return false;
     if (!m_am_) {
         m_am_ = sycl::malloc_device<int32_t>(16, q_);
         m_am_h_ = sycl::malloc_host<int32_t>(16, q_);
@@ -9526,54 +9672,98 @@ bool Engine::mtp_fused(int R, int pos0, const int32_t * toks, const float * hin)
     const bool use_sub = dv > 0 && dv + nsp < V && m_.output.ktype == Q6_KP;
     const int nv = use_sub ? (dv + nsp) : V;
 
-    for (int t = 0; t < R; ++t) f_tok_host_[t] = toks[t];
-    f_pos_host_[0] = pos0;
-    if (hin != m_hin_) q_.memcpy(m_hin_, hin, (size_t) R * HD * sizeof(float));
+    if (!chain) {
+        for (int t = 0; t < R; ++t) f_tok_host_[t] = toks[t];
+        f_pos_host_[0] = pos0;
+        if (hin != m_hin_) kcopy(q_, m_hin_, hin, (size_t) R * HD * sizeof(float));
+    }
 
-    const int mkey = R | (sel ? 8 : 0);
-    auto & G = mgraphs_[mkey];
-    if (!G) {
-        q_.wait();
-        auto g = std::make_shared<FGraph>();
-        g->q = &q_;
-        g->cur = std::make_unique<FGraph::Mod>(q_.get_context(), q_.get_device());
-        g->cur->begin_recording(q_);
-
-        q_.memcpy(f_tok_, f_tok_host_, (size_t) R * sizeof(int32_t));
-        q_.memcpy(f_pos_, f_pos_host_, sizeof(int32_t));
-        {
-            const int32_t * dt = f_tok_;
-            const uint8_t * ep = m_.tok_embd.p;
-            const size_t erb = m_.tok_embd.row_bytes;
-            float * emb = b_mixed_;
-            q_.parallel_for(sycl::range<1>((size_t) R * D / 32), [=](sycl::id<1> c) {
-                const int r = (int) c[0] / (D / 32), e0 = ((int) c[0] % (D / 32)) * 32;
-                q::decode32(q::IQ4_NL, ep + (size_t) dt[r] * erb + (e0 / 32) * 18, 0, emb + (size_t) r * D + e0);
-            });
-            rms(q_, emb, L.enorm.f32(), 0, emb, D, R, h.eps);
-            float * hn = b_xn_;
-            rms(q_, m_hin_, L.hnorm.f32(), D, hn, D, R * hc, h.eps, hc);
-            float * cat = b_a_;
-            q_.parallel_for(sycl::range<1>((size_t) R * hc * 2 * D), [=](sycl::id<1> i) {
-                const size_t rs = i[0] / (2 * D), j = i[0] % (2 * D), r = rs / hc;
-                cat[i] = j < (size_t) D ? emb[r * D + j] : hn[rs * D + (j - D)];
-            });
-            mm(q_, L.eh_proj, cat, R * hc, f_res_, (size_t) D, Q8{b_q_, b_qd_, b_qs_});
+    const bool eager_mtp = mtp_eager_default() || cpu_ != nullptr || graph_oom_;
+    auto run_body = [&](bool use_posp) {
+        if (!chain) {
+            q_.memcpy(f_tok_, f_tok_host_, (size_t) R * sizeof(int32_t));
+            q_.memcpy(f_pos_, f_pos_host_, sizeof(int32_t));
         }
-        hcpd(q_, R, f_res_, nullptr, nullptr, nullptr, 264, L.hc_attn_norm.f32(), f_xn_, L.hc_attn_down, f_lo_a_, 264, 1.0f / (float) hc, h.eps);
-        hcupmix(q_, R, f_lo_a_, 264, L.hc_attn_up, f_xn_, f_mixed_, f_q_, f_qd_, f_qs_);
         {
-            FSegs s1, sk;
-            s1.add(L.wq, f_qf_, 8192);
-            s1.add(L.wk, f_kf_, 512);
-            s1.add(L.wv, f_vf_, 512);
-            fmv(q_, L.wq.ktype, s1, D, R, f_q_, f_qd_, f_qs_);
+            const bool eh_fmv = R == 1 && is_fmv_ktype(L.eh_proj.ktype) &&
+                                L.eh_proj.ne[0] == 2 * D && L.eh_proj.ne[1] == D;
+            k_mtp_emb_rms(q_, R, D, f_tok_, m_.tok_embd.p, m_.tok_embd.row_bytes, L.enorm.f32(), h.eps, b_mixed_);
+            if (eh_fmv) {
+                k_mtp_hcat_q8(q_, D, hc, b_mixed_, m_hin_, L.hnorm.f32(), h.eps, f_q_, f_qd_, f_qs_);
+                FSegs seh;
+                seh.add(L.eh_proj, f_res_, D);
+                fmv(q_, L.eh_proj.ktype, seh, 2 * D, hc, f_q_, f_qd_, f_qs_);
+            } else {
+                float * hn = b_xn_;
+                rms(q_, m_hin_, L.hnorm.f32(), D, hn, D, R * hc, h.eps, hc);
+                float * cat = b_a_;
+                const float * emb = b_mixed_;
+                q_.parallel_for(sycl::range<1>((size_t) R * hc * 2 * D), [=](sycl::id<1> i) {
+                    const size_t rs = i[0] / (2 * D), j = i[0] % (2 * D), r = rs / hc;
+                    cat[i] = j < (size_t) D ? emb[r * D + j] : hn[rs * D + (j - D)];
+                });
+                mm(q_, L.eh_proj, cat, R * hc, f_res_, (size_t) D, Q8{b_q_, b_qd_, b_qs_});
+            }
+        }
+        float * rc = f_res_;
+        float * ro = f_res2_;
+        const float * add_out = nullptr;
+        const float * add_inj = nullptr;
+        int inj_stride = 264;
+        auto combine_in = [&](float * dst, const float * out_b, const float * inj_b, int istr) {
+            if (!out_b) return;
+            q_.parallel_for(sycl::range<1>((size_t) R * hc * D), [=](sycl::id<1> i) {
+                const int t = (int) (i[0] / ((size_t) hc * D)), c = (int) (i[0] / D) % hc, d = (int) (i[0] % D);
+                dst[i] += out_b[(size_t) t * D + d] * 2.0f * sigm(inj_b[(size_t) t * istr + c]);
+            });
+        };
+        auto hc_step = [&](const Wt & norm, const Wt & down, const Wt & up, float * lo_ptr) {
+            if (down.ktype == q::Q8_0R && up.ktype == q::Q8_0R) {
+                hcpd(q_, R, rc, add_out ? ro : nullptr, add_out, add_inj, inj_stride, norm.f32(), f_xn_, down, lo_ptr, 264,
+                     1.0f / (float) hc, h.eps);
+                if (add_out) std::swap(rc, ro);
+                hcupmix(q_, R, lo_ptr, 264, up, f_xn_, f_mixed_, f_q_, f_qd_, f_qs_);
+                add_inj = lo_ptr + 256;
+                inj_stride = 264;
+            } else {
+                combine_in(rc, add_out, add_inj, inj_stride);
+                hc_mix_b(R, rc, norm, down, up, f_mixed_, b_inj_);
+                quant_x(q_, f_mixed_, R * D, Q8{f_q_, f_qd_, f_qs_});
+                add_inj = b_inj_;
+                inj_stride = hc;
+            }
+        };
+        hc_step(L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, f_lo_a_);
+        {
+            if (L.wq.ktype == L.wk.ktype && L.wq.ktype == L.wv.ktype) {
+                FSegs s1;
+                s1.add(L.wq, f_qf_, 8192);
+                s1.add(L.wk, f_kf_, 512);
+                s1.add(L.wv, f_vf_, 512);
+                fmv(q_, L.wq.ktype, s1, D, R, f_q_, f_qd_, f_qs_);
+            } else if (L.wk.ktype == L.wv.ktype) {
+                FSegs sq, skv;
+                sq.add(L.wq, f_qf_, 8192);
+                fmv(q_, L.wq.ktype, sq, D, R, f_q_, f_qd_, f_qs_);
+                skv.add(L.wk, f_kf_, 512);
+                skv.add(L.wv, f_vf_, 512);
+                fmv(q_, L.wk.ktype, skv, D, R, f_q_, f_qd_, f_qs_);
+            } else {
+                FSegs sq, sk2, sv;
+                sq.add(L.wq, f_qf_, 8192);
+                fmv(q_, L.wq.ktype, sq, D, R, f_q_, f_qd_, f_qs_);
+                sk2.add(L.wk, f_kf_, 512);
+                fmv(q_, L.wk.ktype, sk2, D, R, f_q_, f_qd_, f_qs_);
+                sv.add(L.wv, f_vf_, 512);
+                fmv(q_, L.wv.ktype, sv, D, R, f_q_, f_qd_, f_qs_);
+            }
+            FSegs sk;
             sk.add(L.idx_k, f_kr_, h.idx_dim);
             fmvf(q_, L.idx_k.ktype, sk, D, R, f_mixed_, D);
             k_qrope(q_, R, f_pos_, f_qf_, f_kf_, f_vf_, L.q_norm.f32(), L.k_norm.f32(), kc_[il], vc_[il], kv_bits_, f_kr_, kraw_[il], kring_,
                     h.rope_base, h.rope_dims, h.eps);
             k_pool(q_, R, f_pos_, kraw_[il], kring_, L.idx_k_norm.f32(), kpl_[il], h.rope_base, h.rope_dims, h.eps);
-            if (sel) index_step(il, R, pos0, f_mixed_, false, f_pos_);
+            if (sel) index_step(il, R, pos0, f_mixed_, false, use_posp ? f_pos_ : nullptr);
             const int32_t * sl = sel ? sel_ : nullptr;
             k_fattn2(q_, R, f_pos_, f_qf_, kc_[il], vc_[il], kv_bits_, sl, sel_n_, SEL_MAX, att_part_);
             k_fattcomb(q_, R, f_pos_, f_qf_, sl, sel_n_, SEL_MAX, att_part_, f_q_, f_qd_, f_qs_);
@@ -9581,11 +9771,19 @@ bool Engine::mtp_fused(int R, int pos0, const int32_t * toks, const float * hin)
             so.add(L.wo, f_out_, D);
             fmv(q_, L.wo.ktype, so, h.n_head * h.head_dim, R, f_q_, f_qd_, f_qs_);
         }
-        hcpd(q_, R, f_res_, f_res2_, f_out_, f_lo_a_ + 256, 264, L.hc_ffn_norm.f32(), f_xn_, L.hc_ffn_down, f_lo_f_, 264, 1.0f / (float) hc, h.eps);
-        hcupmix(q_, R, f_lo_f_, 264, L.hc_ffn_up, f_xn_, f_mixed_, f_q_, f_qd_, f_qs_);
+        add_out = f_out_;
+        hc_step(L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, f_lo_f_);
         fused_moe(il, R, pos0, nullptr, [](const char *) {});
-        hcpd(q_, R, f_res2_, m_res_, f_out_, f_lo_f_ + 256, 264, L.head_norm.f32(), f_xn_, L.head_down, f_lo_a_, 264, 1.0f / (float) hc, h.eps);
-        hcupmix(q_, 1, f_lo_a_ + (size_t) (R - 1) * 264, 264, L.head_up, f_xn_ + (size_t) (R - 1) * HD, f_mixed_, f_q_, f_qd_, f_qs_);
+        if (L.head_down.ktype == q::Q8_0R && L.head_up.ktype == q::Q8_0R) {
+            hcpd(q_, R, rc, m_res_, f_out_, add_inj, inj_stride, L.head_norm.f32(), f_xn_, L.head_down, f_lo_a_, 264,
+                 1.0f / (float) hc, h.eps);
+            hcupmix(q_, 1, f_lo_a_ + (size_t) (R - 1) * 264, 264, L.head_up, f_xn_ + (size_t) (R - 1) * HD, f_mixed_, f_q_, f_qd_, f_qs_);
+        } else {
+            combine_in(rc, f_out_, add_inj, inj_stride);
+            kcopy(q_, m_res_, rc, (size_t) R * HD * sizeof(float));
+            hc_mix_b(1, m_res_ + (size_t) (R - 1) * HD, L.head_norm, L.head_down, L.head_up, f_mixed_, nullptr);
+            quant_x(q_, f_mixed_, D, Q8{f_q_, f_qd_, f_qs_});
+        }
         {
             FSegs sh;
             if (use_sub) {
@@ -9603,20 +9801,60 @@ bool Engine::mtp_fused(int R, int pos0, const int32_t * toks, const float * hin)
                 sh.add(m_.output, f_logits_, V);
             }
             fmv(q_, m_.output.ktype, sh, D, 1, f_q_, f_qd_, f_qs_);
-            k_argmax(q_, 1, f_logits_, nv, m_am_);
-            q_.memcpy(m_am_h_, m_am_, sizeof(int32_t));
+            k_argmax(q_, 1, f_logits_, nv, m_am_, use_sub ? dv : 0, use_sub ? sp0 : 0);
         }
+    };
 
-        g->cur->end_recording(q_);
-        g->segs.push_back(std::make_unique<FGraph::Exec>(g->cur->finalize()));
-        g->cur.reset();
-        G = g;
+    if (eager_mtp) {
+        run_body(chain);
+    } else {
+        const int mkey = R | (sel ? 8 : 0) | (chain ? 16 : 0);
+        auto it_g = mgraphs_.find(mkey);
+        std::shared_ptr<FGraph> G = it_g != mgraphs_.end() ? it_g->second : nullptr;
+        if (!G) {
+            q_.wait();
+            for (auto it = mgraphs_.begin(); it != mgraphs_.end();) {
+                if ((it->first & 8) != (mkey & 8)) it = mgraphs_.erase(it);
+                else ++it;
+            }
+            std::shared_ptr<FGraph> g;
+            try {
+                g = std::make_shared<FGraph>();
+                g->q = &q_;
+                g->cur = std::make_unique<FGraph::Mod>(q_.get_context(), q_.get_device());
+                g->cur->begin_recording(q_);
+                g->recording = true;
+                run_body(true);
+                g->cur->end_recording(q_);
+                g->recording = false;
+                g->segs.push_back(std::make_unique<FGraph::Exec>(g->cur->finalize()));
+                g->cur.reset();
+                mgraphs_[mkey] = g;
+                G = g;
+            } catch (const sycl::exception & e) {
+                if (g && g->recording && g->cur) {
+                    try { g->cur->end_recording(q_); } catch (...) {}
+                    g->recording = false;
+                }
+                g.reset();
+                fgraphs_.clear();
+                fgraph_hits_.clear();
+                mgraphs_.clear();
+                try { q_.wait(); } catch (...) {}
+                graph_oom_ = true;
+                std::fprintf(stderr,
+                             "qwen4: MTP SYCL graph recording/finalize failed (%s); falling back to eager MTP\n",
+                             e.what());
+            }
+        }
+        if (!G) run_body(chain);
+        else q_.ext_oneapi_graph(*G->segs[0]);
     }
-    q_.ext_oneapi_graph(*G->segs[0]);
-    q_.wait();
+    if (wait_done) {
+        q_.memcpy(m_am_h_, m_am_, sizeof(int32_t)).wait();
+    }
     sel_on_ = sel;
     dcache_dirty_ = true;
-    if (nv < V && m_am_h_[0] >= dv) m_am_h_[0] = sp0 + (m_am_h_[0] - dv);
     return true;
 }
 
