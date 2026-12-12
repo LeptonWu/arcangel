@@ -7239,6 +7239,7 @@ struct DCache {
     int nadm = 1 << 20;  // CPU mode: the most misses a pass admits (read over PCIe by the GPU, cached); the rest the CPU computes
     int seq = 0;  // written to cpuj[CPUJ_INTS] (system scope) once the list and activations are in host memory
     int forcehit = 0;                 // timing experiments only (Q4_DC_FORCEHIT, wrong output): expert m read from slot m % S
+    bool fast_route = false;
     int gate_admit = 0;               // only admit a missed expert when its decayed score beats the victim slot
     uint8_t * slot(int sl) const { return sl < S1 ? cache + (size_t) sl * total : cache2 + (size_t) (sl - S1) * total; }
 };
@@ -7478,7 +7479,14 @@ inline void topk_body(const sycl::nd_item<1> & it, int T, const float * lg, bool
         const bool miss = S.used[e] > 0 && S.cm[e] < 0 && !C.forcehit;
         missd = miss;
         const int nmiss = sycl::reduce_over_group(grp, miss ? 1 : 0, sycl::plus<int>());
-        if (C.cpuj || C.gate_admit) {  // highest score first so admitted experts beat the lowest-scored slots
+        // The default CPU policy admits only one expert. Select the best miss
+        // directly, preferring the lowest expert index on equal scores.
+        const bool one = C.fast_route && C.cpuj && C.nadm == 1;
+        if (one) {
+            const float best = sycl::reduce_over_group(grp, miss ? sc : -INFINITY, sycl::maximum<float>());
+            const int winner = sycl::reduce_over_group(grp, miss && sc == best ? e : NE, sycl::minimum<int>());
+            if (e == 0) S.ml[0] = winner;
+        } else if (C.cpuj || C.gate_admit) {  // highest score first so admitted experts beat the lowest-scored slots
             if (miss) {
                 int mr = 0;
                 const float sc = S.scs[e];
@@ -7499,9 +7507,14 @@ inline void topk_body(const sycl::nd_item<1> & it, int T, const float * lg, bool
         const int ncand = sycl::reduce_over_group(grp, key < INFINITY ? 1 : 0, sycl::plus<int>());
         sycl::group_barrier(grp);
         int did_adm = 0;
-        if (nadm > 0 && key < INFINITY) {  // nadm uniform
+        int victim = -1;
+        if (one) {
+            const float low = sycl::reduce_over_group(grp, key, sycl::minimum<float>());
+            victim = sycl::reduce_over_group(grp, key == low ? e : NE, sycl::minimum<int>());
+        }
+        if (nadm > 0 && key < INFINITY && (!one || e == victim)) {
             int rk = 0;
-            for (int j = 0; j < C.S; ++j) {
+            for (int j = 0; !one && j < C.S; ++j) {
                 const float kj = S.p[j];
                 rk += kj < key || (kj == key && j < e);
             }
@@ -7538,16 +7551,20 @@ inline void topk_body(const sycl::nd_item<1> & it, int T, const float * lg, bool
         const bool cpu = C.cpuj != nullptr;
         const int fc = cpu && S.used[e] > 0 && missd && (C.defer || S.cm[e] < 0) ? 1 : 0;  // missing (and not read in by the GPU)
         const int f = S.used[e] > 0 && !fc ? 1 : 0;
-        const int pos = sycl::exclusive_scan_over_group(grp, f, sycl::plus<int>());
-        nu = sycl::reduce_over_group(grp, f, sycl::plus<int>());
+        // At most 256 experts. Count cached and CPU experts in the two halves of one scan.
+        const int flags = f + (fc << 16);
+        const int offsets = sycl::exclusive_scan_over_group(grp, flags, sycl::plus<int>());
+        const int counts = sycl::reduce_over_group(grp, flags, sycl::plus<int>());
+        const int pos = offsets & 0xffff;
+        nu = counts & 0xffff;
         if (f) {
             S.upos[e] = pos;
             S.ul[pos] = e;
         }
         float * cw = cpu ? (float *) (C.cpuj + 1 + CPUJ_MAX) : nullptr;
         if (cpu) {
-            const int posc = sycl::exclusive_scan_over_group(grp, fc, sycl::plus<int>());
-            const int nc = sycl::reduce_over_group(grp, fc, sycl::plus<int>());
+            const int posc = offsets >> 16;
+            const int nc = counts >> 16;
             if (fc) {
                 S.upos[e] = -1 - posc;
                 C.cpuj[1 + posc] = e;
@@ -9043,6 +9060,12 @@ void Engine::fused_moe(int il, int T, int pos0, FGraph * rec, const std::functio
     C.S1 = S1_l_[il];
     static const int forcehit = getenv("Q4_DC_FORCEHIT") ? 1 : 0;
     C.forcehit = forcehit;
+#ifdef INK_XE_HPG
+    static const bool fast_route = !getenv("Q4_FAST_ROUTE") || atoi(getenv("Q4_FAST_ROUTE")) != 0;
+#else
+    static const bool fast_route = getenv("Q4_FAST_ROUTE") && atoi(getenv("Q4_FAST_ROUTE")) != 0;
+#endif
+    C.fast_route = fast_route;
     static const int gate_admit = getenv("Q4_ADMIT_GATE") ? atoi(getenv("Q4_ADMIT_GATE")) : 0;
     C.gate_admit = gate_admit;
     if ((kprof && !rec) || missprof) C.stat = (uint32_t *) f_miss_;
