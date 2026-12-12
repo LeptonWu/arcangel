@@ -1477,16 +1477,57 @@
     }
   }
 
+  function buildDefaultSystemHint() {
+    const now = new Date();
+    const days = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+    const yyyy = now.getFullYear();
+    const mm = String(now.getMonth() + 1).padStart(2, "0");
+    const dd = String(now.getDate()).padStart(2, "0");
+    let tz = "";
+    try {
+      tz = Intl.DateTimeFormat().resolvedOptions().timeZone || "";
+    } catch {}
+    const dateLine = `Current local date: ${days[now.getDay()]}, ${yyyy}-${mm}-${dd}` + (tz ? ` (${tz})` : "") + ".";
+    const uiLine = "Formatting: render math with $...$ or $$...$$; when creating interactive HTML/JS demos, games, or SVG diagrams, output a single self-contained ```html or ```svg block so it renders in the live preview.";
+    return `${dateLine}\n${uiLine}`;
+  }
+
+  function formatLocalTimestamp(date = new Date()) {
+    const days = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const yyyy = date.getFullYear();
+    const mm = String(date.getMonth() + 1).padStart(2, "0");
+    const dd = String(date.getDate()).padStart(2, "0");
+    const hh = String(date.getHours()).padStart(2, "0");
+    const mi = String(date.getMinutes()).padStart(2, "0");
+    let tz = "";
+    try {
+      tz = Intl.DateTimeFormat().resolvedOptions().timeZone || "";
+    } catch {}
+    return `${days[date.getDay()]} ${yyyy}-${mm}-${dd} ${hh}:${mi}` + (tz ? ` ${tz}` : "");
+  }
+
+  function formatMessageForApi(m) {
+    const base = (m && typeof m.content === "string") ? m.content : "";
+    if (m && m.role === "user" && typeof m.sentAt === "string" && m.sentAt) {
+      const suffix = `\n\n[Local time: ${m.sentAt}]`;
+      if (base.length + suffix.length <= MAX_INPUT_CHARS) {
+        return base + suffix;
+      }
+    }
+    return base;
+  }
+
   function buildSystemContent() {
+    const parts = [buildDefaultSystemHint()];
     const sys = cfgEls.system.value.trim();
-    const sum = summaryText ? `Summary of earlier conversation:\n${summaryText}` : "";
-    if (sys && sum) return `${sys}\n\n${sum}`;
-    return sys || sum;
+    if (sys) parts.push(sys);
+    if (summaryText) parts.push(`Summary of earlier conversation:\n${summaryText}`);
+    return parts.join("\n\n");
   }
 
   function getConversationChars() {
     let total = buildSystemContent().length;
-    for (const m of messages) total += (m.content || "").length;
+    for (const m of messages) total += formatMessageForApi(m).length;
     return total;
   }
 
@@ -1533,6 +1574,7 @@
       .filter((m) => m && (m.role === "user" || m.role === "assistant") && typeof m.content === "string")
       .map((m) => {
         const item = { role: m.role, content: m.content };
+        if (m.role === "user" && typeof m.sentAt === "string" && m.sentAt) item.sentAt = m.sentAt;
         if (typeof m.think === "string" && m.think) item.think = m.think;
         if (typeof m.meta === "string" && m.meta) item.meta = m.meta;
         if (typeof m.err === "string" && m.err) item.err = m.err;
@@ -2245,7 +2287,7 @@
     const reqMsgs = [];
     const sys = buildSystemContent();
     if (sys) reqMsgs.push({ role: "system", content: sys });
-    for (const m of messages) reqMsgs.push({ role: m.role, content: m.content });
+    for (const m of messages) reqMsgs.push({ role: m.role, content: formatMessageForApi(m) });
 
     const randRaw = Number(cfgEls.randomness.value);
     const randomness = Number.isFinite(randRaw) ? Math.min(1, Math.max(0, randRaw)) : 0.35;
@@ -2518,7 +2560,7 @@
     promptEl.style.height = "auto";
     clearSavedDraft();
     updateCharCount();
-    messages.push({ role: "user", content: text });
+    messages.push({ role: "user", content: text, sentAt: formatLocalTimestamp() });
     saveSession({ touch: true });
     addUserMsg(text);
     updateMemoryBanner();
@@ -2550,6 +2592,9 @@
   btnRegen.addEventListener("click", () => {
     if (busy || messages.length < 2) return;
     if (messages[messages.length - 1].role === "assistant") messages.pop();
+    if (messages.length && messages[messages.length - 1].role === "user") {
+      messages[messages.length - 1].sentAt = formatLocalTimestamp();
+    }
     saveSession({ touch: true });
     const lastEl = chatEl.lastElementChild;
     if (lastEl && lastEl.classList.contains("assistant")) lastEl.remove();
