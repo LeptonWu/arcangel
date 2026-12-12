@@ -860,6 +860,41 @@ class Qwen4Parser:
         return ev
 
 
+def detect_repetition_loop(tokens, in_think=False):
+    """Detect degenerate repeating suffix or collapsed n-gram diversity in generated tokens."""
+    min_span = 256 if in_think else 384
+    if len(tokens) < min_span:
+        return None
+    rev = tokens[-2048:][::-1]
+    n = len(rev)
+    limit = min(512, n // 2)
+    z = [0] * (limit + 1)
+    l = r = 0
+    for i in range(1, limit + 1):
+        zi = min(r - i + 1, z[i - l]) if i <= r else 0
+        while i + zi < n and rev[zi] == rev[i + zi]:
+            zi += 1
+        z[i] = zi
+        if i + zi - 1 > r:
+            l, r = i, i + zi - 1
+        span = i + zi
+        reps = span / i
+        if in_think:
+            if (span >= 256 and reps >= 4.0) or (i > 256 and span >= 768 and reps >= 3.0):
+                return {"kind": "exact", "period": i, "span": span, "repeats": round(reps, 2)}
+        else:
+            if (span >= 384 and reps >= 6.0) or (i >= 128 and span >= 512 and reps >= 4.0):
+                return {"kind": "exact", "period": i, "span": span, "repeats": round(reps, 2)}
+
+    if in_think and len(tokens) >= 1536:
+        w = tokens[-1536:]
+        total = len(w) - 7
+        uniq = len(set(zip(w, w[1:], w[2:], w[3:], w[4:], w[5:], w[6:], w[7:])))
+        if uniq / total <= 0.15:
+            return {"kind": "ngram", "window": 1536, "unique_ratio": round(uniq / total, 3)}
+    return None
+
+
 # --------------------------------------------------------------------------------------------------
 # HTTP
 
@@ -1131,6 +1166,13 @@ class Server:
         gpu = temp > 0 and not (0 < top_p < 1) and top_k <= 0 and getattr(self.eng, "gpu_sample", False) and not spec_dspark
         gpu_ex = self.qwen4 and temp > 0 and getattr(self.eng, "gpu_sample_ex", False) and not spec_dspark and top_k <= 512 and (0 < top_p < 1 or top_k > 0)
         _prof = {"copy": 0.0, "mtp": 0.0, "verify": 0.0, "step": 0.0, "commit": 0.0}
+        loop_guard = not bool(getattr(self.args, "no_loop_guard", False))
+        phase_start = 0
+        last_mode = parser.mode
+        last_loop_check = 0
+        forced_think_exit = False
+        skip_draft_once = False
+        loop_broken = False
         while n_gen < max_new:
             if preempt is not None and (n_gen == 0 or n_gen - last_preempt_check >= 8):
                 last_preempt_check = n_gen
@@ -1148,6 +1190,10 @@ class Server:
             parser.feed(t)
             for kind, val in parser.take():
                 emit(kind, val)
+            if parser.mode != last_mode:
+                last_mode = parser.mode
+                phase_start = len(gen)
+                last_loop_check = n_gen
             if pos + 1 >= self.eng.n_ctx or n_gen >= max_new:
                 break
             if gone is not None and n_gen - last_gone_check >= 16:
@@ -1158,26 +1204,29 @@ class Server:
             draft = []
             draft_q = None
             copy_draft = False
+            skip_draft = skip_draft_once
+            skip_draft_once = False
             _p0 = time.perf_counter()
             if drafter is not None:
                 drafter.append(t)
-                max_draft = min(copy_cur, self.eng.n_ctx - pos - 2, max_new - n_gen - 1)
-                draft = drafter.propose(max_draft)
-                copy_draft = bool(draft)
+                if not skip_draft:
+                    max_draft = min(copy_cur, self.eng.n_ctx - pos - 2, max_new - n_gen - 1)
+                    draft = drafter.propose(max_draft)
+                    copy_draft = bool(draft)
             _p1 = time.perf_counter()
             _prof["copy"] += _p1 - _p0
             mtp_used = False
-            if not draft and spec_mtp:
+            if not skip_draft and not draft and spec_mtp:
                 max_draft = min(mtp_cur, getattr(self.eng, "max_check", 4) - 1, self.eng.n_ctx - pos - 2, max_new - n_gen - 1)
                 if max_draft >= 1:
                     draft = self.eng.mtp_draft(t, pos, max_draft)
                     mtp_used = bool(draft)
                 _prof["mtp"] += time.perf_counter() - _p1
-            elif not draft and spec_dflash2:
+            elif not skip_draft and not draft and spec_dflash2:
                 max_draft = min(7, self.eng.n_ctx - pos - 2, max_new - n_gen - 1)
                 if max_draft >= 1:
                     draft = self.eng.dflash2_draft(t, pos, max_draft)
-            elif not draft and spec_dspark:
+            elif not skip_draft and not draft and spec_dspark:
                 max_draft = min(draft_k, 7, self.eng.n_ctx - pos - 2, max_new - n_gen - 1)
                 if max_draft >= 1:
                     if temp <= 0:
@@ -1280,6 +1329,39 @@ class Server:
                     parser.feed(dt)
                     for kind, val in parser.take():
                         emit(kind, val)
+                    if parser.mode != last_mode:
+                        last_mode = parser.mode
+                        phase_start = len(gen)
+                        last_loop_check = n_gen
+            if loop_guard and n_gen < max_new and pos + 1 < self.eng.n_ctx and n_gen - last_loop_check >= 32:
+                last_loop_check = n_gen
+                in_think = parser.mode == "think"
+                hit = detect_repetition_loop(gen[phase_start:], in_think=in_think)
+                if hit is not None:
+                    think_end = getattr(parser, "think_end", None)
+                    if (
+                        in_think
+                        and not forced_think_exit
+                        and self.qwen4
+                        and think_end is not None
+                        and n_gen + 1 < max_new
+                    ):
+                        if next_tok not in (think_end, stop_id, eos_id):
+                            forced_think_exit = True
+                            next_tok = think_end
+                            skip_draft_once = True
+                            print(
+                                f"loop_guard: detected {hit['kind']} repetition in think ({hit}); forcing </think> at {n_gen} tokens",
+                                flush=True,
+                            )
+                    else:
+                        loop_broken = True
+                        finish = "length"
+                        print(
+                            f"loop_guard: detected {hit['kind']} repetition in {parser.mode or 'output'} ({hit}); stopping at {n_gen} tokens",
+                            flush=True,
+                        )
+                        break
         t2 = time.time()
         if os.environ.get("ARCANGEL_PROF"):  # developer aid: where the generation time went
             print("gen profile (s): " + ", ".join(f"{k} {v:.2f}" for k, v in _prof.items()) + f", total {t2 - t1:.2f}", flush=True)
@@ -1302,6 +1384,10 @@ class Server:
             timing["spec_steps"] = spec_steps
             timing["spec_drafted"] = spec_drafted
             timing["spec_accepted"] = spec_accepted
+        if forced_think_exit:
+            timing["think_loop_broken"] = True
+        if loop_broken:
+            timing["loop_broken"] = True
         spec_note = ""
         if spec_steps:
             spec_note = f", {spec_accepted} of {spec_drafted} drafted tokens kept in {spec_steps} checks"
@@ -1721,6 +1807,8 @@ def make_handler(server, public=False):
             agg_spec_steps = 0
             agg_spec_drafted = 0
             agg_spec_accepted = 0
+            agg_think_loop_broken = False
+            agg_loop_broken = False
             last_timing = {}
             had_prev_reasoning = False
             had_prev_content = False
@@ -1766,6 +1854,8 @@ def make_handler(server, public=False):
                 agg_spec_steps += int(t.get("spec_steps", 0) or 0)
                 agg_spec_drafted += int(t.get("spec_drafted", 0) or 0)
                 agg_spec_accepted += int(t.get("spec_accepted", 0) or 0)
+                agg_think_loop_broken = agg_think_loop_broken or bool(t.get("think_loop_broken"))
+                agg_loop_broken = agg_loop_broken or bool(t.get("loop_broken"))
 
                 if round_reasoning:
                     had_prev_reasoning = True
@@ -1849,6 +1939,10 @@ def make_handler(server, public=False):
                 agg_timing["spec_steps"] = agg_spec_steps
                 agg_timing["spec_drafted"] = agg_spec_drafted
                 agg_timing["spec_accepted"] = agg_spec_accepted
+            if agg_think_loop_broken:
+                agg_timing["think_loop_broken"] = True
+            if agg_loop_broken:
+                agg_timing["loop_broken"] = True
             return {"finish": final_res.get("finish", "stop"), "tool_calls": final_res.get("tool_calls", []), "timing": agg_timing}
 
         def _serve_chat_completion(self, body):
@@ -2148,6 +2242,12 @@ def main():
     ap.add_argument("--reasoning-effort", default="low")
     ap.add_argument("--temperature", type=float, default=1.0)
     ap.add_argument("--max-tokens", type=int, default=32768)
+    ap.add_argument(
+        "--no-loop-guard",
+        action="store_true",
+        default=os.environ.get("ARCANGEL_LOOP_GUARD", "1") == "0",
+        help="disable server-side repetition-loop detection/recovery (default: enabled, or ARCANGEL_LOOP_GUARD=0)",
+    )
     # speculative decoding defaults from the environment (ARCANGEL_SPEC: copy or a DSpark GGUF; ARCANGEL_DFLASH2: the
     # drafter's folder or off), so a container's env file can set them; run.sh passes them as flags
     env_spec = os.environ.get("ARCANGEL_SPEC", "")
