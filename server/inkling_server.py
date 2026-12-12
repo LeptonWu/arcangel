@@ -1610,7 +1610,7 @@ def make_handler(server, public=False):
                     data = ui.read_bytes()
                     max_in = int(getattr(server.args, "public_max_input_chars", 8192))
                     max_tot = int(getattr(server.args, "public_max_total_chars", 65536))
-                    max_tok = int(getattr(server.args, "public_max_tokens", 8192))
+                    max_tok = int(getattr(server.args, "public_max_tokens", 16384))
                     ws_flag = "1" if server.web_search_available(public=public, pub_guard=pub_guard) else "0"
                     tag = (
                         f'<body data-max-input-chars="{max_in}" '
@@ -1736,7 +1736,7 @@ def make_handler(server, public=False):
                 last_user_chars = _msg_char_len(last_user) if last_user is not None else 0
                 if last_user is not None and last_user_chars > max_in:
                     return self._json(400, {"error": {"message": f"input too long ({last_user_chars} > {max_in} chars)"}})
-                max_tok_cap = int(getattr(server.args, "public_max_tokens", 8192))
+                max_tok_cap = int(getattr(server.args, "public_max_tokens", 16384))
                 req_max = body.get("max_completion_tokens") or body.get("max_tokens")
                 try:
                     clamped = max(1, min(int(req_max), max_tok_cap)) if req_max is not None else max_tok_cap
@@ -1796,7 +1796,7 @@ def make_handler(server, public=False):
             work_body = dict(body)
             work_body["messages"] = msgs
             work_body["tools"] = [web_search.web_search_tool_schema()]
-            orig_max_tokens = body.get("max_completion_tokens") or body.get("max_tokens")
+            orig_max_tokens = body.get("max_completion_tokens") or body.get("max_tokens") or getattr(server.args, "max_tokens", None)
 
             searches_done = 0
             agg_gen_tokens = 0
@@ -2204,8 +2204,8 @@ def main():
                     help="max characters in the latest user message on --public-unix-socket (default: 8192)")
     ap.add_argument("--public-max-total-chars", type=int, default=65536,
                     help="max total characters across all messages on --public-unix-socket (default: 65536)")
-    ap.add_argument("--public-max-tokens", type=int, default=8192,
-                    help="max completion tokens per request on --public-unix-socket (default: 8192)")
+    ap.add_argument("--public-max-tokens", type=int, default=16384,
+                    help="max completion tokens per request on --public-unix-socket (default: 16384)")
     ap.add_argument("--public-max-queue", type=int, default=3,
                     help="max waiting users in queue before returning 503 busy on --public-unix-socket (default: 3)")
     ap.add_argument("--public-req-per-min", type=float, default=20.0,
