@@ -287,7 +287,7 @@ private:
         const uint8_t ** ptr = nullptr;
         int tb = 0;
     };
-    BScratch bs_small_, bs_big_;
+    BScratch bs_small_, bs_big_, bs_prompt_;  // bs_prompt_ aliases speculative rollback storage
     size_t scratch_bytes(int tb) const;
     BScratch carve_scratch(uint8_t * base, int tb) const;  // base: scratch_bytes(tb) of device memory
     void set_scratch(const BScratch & s);

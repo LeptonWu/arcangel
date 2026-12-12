@@ -121,6 +121,20 @@ bool fused_on() {
     return !e || atoi(e) != 0;
 }
 
+int medium_prompt_limit(bool pageable) {
+#ifdef INK_XE_HPG
+    constexpr int def = 384;
+#else
+    constexpr int def = 128;
+#endif
+    if (!pageable) {
+        const char * enable = getenv("Q4_MEDIUM_Q2");
+        return enable ? (atoi(enable) ? 384 : 128) : def;
+    }
+    const char * limit = getenv("Q4_CPU_PREFILL_MAX");
+    return limit ? std::clamp(atoi(limit), 0, 384) : def;
+}
+
 bool supports_cpu_moe(const Model & m, int nld) {
     const char * l0_imm = getenv("UR_L0_USE_IMMEDIATE_COMMANDLISTS");
     const bool l0_imm_off = l0_imm && std::string(l0_imm) == "0";
@@ -2138,13 +2152,30 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
         eng_dev_bytes += (TBs * SEL_MAX + TBs) * sizeof(int32_t);
         if (h.idx_top_k + h.idx_pool - 1 > SEL_MAX) throw std::runtime_error("qwen4: indexer budget");
     }
+    // The rollback states are idle during ordinary prefill. Pack them together so
+    // medium prompts can use that memory without displacing cached experts.
+    const int prompt_cap = medium_prompt_limit(m.host_pageable);
     // speculative decoding: per-token snapshots of the recurrent state for SPEC_MAX_ - 1 tokens
     SPEC_MAX_ = getenv("Q4_SPEC_MAX") ? std::max(2, atoi(getenv("Q4_SPEC_MAX"))) : FT;  // checks up to the fused pass
     if (h.has_mtp && !getenv("Q4_NO_SPEC")) {
         const size_t SV = SPEC_MAX_ - 1;
+        const size_t per_layer = SV * h.ssm_heads * h.ssm_state * h.ssm_state;
+        size_t nrec = 0;
+        for (int il = 0; il < h.n_layer; ++il) nrec += h.recurrent[il] != 0;
+        float * rollback = nullptr;
+        if (prompt_cap > 128 && SPEC_MAX_ == FT && per_layer * nrec * sizeof(float) >= scratch_bytes(prompt_cap)) {
+            // Keep the original per-layer allocations if a contiguous block is unavailable.
+            rollback = sycl::malloc_device<float>(per_layer * nrec, q_);
+            if (rollback) {
+                allocs_.push_back(rollback);
+                eng_dev_bytes += per_layer * nrec * sizeof(float);
+                bs_prompt_ = carve_scratch(reinterpret_cast<uint8_t *>(rollback), prompt_cap);
+            }
+        }
         for (int il = 0; il < h.n_layer + 1; ++il) {
             if (il < h.n_layer && h.recurrent[il]) {
-                ssm_save_.push_back(dev(SV * h.ssm_heads * h.ssm_state * h.ssm_state));
+                ssm_save_.push_back(rollback ? rollback : dev(per_layer));
+                if (rollback) rollback += per_layer;
                 conv_save_.push_back(dev(SV * (h.ssm_conv - 1) * h.conv_ch()));
             } else {
                 ssm_save_.push_back(nullptr);
@@ -3301,21 +3332,28 @@ const std::vector<float> & Engine::prefill(const std::vector<int32_t> & toks, in
     if (pos0 + n > n_ctx_) throw std::runtime_error("qwen4 engine: context is full");
     if (all && n > 16) throw std::runtime_error("qwen4 engine: all-logits batches are limited to 16 tokens");
     pull_cache();
-    // a long prompt: the big scratch, borrowed from the cache if lending. Raw K-quant experts (Q4_K_XL) read badly from
-    // host memory without staging (scattered blocks over PCIe), so with them every prompt past the decode path's 16
-    // tokens borrows it (the repacked IQ layouts stream well: 128)
+    // Medium prompts can reuse rollback memory when experts need no staging.
+    // Verification and any pending commit retain exclusive use of the snapshots.
     const uint32_t gk = m_.layers[0].gate_exps.ktype;
     const bool repacked = gk == IQ3_XXSR || gk == IQ3_SR || gk == IQ4_XSR;
-    static const int cpu_pmax = getenv("Q4_CPU_PREFILL_MAX") ? atoi(getenv("Q4_CPU_PREFILL_MAX")) : 128;
+    static const int cpu_pmax = medium_prompt_limit(true);
     if (m_.host_pageable && cpu_pmax > 0) ensure_cpu_moe();
     const int lend_thresh = (m_.host_pageable && cpu_pmax > 0 && cpu_) ? std::min(cpu_pmax, bs_small_.tb)
                                                                        : (m_.host_pageable ? FT : (repacked ? bs_small_.tb : 16));
-    if (n > lend_thresh) lend_begin();
+    const bool no_stage = m_.host_pageable ? cpu_ && n <= cpu_pmax : repacked && !bstage_big_;
+    const bool use_prompt = lend_ && !all && !save_on_ && !last_T_ && no_stage &&
+                            n > lend_thresh && n <= bs_prompt_.tb && n <= bs_big_.tb;
+    if (use_prompt) set_scratch(bs_prompt_);
+    else if (n > lend_thresh) lend_begin();
     const bool did_lend = lent_;
     struct LendGuard {  // the region goes back to the cache also when the prompt throws
         Engine * e;
-        ~LendGuard() { e->lend_end(); }
-    } lend_guard{this};
+        bool prompt;
+        ~LendGuard() {
+            if (prompt) e->set_scratch(e->bs_small_);
+            else e->lend_end();
+        }
+    } lend_guard{this, use_prompt};
     toks_.insert(toks_.end(), toks.begin(), toks.end());
     // the n-gram rows of the next chunk are read (host, file-backed) while the GPU runs this one
     std::vector<float> pb[2];
@@ -3354,7 +3392,9 @@ const std::vector<float> & Engine::prefill(const std::vector<int32_t> & toks, in
         // short prompt (a follow-up turn) leaves the trunk layers to decode's admissions
         static const int rmin = getenv("Q4_REFRESH_MIN") ? atoi(getenv("Q4_REFRESH_MIN")) : 1024;
 #ifdef INK_XE_HPG
-        refresh_cache(!dcache_ || n >= rmin || did_lend);
+        // Zero-copy prompts benefit from a refresh. Pageable models avoid the
+        // much higher cost of synchronous host copies and admit misses in decode.
+        refresh_cache(!dcache_ || n >= rmin || did_lend || (use_prompt && !m_.host_pageable));
 #else
         refresh_cache(!dcache_ || n >= rmin);
 #endif
@@ -5339,9 +5379,10 @@ void Engine::moe_b(int il, int T, const float * x, float * out) {
     });
     tk(0);
     // group the (token, expert) pairs by expert (host), tiles of up to NT pairs
-    static const int cpu_pmax = getenv("Q4_CPU_PREFILL_MAX") ? atoi(getenv("Q4_CPU_PREFILL_MAX")) : 128;
+    static const int cpu_pmax = medium_prompt_limit(true);
+    const int cpu_cap = std::max(bs_prompt_.tb, bs_small_.tb);
     if (m_.host_pageable && cpu_pmax > 0 && !cpu_) ensure_cpu_moe();
-    const bool cpu_uncached = m_.host_pageable && cpu_pmax > 0 && cpu_ && T <= std::min(cpu_pmax, bs_small_.tb) &&
+    const bool cpu_uncached = m_.host_pageable && cpu_pmax > 0 && cpu_ && T <= std::min(cpu_pmax, cpu_cap) &&
                               (bstage_ == nullptr || T <= 64);
     int32_t * mh = b_meta_host_;
 #ifdef INK_XE_HPG
@@ -5350,7 +5391,7 @@ void Engine::moe_b(int il, int T, const float * x, float * out) {
     static const bool kc = !getenv("Q4_MEMCPY_META");
 #endif
     if (cpu_uncached && !cpu_b_x_) {
-        const int cap = std::max(128, bs_small_.tb);
+        const int cap = std::max(128, cpu_cap);
         cpu_b_cap_ = cap;
         cpu_b_x_ = sycl::malloc_host<float>((size_t) cap * D, q_);
         cpu_b_y_ = sycl::malloc_host<float>((size_t) cap * D, q_);
