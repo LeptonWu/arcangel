@@ -2179,9 +2179,10 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
         bs_small_ = carve_scratch(sb, small_tb);
         set_scratch(bs_small_);
     }
-    // hot-expert cache: every layer gets the same number of slots, from the VRAM left above a margin
-    // (Q4_CACHE_SLOTS sets it); slot = [gate | up | down] of one expert
-    for (int il = 0; il < h.n_layer + (h.has_mtp ? 1 : 0); ++il) {
+    // hot-expert cache: per layer `slots_l_[il]` experts in VRAM ([gate | up | down] each), from the VRAM left above a margin
+    // (Q4_CACHE_SLOTS sets uniform slots, Q4_UNEVEN_CACHE=0 disables per-layer skew); slot = [gate | up | down]
+    const int nL = h.n_layer + (h.has_mtp ? 1 : 0);  // the MTP block's experts are cached like a layer's
+    for (int il = 0; il < nL; ++il) {
         const Layer & L = m.layers[il];
         ExpertSizes es;
         es.g = (size_t) L.gate_exps.ne[1] * L.gate_exps.row_bytes;
@@ -2232,20 +2233,175 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
     while (V < S_total && (int64_t) V * (int64_t) per_slot < big_b_al + (need_bstage ? (int64_t) bs_mult * (int64_t) (h.n_expert - (S_total - V)) * (int64_t) max_expert_ : 0)) ++V;
     lend_ = big_b > 0 && !getenv("Q4_NO_LEND") && !getenv("Q4_CACHE_SLOTS") && nolend < h.n_expert && S_total - V >= 16 &&
             S_total > nolend;
+    const int S_base = lend_ ? (int) S_total
+                             : std::max(0, std::min(getenv("Q4_CACHE_SLOTS") ? atoi(getenv("Q4_CACHE_SLOTS")) : (int) nolend, h.n_expert));
+    static constexpr double k_qwen4_layer_w[40] = {
+        1.753, 1.403, 1.455, 1.117, 1.260, 0.974, 0.727, 0.727, 0.922, 0.922,
+        0.675, 0.961, 1.208, 1.117, 1.701, 0.727, 0.779, 1.065, 1.558, 0.623,
+        0.675, 0.870, 1.208, 1.065, 0.584, 0.779, 1.403, 0.675, 0.818, 0.922,
+        0.870, 0.675, 0.675, 0.779, 0.870, 0.974, 0.831, 0.974, 1.260, 1.416,
+    };
+    std::vector<double> custom_w;
+    if (const char * lw_env = getenv("Q4_LAYER_WEIGHTS")) {
+        const char * p = lw_env;
+        while (*p) {
+            while (*p == ',' || *p == ' ' || *p == '\t') ++p;
+            if (!*p) break;
+            char * end = nullptr;
+            const double v = std::strtod(p, &end);
+            if (end == p || !std::isfinite(v) || v <= 0.0) {
+                custom_w.clear();
+                break;
+            }
+            custom_w.push_back(v);
+            p = end;
+        }
+        if ((int) custom_w.size() != h.n_layer && (int) custom_w.size() != nL) custom_w.clear();
+    }
+    const bool custom_weights = !custom_w.empty();
+    const double mtp_w = getenv("Q4_MTP_CACHE_WEIGHT") ? std::clamp(atof(getenv("Q4_MTP_CACHE_WEIGHT")), 0.25, 2.0) : 1.0;
+    const double uneven_alpha = getenv("Q4_UNEVEN_CACHE")
+                                    ? atof(getenv("Q4_UNEVEN_CACHE"))
+                                    : ((!getenv("Q4_CACHE_SLOTS") && (custom_weights || (h.n_layer == 40 && h.n_expert == 256))) ? 1.0 : 0.0);
+    const bool use_uneven = uneven_alpha > 0.0 && S_base >= 16 && S_base < h.n_expert &&
+                            (custom_weights || (h.n_layer == 40 && h.n_expert == 256));
+    std::vector<double> lw(nL, 1.0);
+    if (use_uneven) {
+        for (int il = 0; il < nL; ++il) {
+            const double bw = custom_weights ? (il < (int) custom_w.size() ? custom_w[il] : mtp_w)
+                                             : (il < 40 ? k_qwen4_layer_w[il] : mtp_w);
+            lw[il] = std::max(0.25, 1.0 + uneven_alpha * (bw - 1.0));
+        }
+    }
+    auto alloc_uneven = [&](size_t budget_bytes, int lo_s) {
+        slots_l_.assign(nL, 0);
+        lo_s = std::max(0, std::min(lo_s, std::min(h.n_expert, (int) (budget_bytes / std::max<size_t>(1, per_slot)))));
+        double lo = 0.0, hi = 10000.0;
+        for (int it = 0; it < 50; ++it) {
+            const double mid = 0.5 * (lo + hi);
+            double tot = 0.0;
+            for (int il = 0; il < nL; ++il) {
+                const double s = std::clamp(mid * lw[il], (double) lo_s, (double) h.n_expert);
+                tot += s * (double) esz_[il].total;
+            }
+            if (tot <= (double) budget_bytes) lo = mid;
+            else hi = mid;
+        }
+        std::vector<double> t(nL, 0.0);
+        size_t used = 0;
+        for (int il = 0; il < nL; ++il) {
+            t[il] = std::clamp(lo * lw[il], (double) lo_s, (double) h.n_expert);
+            slots_l_[il] = std::clamp((int) std::floor(t[il]), lo_s, h.n_expert);
+            used += (size_t) slots_l_[il] * esz_[il].total;
+        }
+        while (used > budget_bytes) {
+            int best = -1;
+            double best_over = -1e18;
+            for (int il = 0; il < nL; ++il) {
+                if (slots_l_[il] <= 0) continue;
+                const double over = (double) slots_l_[il] - t[il];
+                if (over > best_over) {
+                    best_over = over;
+                    best = il;
+                }
+            }
+            if (best < 0) break;
+            --slots_l_[best];
+            used -= esz_[best].total;
+        }
+        while (true) {
+            int best = -1;
+            double best_need = -1e18;
+            for (int il = 0; il < nL; ++il) {
+                if (slots_l_[il] < h.n_expert && used + esz_[il].total <= budget_bytes) {
+                    const double need = t[il] - (double) slots_l_[il];
+                    if (need > best_need) {
+                        best_need = need;
+                        best = il;
+                    }
+                }
+            }
+            if (best < 0) break;
+            ++slots_l_[best];
+            used += esz_[best].total;
+        }
+    };
     if (lend_) {
-        slots_ = (int) S_total;
-        S1_ = (int) (S_total - V);
-        lend_base_ = sycl::malloc_device<uint8_t>((size_t) V * per_slot, q_);
+        size_t lend_bytes = 0;
+        if (!use_uneven) {
+            slots_l_.assign(nL, (int) S_total);
+            S1_l_.assign(nL, (int) (S_total - V));
+            lend_bytes = (size_t) V * per_slot;
+        } else {
+            const int lo_s = std::min(S_base, std::max(16, (int) std::floor(S_base * 0.45)));
+            alloc_uneven((size_t) S_total * per_slot, lo_s);
+            S1_l_ = slots_l_;
+            auto get_min_s1 = [&]() {
+                int m = h.n_expert;
+                for (int v : S1_l_) m = std::min(m, v);
+                return m;
+            };
+            auto need_lb = [&](int ms1) -> size_t {
+                return (size_t) big_b_al + (need_bstage ? (size_t) bs_mult * (size_t) (h.n_expert - ms1) * max_expert_ : 0);
+            };
+            while (lend_bytes < need_lb(get_min_s1())) {
+                int best = -1;
+                for (int il = 0; il < nL; ++il) {
+                    if (S1_l_[il] <= 0) continue;
+                    if (best < 0 || S1_l_[il] > S1_l_[best] || (S1_l_[il] == S1_l_[best] && slots_l_[il] > slots_l_[best]))
+                        best = il;
+                }
+                if (best < 0) break;
+                --S1_l_[best];
+                lend_bytes += esz_[best].total;
+            }
+            if (lend_bytes < need_lb(get_min_s1()) || get_min_s1() < 16) {
+                slots_l_.assign(nL, (int) S_total);
+                S1_l_.assign(nL, (int) (S_total - V));
+                lend_bytes = (size_t) V * per_slot;
+            }
+        }
+        int lend_min_s1 = h.n_expert;
+        for (int v : S1_l_) lend_min_s1 = std::min(lend_min_s1, v);
+        lend_base_ = sycl::malloc_device<uint8_t>(lend_bytes, q_);
         if (!lend_base_) throw std::runtime_error("qwen4 engine: expert cache allocation failed");
         allocs_.push_back(lend_base_);
         bs_big_ = carve_scratch(lend_base_, big_tb);
         bstage_big_ = need_bstage ? lend_base_ + big_b_al : nullptr;
-        bstage_big_n_ = need_bstage ? (h.n_expert - S1_) : 0;
+        bstage_big_n_ = need_bstage ? (h.n_expert - lend_min_s1) : 0;
         bstage_n_ = 0;  // outside a lent prompt: no staging (short prompts read uncached experts from host memory or CPU)
     } else {
-        slots_ = getenv("Q4_CACHE_SLOTS") ? atoi(getenv("Q4_CACHE_SLOTS")) : (int) nolend;
-        slots_ = std::max(0, std::min(slots_, h.n_expert));
-        S1_ = slots_;
+        if (!use_uneven) {
+            slots_l_.assign(nL, S_base);
+        } else {
+            const int lo_s = std::min(S_base, std::max(16, (int) std::floor(S_base * 0.45)));
+            alloc_uneven((size_t) S_base * per_slot, lo_s);
+            if (need_bstage && !getenv("Q4_CACHE_SLOTS")) {
+                const size_t base_cb = (size_t) S_base * per_slot + (size_t) bs_mult * (size_t) (h.n_expert - S_base) * max_expert_;
+                for (int iter = 0; iter < 4; ++iter) {
+                    int cur_min = h.n_expert;
+                    for (int v : slots_l_) cur_min = std::min(cur_min, v);
+                    const size_t need_bs = (size_t) bs_mult * (size_t) (h.n_expert - cur_min) * max_expert_;
+                    size_t cur_cache = 0;
+                    for (int il = 0; il < nL; ++il) cur_cache += (size_t) slots_l_[il] * esz_[il].total;
+                    if (cur_cache + need_bs <= base_cb) break;
+                    if (base_cb <= need_bs) {
+                        slots_l_.assign(nL, S_base);
+                        break;
+                    }
+                    const size_t new_budget = base_cb - need_bs;
+                    const int new_lo = std::max(16, cur_min);
+                    if ((size_t) new_lo * per_slot > new_budget) {
+                        slots_l_.assign(nL, S_base);
+                        break;
+                    }
+                    alloc_uneven(new_budget, new_lo);
+                }
+            }
+        }
+        S1_l_ = slots_l_;
+        int nolend_min_s = h.n_expert;
+        for (int v : slots_l_) nolend_min_s = std::min(nolend_min_s, v);
         if (big_b) {
             uint8_t * bb = sycl::malloc_device<uint8_t>((size_t) big_b, q_);
             if (!bb) throw std::runtime_error("qwen4 engine: prompt scratch allocation failed");
@@ -2253,12 +2409,26 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
             bs_big_ = carve_scratch(bb, big_tb);
             set_scratch(bs_big_);  // permanent
         }
-        bstage_n_ = need_bstage ? (h.n_expert - slots_) : 0;
+        bstage_n_ = need_bstage ? (h.n_expert - nolend_min_s) : 0;
         if (bstage_n_) {
             bstage_ = sycl::malloc_device<uint8_t>((size_t) bs_mult * bstage_n_ * max_expert_, q_);
             if (!bstage_) throw std::runtime_error("qwen4 engine: staging allocation failed");
             allocs_.push_back(bstage_);
         }
+    }
+    min_slots_ = h.n_expert;
+    max_slots_ = 0;
+    total_slots_ = 0;
+    min_S1_ = h.n_expert;
+    size_t total_cache_bytes = 0;
+    int total_lent_slots = 0;
+    for (int il = 0; il < nL; ++il) {
+        min_slots_ = std::min(min_slots_, slots_l_[il]);
+        max_slots_ = std::max(max_slots_, slots_l_[il]);
+        total_slots_ += slots_l_[il];
+        min_S1_ = std::min(min_S1_, S1_l_[il]);
+        total_cache_bytes += (size_t) slots_l_[il] * esz_[il].total;
+        total_lent_slots += slots_l_[il] - S1_l_[il];
     }
     pf_idx_.assign(2, std::vector<int>(h.n_expert, -1));
     if (getenv("Q4_COPYTEST") && bstage_n_) {  // host -> VRAM throughput of the expert copies
@@ -2279,19 +2449,21 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
                          bstage_n_ * es.total / 1e6 / ms);
         }
     }
-    const int nL = h.n_layer + (h.has_mtp ? 1 : 0);  // the MTP block's experts are cached like a layer's
     cmap_.assign(nL, std::vector<int>(h.n_expert, -1));
-    slot_e_.assign(nL, std::vector<int>(slots_, -1));
+    slot_e_.resize(nL);
+    for (int il = 0; il < nL; ++il) slot_e_[il].assign(slots_l_[il], -1);
     cnt_.assign(nL, std::vector<double>(h.n_expert, 0.0));
     {
         size_t lofs = 0;
-        for (int il = 0; il < h.n_layer + (h.has_mtp ? 1 : 0); ++il) {
-            cache_.push_back(S1_ ? sycl::malloc_device<uint8_t>((size_t) S1_ * esz_[il].total, q_) : nullptr);
-            if (S1_ && !cache_.back()) throw std::runtime_error("qwen4 engine: expert cache allocation failed");
+        for (int il = 0; il < nL; ++il) {
+            const int s1 = S1_l_[il], sl_tot = slots_l_[il];
+            cache_.push_back(s1 ? sycl::malloc_device<uint8_t>((size_t) s1 * esz_[il].total, q_) : nullptr);
+            if (s1 && !cache_.back()) throw std::runtime_error("qwen4 engine: expert cache allocation failed");
             if (cache_.back()) allocs_.push_back(cache_.back());
-            cache2_.push_back(lend_ ? lend_base_ + lofs : nullptr);
-            lofs += (size_t) (slots_ - S1_) * esz_[il].total;
-            for (int sl = 0; sl < slots_; ++sl) load_slot(il, sl, sl);
+            const size_t lbytes = (size_t) (sl_tot - s1) * esz_[il].total;
+            cache2_.push_back(lend_ && lbytes > 0 ? lend_base_ + lofs : nullptr);
+            lofs += lbytes;
+            for (int sl = 0; sl < sl_tot; ++sl) load_slot(il, sl, sl);
         }
     }
     q_.wait();
@@ -2318,7 +2490,7 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
         }
     }
 #ifdef INK_MKL
-    if (getenv("Q4_DQTEST") && slots_ >= 64) {  // decode throughput: gate matrices of 64 cached experts of layer 0
+    if (getenv("Q4_DQTEST") && !S1_l_.empty() && S1_l_[0] >= 64) {  // decode throughput: gate matrices of 64 cached experts of layer 0
         const Layer & L0 = m.layers[0];
         sycl::half * out = sycl::malloc_device<sycl::half>((size_t) 512 * 2048, q_);
         Wt w = L0.gate_exps;
@@ -2364,7 +2536,7 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
     }
     if (m.host_pageable) {
         const int nld_chk = h.n_layer + (h.has_mtp && !getenv("Q4_MTP_HOSTCACHE") ? 1 : 0);
-        bool dc_chk = slots_ >= 16 && !getenv("Q4_HOSTCACHE");
+        bool dc_chk = min_slots_ >= 16 && !getenv("Q4_HOSTCACHE");
         for (int il = 0; il < nld_chk && dc_chk; ++il)
             if ((esz_[il].g | esz_[il].u | esz_[il].d) % 16) dc_chk = false;
         if (!dc_chk || !supports_cpu_moe(m, nld_chk)) {
@@ -2380,10 +2552,19 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
         host_desc = n_pin_l > 0 ? ", hybrid " + std::to_string(n_pin_l) + "/" + std::to_string(m_.layer_pageable.size()) + " pinned + pageable host experts"
                                 : ", pageable host experts";
     }
-    std::fprintf(stderr, "qwen4: hot-expert cache %d of %d experts per layer (%.2f GiB), prompt chunk %d%s%s\n", slots_, h.n_expert,
-                 (double) slots_ * per_slot / 1073741824.0, big_tb,
-                 lend_ ? (", " + std::to_string(slots_ - S1_) + " slots lent to long prompts").c_str() : "",
-                 host_desc.c_str());
+    if (min_slots_ == max_slots_) {
+        std::fprintf(stderr, "qwen4: hot-expert cache %d of %d experts per layer (%.2f GiB), prompt chunk %d%s%s\n", min_slots_, h.n_expert,
+                     (double) total_cache_bytes / 1073741824.0, big_tb,
+                     lend_ ? (", " + std::to_string(min_slots_ - min_S1_) + " slots lent to long prompts").c_str() : "",
+                     host_desc.c_str());
+    } else {
+        const int avg_s = (total_slots_ + nL / 2) / nL;
+        const int avg_lent = (total_lent_slots + nL / 2) / nL;
+        std::fprintf(stderr, "qwen4: hot-expert cache %d of %d experts per layer avg (uneven %d..%d, %.2f GiB), prompt chunk %d%s%s\n",
+                     avg_s, h.n_expert, min_slots_, max_slots_, (double) total_cache_bytes / 1073741824.0, big_tb,
+                     lend_ ? (", ~" + std::to_string(avg_lent) + " avg slots lent to long prompts").c_str() : "",
+                     host_desc.c_str());
+    }
 #ifdef INK_XE_HPG
     const char * arch_s = "Xe-HPG";
 #else
@@ -2467,7 +2648,7 @@ void Engine::lend_begin() {
     if (!lend_ || lent_) return;
     pull_cache();
     for (size_t il = 0; il < slot_e_.size(); ++il)
-        for (int sl = S1_; sl < slots_; ++sl) {
+        for (int sl = S1_l_[il]; sl < slots_l_[il]; ++sl) {
             const int e = slot_e_[il][sl];
             if (e >= 0) cmap_[il][e] = -1;
             slot_e_[il][sl] = -1;
@@ -2522,17 +2703,18 @@ void Engine::pull_cache() {
     if (!dcache_ || !dcache_dirty_) return;
     const Hp & h = m_.hp;
     const int nL = nld_, NE = h.n_expert;
-    std::vector<int32_t> cm((size_t) nL * NE), se((size_t) nL * std::max(slots_, 1));
+    const int stride = std::max(max_slots_, 1);
+    std::vector<int32_t> cm((size_t) nL * NE), se((size_t) nL * stride);
     std::vector<float> sc((size_t) nL * NE);
     q_.memcpy(cm.data(), cmap_dev_, cm.size() * sizeof(int32_t));
-    if (slots_) q_.memcpy(se.data(), slote_dev_, (size_t) nL * slots_ * sizeof(int32_t));
+    if (max_slots_) q_.memcpy(se.data(), slote_dev_, se.size() * sizeof(int32_t));
     q_.memcpy(sc.data(), score_dev_, sc.size() * sizeof(float)).wait();
     for (int il = 0; il < nL; ++il) {
         for (int e = 0; e < NE; ++e) {
             cmap_[il][e] = cm[(size_t) il * NE + e];
             cnt_[il][e] = sc[(size_t) il * NE + e];
         }
-        for (int sl = 0; sl < slots_; ++sl) slot_e_[il][sl] = se[(size_t) il * slots_ + sl];
+        for (int sl = 0; sl < slots_l_[il]; ++sl) slot_e_[il][sl] = se[(size_t) il * stride + sl];
     }
     dcache_dirty_ = false;
 }
@@ -2542,11 +2724,11 @@ void Engine::check_cache() {
     drain_fills();
     pull_cache();
     long bad = 0, n = 0;
-    for (int il = 0; il < nld_; ++il) {
+    for (int il = 0; il < (int) slot_e_.size(); ++il) {
         const Layer & L = m_.layers[il];
         const ExpertSizes & es = esz_[il];
         std::vector<uint8_t> v(es.g + es.u + es.d);
-        for (int sl = 0; sl < slots_; ++sl) {
+        for (int sl = 0; sl < slots_l_[il]; ++sl) {
             const int e = slot_e_[il][sl];
             if (e < 0) continue;
             q_.memcpy(v.data(), slot_ptr(il, sl), v.size()).wait();
@@ -2578,19 +2760,20 @@ void Engine::push_cache() {
     if (!dcache_) return;
     const Hp & h = m_.hp;
     const int nL = nld_, NE = h.n_expert;
-    std::vector<int32_t> se((size_t) nL * std::max(slots_, 1));
+    const int stride = std::max(max_slots_, 1);
+    std::vector<int32_t> se((size_t) nL * stride, -1);
     std::vector<float> sc((size_t) nL * NE);
     for (int il = 0; il < nL; ++il) {
         for (int e = 0; e < NE; ++e) sc[(size_t) il * NE + e] = (float) cnt_[il][e];
-        for (int sl = 0; sl < slots_; ++sl) se[(size_t) il * slots_ + sl] = slot_e_[il][sl];
+        for (int sl = 0; sl < slots_l_[il]; ++sl) se[(size_t) il * stride + sl] = slot_e_[il][sl];
     }
-    if (slots_) q_.memcpy(slote_dev_, se.data(), (size_t) nL * slots_ * sizeof(int32_t));
+    if (max_slots_) q_.memcpy(slote_dev_, se.data(), se.size() * sizeof(int32_t));
     q_.memcpy(score_dev_, sc.data(), sc.size() * sizeof(float)).wait();
 }
 
 void Engine::refresh_cache(bool trunk) {
     const Hp & h = m_.hp;
-    if (!slots_) return;
+    if (!max_slots_) return;
     if (dcache_ && !trunk && nld_ == h.n_layer + (h.has_mtp ? 1 : 0)) return;  // every layer device-managed
     pull_cache();
     int loads = 0;
@@ -2608,7 +2791,7 @@ void Engine::refresh_cache(bool trunk) {
         const uint8_t * sg, * su, * sd;
         uint32_t eg, eu, ed;
     };
-    const size_t max_jobs = cmap_.size() * (size_t) slots_;
+    const size_t max_jobs = (size_t) total_slots_;
     if (!m_.host_pageable && max_jobs > rjobs_cap_) {
         RefreshJob * p = sycl::malloc_host<RefreshJob>(max_jobs, q_);
         if (!p) throw std::runtime_error("qwen4: refresh job alloc failed");
@@ -2620,19 +2803,21 @@ void Engine::refresh_cache(bool trunk) {
     size_t njobs = 0;
     for (int il = 0; il < h.n_layer + (h.has_mtp ? 1 : 0); ++il) {
         if (dcache_ && !trunk && il < nld_) continue;  // the device manages these layers between prompts
+        const int sl_n = slots_l_[il];
+        if (sl_n <= 0) continue;
         std::vector<int> order(h.n_expert);
         for (int e = 0; e < h.n_expert; ++e) order[e] = e;
         const auto & c = cnt_[il];
-        std::partial_sort(order.begin(), order.begin() + slots_, order.end(), [&](int a, int b) { return c[a] > c[b]; });
+        std::partial_sort(order.begin(), order.begin() + sl_n, order.end(), [&](int a, int b) { return c[a] > c[b]; });
         std::vector<char> want(h.n_expert, 0);
-        for (int i = 0; i < slots_; ++i) want[order[i]] = 1;
+        for (int i = 0; i < sl_n; ++i) want[order[i]] = 1;
         std::vector<int> free_slots;
-        for (int sl = 0; sl < slots_; ++sl)
+        for (int sl = 0; sl < sl_n; ++sl)
             if (slot_e_[il][sl] < 0 || !want[slot_e_[il][sl]]) free_slots.push_back(sl);
         size_t f = 0;
         const Layer & L = m_.layers[il];
         const ExpertSizes & es = esz_[il];
-        for (int i = 0; i < slots_ && f < free_slots.size(); ++i)
+        for (int i = 0; i < sl_n && f < free_slots.size(); ++i)
             if (cmap_[il][order[i]] < 0) {
                 const int sl = free_slots[f++], e = order[i];
                 uint8_t * dst = slot_ptr(il, sl);
@@ -2660,7 +2845,7 @@ void Engine::refresh_cache(bool trunk) {
         if (dcache_ && il < nld_ && snorm > 0.0) {
             // Prompt routing accumulates huge raw counts (hundreds/thousands); rescale so the slot boundary stays
             // on the decode decay scale (~2.0) and gate_admit=1 admits decode experts immediately instead of stalling.
-            const double boundary = cnt_[il][order[slots_ - 1]];
+            const double boundary = cnt_[il][order[sl_n - 1]];
             const double peak = cnt_[il][order[0]];
             double scale = 1.0;
             if (boundary > snorm) scale = snorm / boundary;
@@ -2696,6 +2881,9 @@ Engine::~Engine() {
     if (cq_) cq_->wait();
     if (cq2_) cq2_->wait();
     if (fq_) fq_->wait();
+    if (getenv("Q4_CACHECHECK") && !slot_e_.empty()) {
+        try { check_cache(); } catch (...) {}
+    }
     for (void * p : allocs_) sycl::free(p, q_);
 }
 
@@ -3667,7 +3855,7 @@ void Engine::route_small(int il, int T, const float * x, float * out) {
         const uint8_t * const * hp = hptr_dev_ + (size_t) il * NE * 3;
         uint32_t * cnt = cnt_dev_ + (size_t) il * NE;
         const uint8_t * cbase = cache_[il], * cbase2 = lend_ ? cache2_[il] : nullptr;
-        const int s1 = S1_;
+        const int s1 = S1_l_[il];
         const ExpertSizes es = esz_[il];
         q_.parallel_for(sycl::range<1>((size_t) NP), [=](sycl::id<1> i) {
             const int e = ids[i];
@@ -8391,7 +8579,7 @@ void Engine::fused_alloc() {
     f_nrm_ = dev(FT * HD);
     f_logits_ = dev((size_t) FT * h.n_vocab);
     cq2_ = std::make_unique<sycl::queue>(make_queue_in(q_.get_context(), q_.get_device()));
-    dcache_ = slots_ >= 16 && !getenv("Q4_HOSTCACHE");  // a batch's misses beyond the free slots read host memory
+    dcache_ = min_slots_ >= 16 && !getenv("Q4_HOSTCACHE");  // a batch's misses beyond the free slots read host memory
     // the MTP block's experts device-managed too (its drafts then take the fused MoE): Q4_MTP_HOSTCACHE=1 keeps the host's
     nld_ = h.n_layer + (h.has_mtp && !getenv("Q4_MTP_HOSTCACHE") ? 1 : 0);
     if (dcache_) {
@@ -8399,7 +8587,7 @@ void Engine::fused_alloc() {
             if ((esz_[il].g | esz_[il].u | esz_[il].d) % 16) dcache_ = false;
     }
     if (dcache_) {
-        slote_dev_ = devi((size_t) nld_ * slots_);
+        slote_dev_ = devi((size_t) nld_ * std::max(max_slots_, 1));
         score_dev_ = dev((size_t) nld_ * h.n_expert);
         jobs_dev_ = devi(1 + 2 * FT * NUF);
         f_csrc_ = sycl::malloc_device<const uint8_t *>(3 * FT * NUF, q_);
@@ -8472,10 +8660,10 @@ void Engine::fill_layer(int il, int T) {
     const ExpertSizes & es = esz_[il];
     static const bool kprof = getenv("Q4_KPROF") && std::string(getenv("Q4_KPROF")) != "0";
     static const bool missprof = getenv("Q4_MISSPROF") && std::string(getenv("Q4_MISSPROF")) != "0";
-    DCache C{cmap_dev_ + (size_t) il * h.n_expert, slote_dev_ + (size_t) il * std::max(slots_, 1), score_dev_ + (size_t) il * h.n_expert,
-             hptr_dev_ + (size_t) il * h.n_expert * 3, cache_[il], es.g, es.u, es.d, es.total, slots_, 0.0f, jobs_dev_};
+    DCache C{cmap_dev_ + (size_t) il * h.n_expert, slote_dev_ + (size_t) il * std::max(max_slots_, 1), score_dev_ + (size_t) il * h.n_expert,
+             hptr_dev_ + (size_t) il * h.n_expert * 3, cache_[il], es.g, es.u, es.d, es.total, slots_l_[il], 0.0f, jobs_dev_};
     C.cache2 = lend_ ? cache2_[il] : nullptr;
-    C.S1 = S1_;
+    C.S1 = S1_l_[il];
     k_fill(q_, C, T, (kprof || missprof) ? (uint32_t *) f_miss_ : nullptr, 0, es.g + es.u + es.d);
 }
 
@@ -8740,10 +8928,10 @@ void Engine::fused_moe(int il, int T, int pos0, FGraph * rec, const std::functio
     float * xd = f_qd_, * xs = f_qs_;
     const ExpertSizes & es = esz_[il];
     static const float decay = getenv("Q4_DECAY") ? (float) atof(getenv("Q4_DECAY")) : 0.97f;
-    DCache C{cmap_dev_ + (size_t) il * h.n_expert, slote_dev_ + (size_t) il * std::max(slots_, 1), score_dev_ + (size_t) il * h.n_expert,
-             hptr_dev_ + (size_t) il * h.n_expert * 3, cache_[il], es.g, es.u, es.d, es.total, slots_, decay, jobs_dev_, f_csrc_};
+    DCache C{cmap_dev_ + (size_t) il * h.n_expert, slote_dev_ + (size_t) il * std::max(max_slots_, 1), score_dev_ + (size_t) il * h.n_expert,
+             hptr_dev_ + (size_t) il * h.n_expert * 3, cache_[il], es.g, es.u, es.d, es.total, slots_l_[il], decay, jobs_dev_, f_csrc_};
     C.cache2 = lend_ ? cache2_[il] : nullptr;
-    C.S1 = S1_;
+    C.S1 = S1_l_[il];
     static const int forcehit = getenv("Q4_DC_FORCEHIT") ? 1 : 0;
     C.forcehit = forcehit;
     static const int gate_admit = getenv("Q4_ADMIT_GATE") ? atoi(getenv("Q4_ADMIT_GATE")) : 0;
@@ -9144,16 +9332,16 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
             MK("moe router");
             const ExpertSizes & es = esz_[il];
             ExpPtrs E{cmap_dev_ + (size_t) il * h.n_expert, hptr_dev_ + (size_t) il * h.n_expert * 3, cnt_dev_ + (size_t) il * h.n_expert,
-                      cache_[il], es.g, es.u, es.total, getenv("Q4_FORCEHIT") ? slots_ : 0, (kprof || missprof) ? (uint32_t *) f_miss_ : nullptr};
+                      cache_[il], es.g, es.u, es.total, getenv("Q4_FORCEHIT") ? slots_l_[il] : 0, (kprof || missprof) ? (uint32_t *) f_miss_ : nullptr};
             E.cache2 = lend_ ? cache2_[il] : nullptr;
-            E.S1 = S1_;
+            E.S1 = S1_l_[il];
             const uint8_t ** pg = f_ptr_, ** pu = f_ptr_ + FT * NUF, ** pd = f_ptr_ + 2 * FT * NUF;
             if (dcache_) {
                 static const float decay = getenv("Q4_DECAY") ? (float) atof(getenv("Q4_DECAY")) : 0.97f;
-                DCache C{cmap_dev_ + (size_t) il * h.n_expert, slote_dev_ + (size_t) il * std::max(slots_, 1), score_dev_ + (size_t) il * h.n_expert,
-                         hptr_dev_ + (size_t) il * h.n_expert * 3, cache_[il], es.g, es.u, es.d, es.total, slots_, decay, jobs_dev_};
+                DCache C{cmap_dev_ + (size_t) il * h.n_expert, slote_dev_ + (size_t) il * std::max(max_slots_, 1), score_dev_ + (size_t) il * h.n_expert,
+                         hptr_dev_ + (size_t) il * h.n_expert * 3, cache_[il], es.g, es.u, es.d, es.total, slots_l_[il], decay, jobs_dev_};
                 C.cache2 = lend_ ? cache2_[il] : nullptr;
-                C.S1 = S1_;
+                C.S1 = S1_l_[il];
                 static const int gate_admit = getenv("Q4_ADMIT_GATE") ? atoi(getenv("Q4_ADMIT_GATE")) : 0;
                 C.gate_admit = gate_admit;
                 k_ftopk2(q_, T, f_lg_, f_ids_, f_wts_, pg, pu, pd, f_sg_, C);
@@ -9586,10 +9774,10 @@ void Engine::ftest() {
                 const int il = i % h.n_layer;
                 const Layer & L = m_.layers[il];
                 const ExpertSizes & es = esz_[il];
-                DCache C{cmap_dev_ + (size_t) il * h.n_expert, slote_dev_ + (size_t) il * std::max(slots_, 1), score_dev_ + (size_t) il * h.n_expert,
-                         hptr_dev_ + (size_t) il * h.n_expert * 3, cache_[il], es.g, es.u, es.d, es.total, slots_, 0.97f, jobs_dev_, f_csrc_};
+                DCache C{cmap_dev_ + (size_t) il * h.n_expert, slote_dev_ + (size_t) il * std::max(max_slots_, 1), score_dev_ + (size_t) il * h.n_expert,
+                         hptr_dev_ + (size_t) il * h.n_expert * 3, cache_[il], es.g, es.u, es.d, es.total, slots_l_[il], 0.97f, jobs_dev_, f_csrc_};
                 C.cache2 = lend_ ? cache2_[il] : nullptr;
-                C.S1 = S1_;
+                C.S1 = S1_l_[il];
                 const UOut U = getenv("Q4_FTEST_NOU") ? UOut{} : UOut{f_uw_, f_nu_};
                 uint32_t * ctr = (uint32_t *) f_ctr_;
                 if (TT == 1) k_router_topk<1>(q_, TT, f_mixed_, D, L.gate_inp, L.gate_inp_shexp, f_lg_, f_ids_, f_wts_, pg, pu, pd, f_sg_, C, ctr, U);
@@ -9613,9 +9801,9 @@ void Engine::ftest() {
         auto topk = [&](int il) {
             const ExpertSizes & es = esz_[il];
             ExpPtrs E{cmap_dev_ + (size_t) il * h.n_expert, hptr_dev_ + (size_t) il * h.n_expert * 3, cnt_dev_ + (size_t) il * h.n_expert,
-                      cache_[il], es.g, es.u, es.total, getenv("Q4_FTEST_SLOTS") ? atoi(getenv("Q4_FTEST_SLOTS")) : slots_};
+                      cache_[il], es.g, es.u, es.total, getenv("Q4_FTEST_SLOTS") ? std::min(atoi(getenv("Q4_FTEST_SLOTS")), slots_l_[il]) : slots_l_[il]};
             E.cache2 = lend_ ? cache2_[il] : nullptr;
-            E.S1 = S1_;
+            E.S1 = S1_l_[il];
             k_ftopk(q_, T, f_lg_, f_ids_, f_wts_, pg, pu, pd, f_sg_, E);
         };
         const Layer & L0 = m_.layers[0];

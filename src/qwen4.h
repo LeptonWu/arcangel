@@ -260,17 +260,19 @@ private:
     float * t0_ = nullptr, * t1_ = nullptr, * t2_ = nullptr, * t3_ = nullptr, * out_ = nullptr, * logits_ = nullptr;
     int32_t * ids_ = nullptr;
     float * wts_ = nullptr;
-    // hot-expert cache: per layer `slots_` experts in VRAM ([gate | up | down] each), the rest in pinned host memory
+    // hot-expert cache: per layer `slots_l_[il]` experts in VRAM ([gate | up | down] each), the rest in host memory
     struct ExpertSizes { size_t g = 0, u = 0, d = 0, total = 0; };
     std::vector<ExpertSizes> esz_;
     size_t max_expert_ = 0;
-    int slots_ = 0, since_refresh_ = 0;
-    std::vector<uint8_t *> cache_;  // per layer: slots [0, S1_) of the hot-expert cache
-    // Lending: slots [S1_, slots_) of every layer live in one region (cache2_[il] into it) that a long prompt borrows
-    // for its scratch and expert staging (they sit idle during decode); the slots are emptied first, refilled by the
-    // cache refresh / decode's admissions after the prompt. Without lending S1_ == slots_.
+    std::vector<int> slots_l_;   // per layer: total cache slots [0, n_expert]
+    std::vector<int> S1_l_;      // per layer: permanent slots [0, S1_l_[il]); [S1_l_[il], slots_l_[il]) lent to long prompts
+    int min_slots_ = 0, max_slots_ = 0, total_slots_ = 0, min_S1_ = 0;
+    int since_refresh_ = 0;
+    std::vector<uint8_t *> cache_;  // per layer: slots [0, S1_l_[il]) of the hot-expert cache
+    // Lending: slots [S1_l_[il], slots_l_[il]) of every layer live in one region (cache2_[il] into it) that a long
+    // prompt borrows for its scratch and expert staging (they sit idle during decode); the slots are emptied first,
+    // refilled by the cache refresh / decode's admissions after the prompt. Without lending S1_l_[il] == slots_l_[il].
     std::vector<uint8_t *> cache2_;
-    int S1_ = 0;
     bool lend_ = false, lent_ = false;
     uint8_t * lend_base_ = nullptr;
     uint8_t * bstage_big_ = nullptr;
@@ -290,7 +292,8 @@ private:
     void lend_begin();
     void lend_end();
     uint8_t * slot_ptr(int il, int sl) const {
-        return sl < S1_ ? cache_[il] + (size_t) sl * esz_[il].total : cache2_[il] + (size_t) (sl - S1_) * esz_[il].total;
+        const int s1 = S1_l_[il];
+        return sl < s1 ? cache_[il] + (size_t) sl * esz_[il].total : cache2_[il] + (size_t) (sl - s1) * esz_[il].total;
     }
     std::vector<std::vector<int>> cmap_, slot_e_;
     std::vector<std::vector<double>> cnt_;
