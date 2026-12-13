@@ -293,7 +293,7 @@ private:
     size_t scratch_bytes(int tb) const;
     BScratch carve_scratch(uint8_t * base, int tb) const;  // base: scratch_bytes(tb) of device memory
     void set_scratch(const BScratch & s);
-    void lend_begin();
+    void lend_begin(int tokens);
     void lend_end();
     uint8_t * slot_ptr(int il, int sl) const {
         const int s1 = S1_l_[il];

@@ -2717,20 +2717,31 @@ void Engine::set_scratch(const BScratch & s) {
     }
 }
 
-// a long prompt borrows the lendable slots: emptied (cache maps on the host and the device), then their region is the
-// big scratch and the staging areas until lend_end
-void Engine::lend_begin() {
+// Borrow only the prefix of the cache occupied by prompt scratch. With
+// staging, the staging area follows the full scratch and needs the whole loan.
+void Engine::lend_begin(int tokens) {
     if (!lend_ || lent_) return;
+    BScratch scratch = bs_big_;
+    const uint8_t * end = nullptr;
+#ifdef INK_XE_HPG
+    static const bool partial = !getenv("Q4_PARTIAL_LEND") || atoi(getenv("Q4_PARTIAL_LEND")) != 0;
+    if (partial && !m_.host_pageable && !bstage_big_ && tokens < bs_big_.tb) {
+        const int rows = std::min(bs_big_.tb, (tokens + 127) / 128 * 128);
+        scratch = carve_scratch(lend_base_, rows);
+        end = lend_base_ + scratch_bytes(rows);
+    }
+#endif
     pull_cache();
     for (size_t il = 0; il < slot_e_.size(); ++il)
         for (int sl = S1_l_[il]; sl < slots_l_[il]; ++sl) {
+            if (end && slot_ptr(il, sl) >= end) break;
             const int e = slot_e_[il][sl];
             if (e >= 0) cmap_[il][e] = -1;
             slot_e_[il][sl] = -1;
         }
     push_cache();
     q_.wait();
-    set_scratch(bs_big_);
+    set_scratch(scratch);
     bstage_ = bstage_big_;
     bstage_n_ = bstage_big_n_;
     lent_ = true;
@@ -3388,7 +3399,7 @@ const std::vector<float> & Engine::prefill(const std::vector<int32_t> & toks, in
     const bool use_prompt = lend_ && !all && !save_on_ && !last_T_ && no_stage &&
                             n > lend_thresh && n <= bs_prompt_.tb && n <= bs_big_.tb;
     if (use_prompt) set_scratch(bs_prompt_);
-    else if (n > lend_thresh) lend_begin();
+    else if (n > lend_thresh) lend_begin(n);
     const bool did_lend = lent_;
     struct LendGuard {  // the region goes back to the cache also when the prompt throws
         Engine * e;
