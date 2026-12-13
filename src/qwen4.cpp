@@ -4521,72 +4521,85 @@ void Engine::deltanet_b(int il, int T, const float * x, float * out) {
     // the delta rule over the T tokens: 4 work-groups per value head (32 columns/WG, 8 work-items/col x 16 rows each)
     float * st = ssm_[il], * o = b_xn_;
     const float scale = 1.0f / sycl::sqrt((float) S);
-    constexpr int TK = 16, NW = 4;  // tokens staged in local memory at a time
-    const int cols_wg = S / NW;
-    float * ssave = save_on_ ? ssm_save_[il] : nullptr;
-    q_.submit([&](sycl::handler & cgh) {
-        sycl::local_accessor<float, 1> sk(TK * S, cgh), sq(TK * S, cgh), sv(TK * cols_wg, cgh), sgb(TK * 2, cgh);
-        cgh.parallel_for(sycl::nd_range<1>((size_t) NV * NW * cols_wg * 8, (size_t) cols_wg * 8), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
-            const auto sg = it.get_sub_group();
-            const int gi = (int) it.get_group(0), hh = gi / NW, wb = gi % NW, c0 = wb * cols_wg, kh = hh % NK;
-            const int l = (int) it.get_local_id(0), jl = l / 8, j = c0 + jl, part = l % 8;
-            float * col = st + ((size_t) hh * S + j) * S + part * 16;
-            float s[16];
+    auto run = [&](auto flag) {
+        constexpr bool transposed = decltype(flag)::value;
+        constexpr int stride = transposed ? 8 : 1;
+        constexpr int TK = 16, NW = 4;  // tokens staged in local memory at a time
+        const int cols_wg = S / NW;
+        float * ssave = save_on_ ? ssm_save_[il] : nullptr;
+        q_.submit([&](sycl::handler & cgh) {
+            sycl::local_accessor<float, 1> sk(TK * S, cgh), sq(TK * S, cgh), sv(TK * cols_wg, cgh), sgb(TK * 2, cgh);
+            cgh.parallel_for(sycl::nd_range<1>((size_t) NV * NW * cols_wg * 8, (size_t) cols_wg * 8), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+                const auto sg = it.get_sub_group();
+                const int gi = (int) it.get_group(0), hh = gi / NW, wb = gi % NW, c0 = wb * cols_wg, kh = hh % NK;
+                const int l = (int) it.get_local_id(0), jl = l / 8, j = c0 + jl, part = l % 8;
+                float * col = st + ((size_t) hh * S + j) * S + part * 16;
+                float s[16];
 #pragma unroll
-            for (int i = 0; i < 16; ++i) s[i] = col[i];
-            for (int t0 = 0; t0 < T; t0 += TK) {
-                const int tn = sycl::min(TK, T - t0);
-                for (int i = l; i < tn * S; i += cols_wg * 8) {
-                    const int tt = i / S, d = i % S;
-                    const float * row = cv + (size_t) (t0 + tt) * CH;
-                    sk[i] = row[KD + (size_t) kh * S + d];
-                    sq[i] = row[(size_t) kh * S + d];
-                }
-                for (int i = l; i < tn * cols_wg; i += cols_wg * 8) {
-                    const int tt = i / cols_wg, d = i % cols_wg;
-                    sv[i] = cv[(size_t) (t0 + tt) * CH + 2 * KD + (size_t) hh * S + c0 + d];
-                }
-                if (l < tn) {
-                    sgb[2 * l] = sycl::exp(g[(size_t) (t0 + l) * NV + hh]);
-                    sgb[2 * l + 1] = beta[(size_t) (t0 + l) * NV + hh];
-                }
-                sycl::group_barrier(it.get_group());
-                for (int tt = 0; tt < tn; ++tt) {
-                    const float * kv_ = &sk[tt * S + part * 16];
-                    const float * qv = &sq[tt * S + part * 16];
-                    const float decay = sgb[2 * tt];
-                    float kv = 0.0f;
-#pragma unroll
-                    for (int i = 0; i < 16; ++i) {
-                        s[i] *= decay;
-                        kv += s[i] * kv_[i];
+                for (int i = 0; i < 16; ++i) s[i] = col[i];
+                for (int t0 = 0; t0 < T; t0 += TK) {
+                    const int tn = sycl::min(TK, T - t0);
+                    for (int i = l; i < tn * S; i += cols_wg * 8) {
+                        const int tt = i / S, d = i % S;
+                        const float * row = cv + (size_t) (t0 + tt) * CH;
+                        // Place the eight lanes of a column next to one another
+                        // for each of the 16 recurrent state components.
+                        const int idx = transposed ? tt * S + (d % 16) * 8 + d / 16 : i;
+                        sk[idx] = row[KD + (size_t) kh * S + d];
+                        sq[idx] = row[(size_t) kh * S + d];
                     }
-                    kv += sycl::permute_group_by_xor(sg, kv, 1);
-                    kv += sycl::permute_group_by_xor(sg, kv, 2);
-                    kv += sycl::permute_group_by_xor(sg, kv, 4);
-                    const float delta = (sv[tt * cols_wg + jl] - kv) * sgb[2 * tt + 1];
-                    float y = 0.0f;
-#pragma unroll
-                    for (int i = 0; i < 16; ++i) {
-                        s[i] += kv_[i] * delta;
-                        y += s[i] * qv[i];
+                    for (int i = l; i < tn * cols_wg; i += cols_wg * 8) {
+                        const int tt = i / cols_wg, d = i % cols_wg;
+                        sv[i] = cv[(size_t) (t0 + tt) * CH + 2 * KD + (size_t) hh * S + c0 + d];
                     }
-                    y += sycl::permute_group_by_xor(sg, y, 1);
-                    y += sycl::permute_group_by_xor(sg, y, 2);
-                    y += sycl::permute_group_by_xor(sg, y, 4);
-                    if (part == 0) o[(size_t) (t0 + tt) * VD + (size_t) hh * S + j] = y * scale;
-                    if (ssave && t0 + tt + 1 < T) {
-                        float * dst = ssave + (size_t) (t0 + tt) * NV * S * S + ((size_t) hh * S + j) * S + part * 16;
-#pragma unroll
-                        for (int i = 0; i < 16; ++i) dst[i] = s[i];
+                    if (l < tn) {
+                        sgb[2 * l] = sycl::exp(g[(size_t) (t0 + l) * NV + hh]);
+                        sgb[2 * l + 1] = beta[(size_t) (t0 + l) * NV + hh];
                     }
+                    sycl::group_barrier(it.get_group());
+                    for (int tt = 0; tt < tn; ++tt) {
+                        const float * kv_ = &sk[tt * S + (transposed ? part : part * 16)];
+                        const float * qv = &sq[tt * S + (transposed ? part : part * 16)];
+                        const float decay = sgb[2 * tt];
+                        float kv = 0.0f;
+#pragma unroll
+                        for (int i = 0; i < 16; ++i) {
+                            s[i] *= decay;
+                            kv += s[i] * kv_[i * stride];
+                        }
+                        kv += sycl::permute_group_by_xor(sg, kv, 1);
+                        kv += sycl::permute_group_by_xor(sg, kv, 2);
+                        kv += sycl::permute_group_by_xor(sg, kv, 4);
+                        const float delta = (sv[tt * cols_wg + jl] - kv) * sgb[2 * tt + 1];
+                        float y = 0.0f;
+#pragma unroll
+                        for (int i = 0; i < 16; ++i) {
+                            s[i] += kv_[i * stride] * delta;
+                            y += s[i] * qv[i * stride];
+                        }
+                        y += sycl::permute_group_by_xor(sg, y, 1);
+                        y += sycl::permute_group_by_xor(sg, y, 2);
+                        y += sycl::permute_group_by_xor(sg, y, 4);
+                        if (part == 0) o[(size_t) (t0 + tt) * VD + (size_t) hh * S + j] = y * scale;
+                        if (ssave && t0 + tt + 1 < T) {
+                            float * dst = ssave + (size_t) (t0 + tt) * NV * S * S + ((size_t) hh * S + j) * S + part * 16;
+#pragma unroll
+                            for (int i = 0; i < 16; ++i) dst[i] = s[i];
+                        }
+                    }
+                    sycl::group_barrier(it.get_group());
                 }
-                sycl::group_barrier(it.get_group());
-            }
 #pragma unroll
-            for (int i = 0; i < 16; ++i) col[i] = s[i];
+                for (int i = 0; i < 16; ++i) col[i] = s[i];
+            });
         });
-    });
+    };
+#ifdef INK_XE_HPG
+    static const bool transpose = !getenv("Q4_DN_TRANS") || atoi(getenv("Q4_DN_TRANS")) != 0;
+    if (transpose && S == 128 && T >= 256 && !m_.host_pageable) run(std::true_type{});
+    else
+#endif
+        run(std::false_type{});
     tm.tick(5);
     const float * nw = L.ssm_norm.f32();
     float * fo = b_b_;
