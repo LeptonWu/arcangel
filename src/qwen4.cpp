@@ -2857,7 +2857,7 @@ void Engine::push_cache() {
     q_.memcpy(score_dev_, sc.data(), sc.size() * sizeof(float)).wait();
 }
 
-void Engine::refresh_cache(bool trunk) {
+void Engine::refresh_cache(bool trunk, bool scores_only) {
     const Hp & h = m_.hp;
     if (!max_slots_) return;
     if (dcache_ && !trunk && nld_ == h.n_layer + (h.has_mtp ? 1 : 0)) return;  // every layer device-managed
@@ -2895,33 +2895,35 @@ void Engine::refresh_cache(bool trunk) {
         for (int e = 0; e < h.n_expert; ++e) order[e] = e;
         const auto & c = cnt_[il];
         std::partial_sort(order.begin(), order.begin() + sl_n, order.end(), [&](int a, int b) { return c[a] > c[b]; });
-        std::vector<char> want(h.n_expert, 0);
-        for (int i = 0; i < sl_n; ++i) want[order[i]] = 1;
-        std::vector<int> free_slots;
-        for (int sl = 0; sl < sl_n; ++sl)
-            if (slot_e_[il][sl] < 0 || !want[slot_e_[il][sl]]) free_slots.push_back(sl);
-        size_t f = 0;
-        const Layer & L = m_.layers[il];
-        const ExpertSizes & es = esz_[il];
-        for (int i = 0; i < sl_n && f < free_slots.size(); ++i)
-            if (cmap_[il][order[i]] < 0) {
-                const int sl = free_slots[f++], e = order[i];
-                uint8_t * dst = slot_ptr(il, sl);
-                const uint8_t * sg = L.gate_exps.p + (size_t) e * es.g;
-                const uint8_t * su = L.up_exps.p + (size_t) e * es.u;
-                const uint8_t * sd = L.down_exps.p + (size_t) e * es.d;
-                if (!m_.host_pageable && ((es.g | es.u | es.d) & 15) == 0 &&
-                    ((((uintptr_t) dst | (uintptr_t) sg | (uintptr_t) su | (uintptr_t) sd) & 15) == 0) &&
-                    es.g + es.u + es.d <= UINT32_MAX) {
-                    rjobs[njobs++] = {dst, sg, su, sd, (uint32_t) es.g, (uint32_t) es.u, (uint32_t) es.d};
-                    if (slot_e_[il][sl] >= 0) cmap_[il][slot_e_[il][sl]] = -1;
-                    slot_e_[il][sl] = e;
-                    cmap_[il][e] = sl;
-                } else {
-                    load_slot(il, sl, e);
+        if (!scores_only || il >= nld_) {
+            std::vector<char> want(h.n_expert, 0);
+            for (int i = 0; i < sl_n; ++i) want[order[i]] = 1;
+            std::vector<int> free_slots;
+            for (int sl = 0; sl < sl_n; ++sl)
+                if (slot_e_[il][sl] < 0 || !want[slot_e_[il][sl]]) free_slots.push_back(sl);
+            size_t f = 0;
+            const Layer & L = m_.layers[il];
+            const ExpertSizes & es = esz_[il];
+            for (int i = 0; i < sl_n && f < free_slots.size(); ++i)
+                if (cmap_[il][order[i]] < 0) {
+                    const int sl = free_slots[f++], e = order[i];
+                    uint8_t * dst = slot_ptr(il, sl);
+                    const uint8_t * sg = L.gate_exps.p + (size_t) e * es.g;
+                    const uint8_t * su = L.up_exps.p + (size_t) e * es.u;
+                    const uint8_t * sd = L.down_exps.p + (size_t) e * es.d;
+                    if (!m_.host_pageable && ((es.g | es.u | es.d) & 15) == 0 &&
+                        ((((uintptr_t) dst | (uintptr_t) sg | (uintptr_t) su | (uintptr_t) sd) & 15) == 0) &&
+                        es.g + es.u + es.d <= UINT32_MAX) {
+                        rjobs[njobs++] = {dst, sg, su, sd, (uint32_t) es.g, (uint32_t) es.u, (uint32_t) es.d};
+                        if (slot_e_[il][sl] >= 0) cmap_[il][slot_e_[il][sl]] = -1;
+                        slot_e_[il][sl] = e;
+                        cmap_[il][e] = sl;
+                    } else {
+                        load_slot(il, sl, e);
+                    }
+                    ++loads;
                 }
-                ++loads;
-            }
+        }
         if (!dcache_ || il >= nld_) for (double & v : cnt_[il]) v *= 0.8;
 #ifdef INK_XE_HPG
         static const double snorm = getenv("Q4_SCORE_NORM") ? atof(getenv("Q4_SCORE_NORM")) : 1.0;
@@ -3447,9 +3449,11 @@ const std::vector<float> & Engine::prefill(const std::vector<int32_t> & toks, in
         // short prompt (a follow-up turn) leaves the trunk layers to decode's admissions
         static const int rmin = getenv("Q4_REFRESH_MIN") ? atoi(getenv("Q4_REFRESH_MIN")) : 1024;
 #ifdef INK_XE_HPG
-        // Zero-copy prompts benefit from a refresh. Pageable models avoid the
-        // much higher cost of synchronous host copies and admit misses in decode.
-        refresh_cache(!dcache_ || n >= rmin || did_lend || (use_prompt && !m_.host_pageable));
+        // For a warm medium prompt the GPU can retain its current slots
+        // while the host updates routing counts for subsequent admissions.
+        static const bool keep = !getenv("Q4_KEEP_MEDIUM") || atoi(getenv("Q4_KEEP_MEDIUM")) != 0;
+        const bool scores_only = keep && use_prompt && !m_.host_pageable && dcache_ && n < rmin;
+        refresh_cache(!dcache_ || n >= rmin || did_lend || (use_prompt && !m_.host_pageable), scores_only);
 #else
         refresh_cache(!dcache_ || n >= rmin);
 #endif
