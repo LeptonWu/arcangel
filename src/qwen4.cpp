@@ -6252,6 +6252,55 @@ void k_fmv4(sycl::queue & q, const FSegs S, int cols, int T, const int8_t * xq, 
     });
 }
 
+#ifdef INK_XE_HPG
+// The Q2 target head has 2048 columns and a single contiguous Q6_KP
+// segment. Keep the same per-lane accumulation and subgroup reduction.
+template<int NT, int NR>
+void q6_head(sycl::queue & q, FSeg g, const int8_t * xq, const float * xd) {
+    constexpr int rows = WG / SG * NR;
+    const size_t groups = (g.rows + rows - 1) / rows;
+    q.parallel_for(sycl::nd_range<1>(groups * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+        const auto sg = it.get_sub_group();
+        const int r = (int) it.get_group(0) * rows + (int) sg.get_group_id()[0] * NR;
+        if (r >= g.rows) return;
+        const int lane = (int) sg.get_local_id()[0];
+        float acc[NR][NT] = {};
+#pragma unroll 1
+        for (int ib = lane; ib < 64; ib += SG) {
+#pragma unroll
+            for (int j = 0; j < NR; ++j) {
+                const RowRef rr{g.p + (r + j) * 1024, g.a + (r + j) * 512, g.a2 + (r + j) * 144};
+                const BlkW b = load_blk<Q6_KP>(rr, ib, Cb{nullptr, nullptr});
+#pragma unroll
+                for (int t = 0; t < NT; ++t) {
+                    const sycl::int4 * x = (const sycl::int4 *) (xq + t * 2048 + ib * 32);
+                    const sycl::int4 a = x[0], c = x[1];
+                    int32_t lo = 0, hi = 0;
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        lo = dp4a(b.w[k], a[k], lo);
+                        hi = dp4a(b.w[k+4], c[k], hi);
+                    }
+                    acc[j][t] += xd[t * 64 + ib] * (b.s0 * (float) lo + b.s1 * (float) hi);
+                }
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < NR; ++j)
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                const float v = sycl::reduce_over_group(sg, acc[j][t], sycl::plus<float>());
+                if (lane == 0) g.y[t * g.ldy + r + j] = v;
+            }
+    });
+}
+
+bool compact_head(const FSeg & g) {
+    static const bool enabled = !getenv("Q4_COMPACT_HEAD") || atoi(getenv("Q4_COMPACT_HEAD")) != 0;
+    return enabled && !getenv("Q4_FMV") && g.rows % 4 == 0 && g.rb == 1024 && g.arb == 512 && g.arb2 == 144;
+}
+#endif
+
 template <uint32_t F, int NR, int KS> void fmv_t(sycl::queue & q, const FSegs & S, int cols, int T, const int8_t * xq, const float * xd, const float * xs) {
     if (T == 1) k_fmv4<F, 1, NR, KS>(q, S, cols, T, xq, xd, xs);
     else if (T == 2) k_fmv4<F, 2, NR, KS>(q, S, cols, T, xq, xd, xs);
@@ -7578,6 +7627,7 @@ struct DCache {
     int nadm = 1 << 20;  // CPU mode: the most misses a pass admits (read over PCIe by the GPU, cached); the rest the CPU computes
     int seq = 0;  // written to cpuj[CPUJ_INTS] (system scope) once the list and activations are in host memory
     int forcehit = 0;                 // timing experiments only (Q4_DC_FORCEHIT, wrong output): expert m read from slot m % S
+    bool planar_input = false;
     bool fast_route = false;
     int gate_admit = 0;               // only admit a missed expert when its decayed score beats the victim slot
     uint8_t * const * loans = nullptr;
@@ -7960,7 +8010,7 @@ inline void topk_body(const sycl::nd_item<1> & it, int T, const float * lg, bool
 
 // router (256 expert rows F32 + the shared expert's gate row, KS sub-groups a row) and, in the last work-group to
 // finish, the top-k / cache selection of topk_body
-template <int NT, int KS = 4>
+template <int NT, int KS = 4, bool planar = false>
 sycl::event k_router_topk(sycl::queue & q, int T, const float * x, int ldx, const Wt & gi, const Wt & gsh, float * lg, int32_t * ids, float * wts,
                    const uint8_t ** pg, const uint8_t ** pu, const uint8_t ** pd, float * sgate, const DCache C, uint32_t * counter,
                    const UOut U = UOut{}) {
@@ -7977,15 +8027,21 @@ sycl::event k_router_topk(sycl::queue & q, int T, const float * x, int ldx, cons
         sycl::local_accessor<int, 1> cm(NE, cgh), se(NE, cgh), used(NE, cgh), prot(NE, cgh), sid(FT * NUF, cgh), nj(1, cgh), last(1, cgh);
         sycl::local_accessor<float, 1> wsel(FT * NUF, cgh);
         sycl::local_accessor<int, 1> upos(NE, cgh), ul(FT * NUF, cgh), ml(FT * NUF, cgh);
-        sycl::local_accessor<sycl::float4, 1> xs4(NT * 2048 / 4, cgh);  // the tokens' input, read once a work-group
+        sycl::local_accessor<sycl::float4, 1> xs4(planar ? 1 : NT * 2048 / 4, cgh);  // the tokens' input, read once a work-group
+        sycl::local_accessor<float, 1> planes(planar ? NT * 2048 : 1, cgh);
         cgh.parallel_for(sycl::nd_range<1>((size_t) GROUPS * 256, 256), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
             const auto sg = it.get_sub_group();
             const int sgid = (int) sg.get_group_id()[0], rl = sgid / KS, ks = sgid % KS, lane = (int) sg.get_local_id()[0];
             const int r = (int) it.get_group(0) * RPG + rl;
             const bool slx = cols == 2048;
             if (slx) {
-                for (int i = (int) it.get_local_id(0); i < T * 512; i += 256)
-                    xs4[i] = *(const sycl::float4 *) (x + (size_t) (i / 512) * ldx + (i % 512) * 4);
+                for (int i = (int) it.get_local_id(0); i < T * 512; i += 256) {
+                    const auto v = *(const sycl::float4 *) (x + (size_t) (i / 512) * ldx + (i % 512) * 4);
+                    // Adjacent lanes read adjacent floats within each component.
+                    if constexpr (planar) {
+                        for (int k = 0; k < 4; ++k) planes[i + k * NT * 512] = v[k];
+                    } else xs4[i] = v;
+                }
                 sycl::group_barrier(it.get_group());
             }
             float acc[NT] = {};
@@ -7996,7 +8052,10 @@ sycl::event k_router_topk(sycl::queue & q, int T, const float * x, int ldx, cons
 #pragma unroll
                     for (int t = 0; t < NT; ++t)
                         if (NT == 1 || t < T) {
-                            const sycl::float4 xv = slx ? xs4[t * 512 + c / 4] : *(const sycl::float4 *) (x + (size_t) t * ldx + c);
+                            sycl::float4 xv;
+                            if (slx && planar) {
+                                for (int k = 0; k < 4; ++k) xv[k] = planes[t * 512 + c / 4 + k * NT * 512];
+                            } else xv = slx ? xs4[t * 512 + c / 4] : *(const sycl::float4 *) (x + (size_t) t * ldx + c);
                             acc[t] += w[0] * xv[0] + w[1] * xv[1] + w[2] * xv[2] + w[3] * xv[3];
                         }
                 }
@@ -8042,15 +8101,15 @@ sycl::event k_router_topk(sycl::queue & q, int T, const float * x, int ldx, cons
     });
 }
 
-template <int KS>
+template <int KS, bool planar = false>
 sycl::event router_topk_ks(sycl::queue & q, int T, const float * x, int ldx, const Wt & gi, const Wt & gsh, float * lg, int32_t * ids,
                            float * wts, const uint8_t ** pg, const uint8_t ** pu, const uint8_t ** pd, float * sgate, const DCache & C,
                            uint32_t * counter, const UOut & U) {
-    if (T == 1) return k_router_topk<1, KS>(q, T, x, ldx, gi, gsh, lg, ids, wts, pg, pu, pd, sgate, C, counter, U);
-    if (T == 2) return k_router_topk<2, KS>(q, T, x, ldx, gi, gsh, lg, ids, wts, pg, pu, pd, sgate, C, counter, U);
-    if (T == 3 && q4_use_nt3()) return k_router_topk<3, KS>(q, T, x, ldx, gi, gsh, lg, ids, wts, pg, pu, pd, sgate, C, counter, U);
-    if (T <= 4) return k_router_topk<4, KS>(q, T, x, ldx, gi, gsh, lg, ids, wts, pg, pu, pd, sgate, C, counter, U);
-    return k_router_topk<FT, KS>(q, T, x, ldx, gi, gsh, lg, ids, wts, pg, pu, pd, sgate, C, counter, U);
+    if (T == 1) return k_router_topk<1, KS, planar>(q, T, x, ldx, gi, gsh, lg, ids, wts, pg, pu, pd, sgate, C, counter, U);
+    if (T == 2) return k_router_topk<2, KS, planar>(q, T, x, ldx, gi, gsh, lg, ids, wts, pg, pu, pd, sgate, C, counter, U);
+    if (T == 3 && q4_use_nt3()) return k_router_topk<3, KS, planar>(q, T, x, ldx, gi, gsh, lg, ids, wts, pg, pu, pd, sgate, C, counter, U);
+    if (T <= 4) return k_router_topk<4, KS, planar>(q, T, x, ldx, gi, gsh, lg, ids, wts, pg, pu, pd, sgate, C, counter, U);
+    return k_router_topk<FT, KS, planar>(q, T, x, ldx, gi, gsh, lg, ids, wts, pg, pu, pd, sgate, C, counter, U);
 }
 
 sycl::event router_topk(sycl::queue & q, int T, const float * x, int ldx, const Wt & gi, const Wt & gsh, float * lg, int32_t * ids, float * wts,
@@ -8060,6 +8119,9 @@ sycl::event router_topk(sycl::queue & q, int T, const float * x, int ldx, const 
     static const int rks = getenv("Q4_RKS") ? atoi(getenv("Q4_RKS")) : 2;  // Alchemist: 33 WGs fits 24 Xe-cores with half SLM/atomic traffic
 #else
     static const int rks = getenv("Q4_RKS") ? atoi(getenv("Q4_RKS")) : 4;
+#endif
+#ifdef INK_XE_HPG
+    if (rks == 2 && C.planar_input) return router_topk_ks<2, true>(q, T, x, ldx, gi, gsh, lg, ids, wts, pg, pu, pd, sgate, C, counter, U);
 #endif
     if (rks == 2) return router_topk_ks<2>(q, T, x, ldx, gi, gsh, lg, ids, wts, pg, pu, pd, sgate, C, counter, U);
     return router_topk_ks<4>(q, T, x, ldx, gi, gsh, lg, ids, wts, pg, pu, pd, sgate, C, counter, U);
@@ -9420,6 +9482,10 @@ void Engine::fused_moe(int il, int T, int pos0, FGraph * rec, const std::functio
     static const bool fast_route = getenv("Q4_FAST_ROUTE") && atoi(getenv("Q4_FAST_ROUTE")) != 0;
 #endif
     C.fast_route = fast_route;
+#ifdef INK_XE_HPG
+    static const bool planar = !getenv("Q4_ROUTER_PLANAR") || atoi(getenv("Q4_ROUTER_PLANAR")) != 0;
+    C.planar_input = planar && !cpu_ && !m_.host_pageable;
+#endif
     static const int gate_admit = getenv("Q4_ADMIT_GATE") ? atoi(getenv("Q4_ADMIT_GATE")) : 0;
     C.gate_admit = gate_admit;
     if ((kprof && !rec) || missprof) C.stat = (uint32_t *) f_miss_;
@@ -9939,7 +10005,13 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
 #ifdef INK_XE_HPG
             // Four rows per subgroup only pay off on the two-token Q2 check.
             static const bool wide = !getenv("Q4_HEAD_PAIR") || atoi(getenv("Q4_HEAD_PAIR")) != 0;
-            if (wide && !m_.host_pageable && T == 2 && m_.output.ktype == Q6_KP && V % 4 == 0 && !getenv("Q4_FMV"))
+            if (wide && !m_.host_pageable && !cpu_ && m_.output.ktype == Q6_KP && compact_head(so.s[0]) && T <= 4) {
+                const FSeg & g = so.s[0];
+                if (T == 1) q6_head<1, 1>(q_, g, xq, xd);
+                if (T == 2) q6_head<2, 4>(q_, g, xq, xd);
+                if (T == 3) q6_head<3, 2>(q_, g, xq, xd);
+                if (T == 4) q6_head<4, 1>(q_, g, xq, xd);
+            } else if (wide && !m_.host_pageable && T == 2 && m_.output.ktype == Q6_KP && V % 4 == 0 && !getenv("Q4_FMV"))
                 k_fmv4<Q6_KP, 2, 4, 1>(q_, so, D, T, xq, xd, xs);
             else
 #endif
@@ -10186,7 +10258,12 @@ bool Engine::mtp_fused_run(int R, int pos0, const int32_t * toks, const float * 
             } else {
                 sh.add(m_.output, f_logits_, V);
             }
-            fmv(q_, m_.output.ktype, sh, D, 1, f_q_, f_qd_, f_qs_);
+#ifdef INK_XE_HPG
+            if (!m_.host_pageable && !cpu_ && m_.output.ktype == Q6_KP && compact_head(sh.s[0])) {
+                for (int i = 0; i < sh.n; ++i) q6_head<1, 1>(q_, sh.s[i], f_q_, f_qd_);
+            } else
+#endif
+                fmv(q_, m_.output.ktype, sh, D, 1, f_q_, f_qd_, f_qs_);
             k_argmax(q_, 1, f_logits_, nv, m_am_, use_sub ? dv : 0, use_sub ? sp0 : 0);
         }
     };
