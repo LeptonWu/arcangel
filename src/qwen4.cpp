@@ -6613,11 +6613,12 @@ void k_hcupmix(sycl::queue & q, int T, const float * lo, int lo_stride, const Wt
     });
 }
 
-// the same with a work-group of 1024 per 32 elements: a sub-group per 2 of the 128 rows (stream c = 2 (sg % 2) + 0/1
-// of element sg / 2), silu(lo) held in registers, compile-time token count
-template <int NT>
+// One work-group per 32 elements. Each subgroup processes one or two
+// pairs of streams and writes the same partial sums in either layout.
+template <int NT, bool compact>
 void k_hcupmix2(sycl::queue & q, int T, const float * lo, int lo_stride, const Wt & up, const float * xn, float * mixed, int8_t * mq,
                 float * md, float * ms) {
+    constexpr int WG = compact ? 512 : 1024;
     constexpr int D = 2048, HD = 8192, RK = 256;
     const int8_t * wp = (const int8_t *) up.p;
     const uint8_t * wa = up.aux;
@@ -6625,74 +6626,78 @@ void k_hcupmix2(sycl::queue & q, int T, const float * lo, int lo_stride, const W
     if (up.ktype != q::Q8_0R || up.ne[0] != RK) throw std::runtime_error("qwen4 fused: hc up format");
     q.submit([&](sycl::handler & cgh) {
         sycl::local_accessor<float, 1> sx(NT * RK, cgh), part(NT * 128, cgh);
-        cgh.parallel_for(sycl::nd_range<1>((size_t) (D / 32) * 1024, 1024), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+        cgh.parallel_for(sycl::nd_range<1>((size_t) (D / 32) * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
             const auto sg = it.get_sub_group();
             const int g = (int) it.get_group(0), l = (int) it.get_local_id(0), lane = (int) sg.get_local_id()[0];
             const int sgid = (int) sg.get_group_id()[0];
-            for (int i = l; i < T * RK; i += 1024) {
+            for (int i = l; i < T * RK; i += WG) {
                 const float v = lo[(size_t) (i / RK) * lo_stride + i % RK];
-                sx[i] = v / (1.0f + sycl::exp(-v));
+                // Store each 16x16 tile in lane order for the inner products.
+                const int slot = compact ? (i / RK) * RK + (i % 16) * 16 + (i % RK) / 16 : i;
+                sx[slot] = v / (1.0f + sycl::exp(-v));
             }
-            const int il = sgid / 2, i = g * 32 + il;
-            // issue the weight loads before the barrier
-            sycl::vec<int8_t, 16> wv[2];
-            float sc[2];
+            for (int z = sgid; z < 64; z += WG / 16) {
+                const int il = z / 2, i = g * 32 + il;
+                // issue the weight loads before the barrier
+                sycl::vec<int8_t, 16> wv[2];
+                float sc[2];
 #pragma unroll
-            for (int e = 0; e < 2; ++e) {
-                const int row = (2 * (sgid % 2) + e) * D + i;
-                wv[e] = *(const sycl::vec<int8_t, 16> *) (wp + (size_t) row * RK + lane * 16);
-                sc[e] = h2f_bits(*(const uint16_t *) (wa + (size_t) row * arb + 2 * (lane / 2)));
-            }
-            sycl::group_barrier(it.get_group());
-            float pm[NT] = {};
+                for (int e = 0; e < 2; ++e) {
+                    const int row = (2 * (z % 2) + e) * D + i;
+                    wv[e] = *(const sycl::vec<int8_t, 16> *) (wp + (size_t) row * RK + lane * 16);
+                    sc[e] = h2f_bits(*(const uint16_t *) (wa + (size_t) row * arb + 2 * (lane / 2)));
+                }
+                if (z < WG / 16) sycl::group_barrier(it.get_group());
+                float pm[NT] = {};
 #if defined(INK_XE_HPG)
-            if constexpr (NT > 1) {
-                // Alchemist (128 GRF/EU): keep only 1 token's 16 floats live at a time instead of NT*16 (avoids 172-reg spill)
+                if constexpr (NT > 1) {
+                    // Alchemist (128 GRF/EU): keep only 1 token's 16 floats live at a time instead of NT*16 (avoids 172-reg spill)
 #pragma unroll
-                for (int t = 0; t < NT; ++t) {
-                    if (t < T) {
-                        float xv[16];
+                    for (int t = 0; t < NT; ++t) {
+                        if (t < T) {
+                            float xv[16];
 #pragma unroll
-                        for (int k = 0; k < 16; ++k) xv[k] = sx[t * RK + lane * 16 + k];
+                            for (int k = 0; k < 16; ++k) xv[k] = sx[t * RK + (compact ? k * 16 + lane : lane * 16 + k)];
 #pragma unroll
-                        for (int e = 0; e < 2; ++e) {
-                            const int c = 2 * (sgid % 2) + e;
-                            float dt = 0.0f;
+                            for (int e = 0; e < 2; ++e) {
+                                const int c = 2 * (z % 2) + e;
+                                float dt = 0.0f;
 #pragma unroll
-                            for (int k = 0; k < 16; ++k) dt += (float) wv[e][k] * xv[k];
-                            const float gt = sycl::reduce_over_group(sg, dt * sc[e], sycl::plus<float>());
-                            pm[t] += xn[(size_t) t * HD + c * D + i] / (1.0f + sycl::exp(-gt));
+                                for (int k = 0; k < 16; ++k) dt += (float) wv[e][k] * xv[k];
+                                const float gt = sycl::reduce_over_group(sg, dt * sc[e], sycl::plus<float>());
+                                pm[t] += xn[(size_t) t * HD + c * D + i] / (1.0f + sycl::exp(-gt));
+                            }
+                        }
+                    }
+                } else
+#endif
+                {
+                    float xv[NT][16];
+#pragma unroll
+                    for (int t = 0; t < NT; ++t)
+#pragma unroll
+                        for (int k = 0; k < 16; ++k) xv[t][k] = sx[t * RK + (compact ? k * 16 + lane : lane * 16 + k)];
+#pragma unroll
+                    for (int e = 0; e < 2; ++e) {
+                        const int c = 2 * (z % 2) + e;
+                        float dt[NT] = {};
+#pragma unroll
+                        for (int k = 0; k < 16; ++k) {
+                            const float wk = (float) wv[e][k];
+#pragma unroll
+                            for (int t = 0; t < NT; ++t) dt[t] += wk * xv[t][k];
+                        }
+#pragma unroll
+                        for (int t = 0; t < NT; ++t) {
+                            const float gt = sycl::reduce_over_group(sg, dt[t] * sc[e], sycl::plus<float>());
+                            if (NT == 1 || t < T) pm[t] += xn[(size_t) t * HD + c * D + i] / (1.0f + sycl::exp(-gt));
                         }
                     }
                 }
-            } else
-#endif
-            {
-                float xv[NT][16];
+                if (lane == 0)
 #pragma unroll
-                for (int t = 0; t < NT; ++t)
-#pragma unroll
-                    for (int k = 0; k < 16; ++k) xv[t][k] = sx[t * RK + lane * 16 + k];
-#pragma unroll
-                for (int e = 0; e < 2; ++e) {
-                    const int c = 2 * (sgid % 2) + e;
-                    float dt[NT] = {};
-#pragma unroll
-                    for (int k = 0; k < 16; ++k) {
-                        const float wk = (float) wv[e][k];
-#pragma unroll
-                        for (int t = 0; t < NT; ++t) dt[t] += wk * xv[t][k];
-                    }
-#pragma unroll
-                    for (int t = 0; t < NT; ++t) {
-                        const float gt = sycl::reduce_over_group(sg, dt[t] * sc[e], sycl::plus<float>());
-                        if (NT == 1 || t < T) pm[t] += xn[(size_t) t * HD + c * D + i] / (1.0f + sycl::exp(-gt));
-                    }
-                }
+                    for (int t = 0; t < NT; ++t) part[t * 128 + z] = pm[t];
             }
-            if (lane == 0)
-#pragma unroll
-                for (int t = 0; t < NT; ++t) part[t * 128 + sgid] = pm[t];
             sycl::group_barrier(it.get_group());
             if (sgid < T) {  // sub-group t quantizes token t's 32 values (2 a lane)
                 const int t = sgid;
@@ -6716,14 +6721,22 @@ void k_hcupmix2(sycl::queue & q, int T, const float * lo, int lo_stride, const W
 }
 
 void hcupmix(sycl::queue & q, int T, const float * lo, int lo_stride, const Wt & up, const float * xn, float * mixed, int8_t * mq, float * md,
-             float * ms) {
+             float * ms, bool pinned) {
     static const bool old = getenv("Q4_OLD_UPMIX") != nullptr;
     if (old) return k_hcupmix(q, T, lo, lo_stride, up, xn, mixed, mq, md, ms);
-    if (T == 1) k_hcupmix2<1>(q, T, lo, lo_stride, up, xn, mixed, mq, md, ms);
-    else if (T == 2) k_hcupmix2<2>(q, T, lo, lo_stride, up, xn, mixed, mq, md, ms);
-    else if (T == 3 && q4_use_nt3()) k_hcupmix2<3>(q, T, lo, lo_stride, up, xn, mixed, mq, md, ms);
-    else if (T <= 4) k_hcupmix2<4>(q, T, lo, lo_stride, up, xn, mixed, mq, md, ms);
-    else k_hcupmix2<FT>(q, T, lo, lo_stride, up, xn, mixed, mq, md, ms);
+    auto run = [&](auto flag) {
+        if (T == 1) k_hcupmix2<1, decltype(flag)::value>(q, T, lo, lo_stride, up, xn, mixed, mq, md, ms);
+        else if (T == 2) k_hcupmix2<2, decltype(flag)::value>(q, T, lo, lo_stride, up, xn, mixed, mq, md, ms);
+        else if (T == 3 && q4_use_nt3()) k_hcupmix2<3, decltype(flag)::value>(q, T, lo, lo_stride, up, xn, mixed, mq, md, ms);
+        else if (T <= 4) k_hcupmix2<4, decltype(flag)::value>(q, T, lo, lo_stride, up, xn, mixed, mq, md, ms);
+        else k_hcupmix2<FT, decltype(flag)::value>(q, T, lo, lo_stride, up, xn, mixed, mq, md, ms);
+    };
+#ifdef INK_XE_HPG
+    static const bool compact = !getenv("Q4_COMPACT_UP") || atoi(getenv("Q4_COMPACT_UP")) != 0;
+    if (compact && pinned) run(std::true_type{});
+    else
+#endif
+        run(std::false_type{});
 }
 
 }  // namespace
@@ -9491,7 +9504,7 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
         fmv(q_, down.ktype, sd, HD, T, xq, xd, xs);
         MK("hc down");
         }
-        hcupmix(q_, T, lo, 264, up, f_xn_, f_mixed_, xq, xd, xs);
+        hcupmix(q_, T, lo, 264, up, f_xn_, f_mixed_, xq, xd, xs, !m_.host_pageable);
         MK("hc upmix");
     };
     for (int il = 0; il < h.n_layer; ++il) {
@@ -9754,11 +9767,20 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
             sd.add(m_.out_hc_down, f_lo_a_, 264, 1.0f / (float) h.hc);
             fmv(q_, m_.out_hc_down.ktype, sd, HD, T, xq, xd, xs);
         }
-        hcupmix(q_, T, f_lo_a_, 264, m_.out_hc_up, f_xn_, f_mixed_, xq, xd, xs);
+        hcupmix(q_, T, f_lo_a_, 264, m_.out_hc_up, f_xn_, f_mixed_, xq, xd, xs, !m_.host_pageable);
         FSegs so;
         so.add(m_.output, f_logits_, V);
         MK("final mix");
-        if (!sk_head) fmv(q_, m_.output.ktype, so, D, T, xq, xd, xs);
+        if (!sk_head) {
+#ifdef INK_XE_HPG
+            // Four rows per subgroup only pay off on the two-token Q2 check.
+            static const bool wide = !getenv("Q4_HEAD_PAIR") || atoi(getenv("Q4_HEAD_PAIR")) != 0;
+            if (wide && !m_.host_pageable && T == 2 && m_.output.ktype == Q6_KP && V % 4 == 0 && !getenv("Q4_FMV"))
+                k_fmv4<Q6_KP, 2, 4, 1>(q_, so, D, T, xq, xd, xs);
+            else
+#endif
+                fmv(q_, m_.output.ktype, so, D, T, xq, xd, xs);
+        }
         MK("head");
         k_argmax(q_, T, f_logits_, V, f_am_);
         q_.memcpy(f_am_host_, f_am_, (size_t) T * sizeof(int32_t));
@@ -9922,7 +9944,7 @@ bool Engine::mtp_fused_run(int R, int pos0, const int32_t * toks, const float * 
                 hcpd(q_, R, rc, add_out ? ro : nullptr, add_out, add_inj, inj_stride, norm.f32(), f_xn_, down, lo_ptr, 264,
                      1.0f / (float) hc, h.eps);
                 if (add_out) std::swap(rc, ro);
-                hcupmix(q_, R, lo_ptr, 264, up, f_xn_, f_mixed_, f_q_, f_qd_, f_qs_);
+                hcupmix(q_, R, lo_ptr, 264, up, f_xn_, f_mixed_, f_q_, f_qd_, f_qs_, !m_.host_pageable);
                 add_inj = lo_ptr + 256;
                 inj_stride = 264;
             } else {
@@ -9977,7 +9999,7 @@ bool Engine::mtp_fused_run(int R, int pos0, const int32_t * toks, const float * 
         if (L.head_down.ktype == q::Q8_0R && L.head_up.ktype == q::Q8_0R) {
             hcpd(q_, R, rc, m_res_, f_out_, add_inj, inj_stride, L.head_norm.f32(), f_xn_, L.head_down, f_lo_a_, 264,
                  1.0f / (float) hc, h.eps);
-            hcupmix(q_, 1, f_lo_a_ + (size_t) (R - 1) * 264, 264, L.head_up, f_xn_ + (size_t) (R - 1) * HD, f_mixed_, f_q_, f_qd_, f_qs_);
+            hcupmix(q_, 1, f_lo_a_ + (size_t) (R - 1) * 264, 264, L.head_up, f_xn_ + (size_t) (R - 1) * HD, f_mixed_, f_q_, f_qd_, f_qs_, !m_.host_pageable);
         } else {
             combine_in(rc, f_out_, add_inj, inj_stride);
             kcopy(q_, m_res_, rc, (size_t) R * HD * sizeof(float));
@@ -10147,7 +10169,7 @@ void Engine::ftest() {
     });
     run("hc upmix", wbytes(m_.layers[0].hc_attn_up), [&](int i) {
         const Layer & L = m_.layers[i % h.n_layer];
-        hcupmix(q_, T, f_lo_a_, 264, L.hc_attn_up, f_xn_, f_mixed_, f_q_ + 8 * 16384 / 4, f_qd_ + 1024, f_qs_ + 1024);
+        hcupmix(q_, T, f_lo_a_, 264, L.hc_attn_up, f_xn_, f_mixed_, f_q_ + 8 * 16384 / 4, f_qd_ + 1024, f_qs_ + 1024, !m_.host_pageable);
     });
     run("dn qkvz", wbytes(m_.layers[0].qkv_gate), [&](int i) {
         const Layer & L = m_.layers[dn[i % dn.size()]];
