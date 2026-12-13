@@ -5481,6 +5481,8 @@ void Engine::index_step(int il, int T, int pos0, const float * x, bool update, c
 #endif
         const int SW = SWs;
         static const bool regs_s = !getenv("Q4_IDX_NOREG");
+        static const bool stable = getenv("Q4_STABLE_INDEX") && atoi(getenv("Q4_STABLE_INDEX")) != 0;
+        const bool ordered = stable && !m_.host_pageable && n_ctx_ / P < 65536;
         const bool regs = regs_s;
         q_.submit([&](sycl::handler & cgh) {
             sycl::local_accessor<int, 1> ctr(2, cgh);
@@ -5523,6 +5525,34 @@ void Engine::index_step(int il, int T, int pos0, const float * x, bool update, c
                         else hi = mid - 1;
                     }
                     thr = lo;
+                }
+                if (ordered) {
+                    // Each block above the threshold wins. Resolve ties by
+                    // ascending block ID, independent of work-item scheduling.
+                    if (nv <= topb) {
+                        for (int j = l; j <= p; j += SW) out[j] = j;
+                    } else {
+                        int gt = 0;
+                        for (int b = l; b < nv; b += SW)
+                            gt += sycl::bit_cast<uint32_t>(s[b]) > thr;
+                        gt = sycl::reduce_over_group(grp, gt, sycl::plus<int>());
+                        // Pack two prefix counts. No half can exceed nv.
+                        uint32_t base = 0;
+                        for (int first = 0; first < nv; first += SW) {
+                            const int b = first + l;
+                            const uint32_t u = b < nv ? sycl::bit_cast<uint32_t>(s[b]) : 0;
+                            const uint32_t flag = b >= nv ? 0 : u > thr ? 1 : u == thr ? 65536 : 0;
+                            const uint32_t prefix = base + sycl::exclusive_scan_over_group(grp, flag, sycl::plus<uint32_t>());
+                            const int slot = flag == 1 ? int(prefix & 65535) : gt + int(prefix >> 16);
+                            if (flag && slot < take)
+                                for (int j = 0; j < P; ++j) out[slot * P + j] = b * P + j;
+                            base += sycl::reduce_over_group(grp, flag, sycl::plus<uint32_t>());
+                        }
+                        for (int j = l; j < p + 1 - nv * P; j += SW)
+                            out[take * P + j] = nv * P + j;
+                    }
+                    if (l == 0) seln[t] = take * P + (p + 1 - nv * P);
+                    return;
                 }
                 if (l == 0) {
                     ctr[0] = 0;
