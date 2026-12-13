@@ -5511,6 +5511,16 @@ void Engine::moe_b(int il, int T, const float * x, float * out) {
 #else
     const bool zerocopy = !lp && (getenv("Q4_ZEROCOPY") ? atoi(getenv("Q4_ZEROCOPY")) != 0 : false);
 #endif
+    int host_tiles = 0, local_tiles = 0, next_host = 0, next_local = 0;
+#ifdef INK_XE_HPG
+    // Spread zero-copy tiles across the launch so work on resident experts can
+    // run while reads from pinned host memory are in flight.
+    static const bool interleave = !getenv("Q4_INTERLEAVE") || atoi(getenv("Q4_INTERLEAVE")) != 0;
+    if (interleave && zerocopy && !pf_on_ && !m_.host_pageable && tile == 64) {
+        for (int e = 0; e < NE; ++e)
+            (cmap_[il][e] < 0 ? host_tiles : local_tiles) += (cnt[e] + tile - 1) / tile;
+    }
+#endif
     const bool use_sk = !lp && stage_kern && hptr_dev_ != nullptr && ((es.g | es.u | es.d) % 16 == 0);
     for (int e = 0; e < NE; ++e) {
         if (!cnt[e]) continue;
@@ -5554,11 +5564,19 @@ void Engine::moe_b(int il, int T, const float * x, float * out) {
             d = L.down_exps.p + (size_t) e * es.d;
         }
         for (int s = 0; s < cnt[e]; s += tile) {
-            tp[2 * nt] = off[e] + s;
-            tp[2 * nt + 1] = std::min(tile, cnt[e] - s);
-            pg[nt] = g;
-            pu[nt] = u;
-            pd[nt] = d;
+            int i = nt;
+            if (host_tiles && local_tiles) {
+                // Host tile j goes to floor(j*N/H). Local tile k takes the
+                // complementary position ceil((k+1)*N/L)-1. Only reorder the
+                // descriptors, keeping the token offsets and reduction order.
+                const int64_t total = host_tiles + local_tiles;
+                i = (int) (sl < 0 ? next_host++ * total / host_tiles : (++next_local * total - 1) / local_tiles);
+            }
+            tp[2 * i] = off[e] + s;
+            tp[2 * i + 1] = std::min(tile, cnt[e] - s);
+            pg[i] = g;
+            pu[i] = u;
+            pd[i] = d;
             ++nt;
         }
     }
