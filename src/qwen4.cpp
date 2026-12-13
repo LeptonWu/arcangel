@@ -3772,7 +3772,21 @@ void Engine::mtp_b(int R, int pos0, const int32_t * toks, const float * hin, int
     mm(q_, L.eh_proj, cat, R * hc, res, (size_t) D, q8);
     MT(0);
     hc_mix_b(R, res, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, b_mixed_, b_inj_);
-    qsa_b(il, R, pos0, b_mixed_, b_out_);
+    // Prompt MTP rows consume trunk residuals independently. Future
+    // drafts read only their KV and index keys. The discarded FFN would
+    // also warm MTP expert scores, so restrict this to GPU-managed Q2.
+    bool keys_only = false;
+#ifdef INK_XE_HPG
+    static const bool prompt_keys = !getenv("Q4_MTP_KEYS") || atoi(getenv("Q4_MTP_KEYS")) != 0;
+    // The first prefill precedes lazy allocation of the decode cache.
+    const auto gk = m_.layers[0].gate_exps.ktype;
+    const bool repacked = gk == IQ3_XXSR || gk == IQ3_SR || gk == IQ4_XSR;
+    keys_only = nlog == 0 && prompt_keys && repacked && !m_.host_pageable && kv_bits_ == 4 &&
+                can_fuse_ && !cpu_ && !supports_cpu_moe(m_, il + 1) &&
+                (fused_ ? dcache_ && nld_ > il : min_slots_ >= 16 && !getenv("Q4_HOSTCACHE") && !getenv("Q4_MTP_HOSTCACHE"));
+#endif
+    qsa_b(il, R, pos0, b_mixed_, keys_only ? nullptr : b_out_);
+    if (keys_only) return;
     hc_combine_b(R, res, b_out_, b_inj_);
     MT(1);
     hc_mix_b(R, res, L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, b_mixed_, b_inj_);
@@ -5218,7 +5232,7 @@ void Engine::attend_xmx(int il, int T, int pos0, const float * qf, float * att) 
 
 void fmvf_one(sycl::queue & q, const Wt & w, float * y, int ldy, int cols, int T, const float * x, int ldx);
 
-void Engine::index_step(int il, int T, int pos0, const float * x, bool update, const int32_t * posp) {
+void Engine::index_step(int il, int T, int pos0, const float * x, bool update, const int32_t * posp, bool keys_only) {
     const ScopedNt3 nt3_guard(cpu_ != nullptr);
     const Hp & h = m_.hp;
     const Layer & L = m_.layers[il];
@@ -5259,7 +5273,7 @@ void Engine::index_step(int il, int T, int pos0, const float * x, bool update, c
     // list mode when the last query sees more complete blocks than the budget
     const int nv_last = (pos0 + T) / P;
     sel_on_ = posp ? true : (nv_last > topb && !getenv("Q4_DENSE"));
-    if (!sel_on_) return;
+    if (keys_only || !sel_on_) return;
     const bool ip = !posp && T <= FT && getenv("Q4_IDXPROF") != nullptr;  // where the selection's time goes (waits between stages)
     static double iacc[4] = {};
     static int icn = 0;
@@ -5597,7 +5611,7 @@ void Engine::qsa_b(int il, int T, int pos0, const float * x, float * out) {
     static int calls = 0;
     StepTimer tm(q_, "qsa_b", lab, 6, 10, acc, &calls);
     float * qf = b_a_, * kf = b_b_, * vf = b_c_;
-    mm(q_, L.wq, x, T, qf, (size_t) NH * 2 * HDm, q8);
+    if (out) mm(q_, L.wq, x, T, qf, (size_t) NH * 2 * HDm, q8);
     mm(q_, L.wk, x, T, kf, (size_t) NKV * HDm, q8);
     mm(q_, L.wv, x, T, vf, (size_t) NKV * HDm, q8);
     tm.tick(0);
@@ -5621,12 +5635,13 @@ void Engine::qsa_b(int il, int T, int pos0, const float * x, float * out) {
             }
         });
     };
-    norm_rope(qf, NH, 2 * HDm, NH * 2 * HDm, L.q_norm.f32());
+    if (out) norm_rope(qf, NH, 2 * HDm, NH * 2 * HDm, L.q_norm.f32());
     norm_rope(kf, NKV, HDm, NKV * HDm, L.k_norm.f32());
     tm.tick(1);
     kv_write(il, T, pos0, kf, vf);
     tm.tick(2);
-    index_step(il, T, pos0, x);
+    index_step(il, T, pos0, x, true, nullptr, !out);
+    if (!out) return;
     tm.tick(3);
     float * att = b_d_;
 #ifndef INK_NO_XMX

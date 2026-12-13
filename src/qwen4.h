@@ -156,6 +156,7 @@ private:
     void hc_combine_b(int T, float * res, const float * out, const float * inject);
     void ple_b(int T, int pos0, float * res);
     void deltanet_b(int il, int T, const float * x, float * out);
+    // A null output builds just the prompt KV and index history.
     void qsa_b(int il, int T, int pos0, const float * x, float * out);
     void moe_b(int il, int T, const float * x, float * out);
     void attend(int il, int T, int pos0, const float * qf, float * att);
@@ -169,7 +170,7 @@ private:
     float * att_part_ = nullptr;
     // QSA indexer: raw keys [n_ctx][idx_dim] and pooled block keys [n_ctx / pool][idx_dim] per attention layer; the
     // per-query key lists when the selection is on (some query sees more than top_k / pool complete blocks)
-    void index_step(int il, int T, int pos0, const float * x, bool update = true, const int32_t * posp = nullptr);
+    void index_step(int il, int T, int pos0, const float * x, bool update = true, const int32_t * posp = nullptr, bool keys_only = false);
     static constexpr int SEL_MAX = 2052;  // top_k + pool - 1, rounded
     static constexpr int SQ = 64;         // queries a scoring pass
     std::vector<float *> kraw_, kpl_;  // kraw_: a ring of kring_ positions
