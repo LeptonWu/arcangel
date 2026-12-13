@@ -274,7 +274,7 @@ private:
     int min_slots_ = 0, max_slots_ = 0, total_slots_ = 0, min_S1_ = 0;
     int since_refresh_ = 0;
     std::vector<uint8_t *> cache_;  // per layer: slots [0, S1_l_[il]) of the hot-expert cache
-    // Lending: slots [S1_l_[il], slots_l_[il]) of every layer live in one region (cache2_[il] into it) that a long
+    // Lending: before KV loans, slots [S1_l_[il], slots_l_[il]) live in one region (cache2_[il] into it) that a long
     // prompt borrows for its scratch and expert staging (they sit idle during decode); the slots are emptied first,
     // refilled by the cache refresh / decode's admissions after the prompt. Without lending S1_l_[il] == slots_l_[il].
     std::vector<uint8_t *> cache2_;
@@ -297,7 +297,19 @@ private:
     void set_scratch(const BScratch & s);
     void lend_begin(int tokens);
     void lend_end();
+    // A loan occupies only unwritten KV rows. prefix is the largest
+    // token count that can coexist with this slot.
+    struct KVLoan { uint8_t * ptr; int prefix; };
+    std::vector<std::vector<KVLoan>> kv_loans_;
+    std::vector<int> base_slots_;
+    uint8_t ** loan_ptrs_ = nullptr;
+    int32_t * active_slots_ = nullptr;
+    int kv_written_ = 0, kv_limit_ = 0;
+    void init_kv_loans();
+    void resize_kv_loans(int end);
+    void protect_kv(int end);
     uint8_t * slot_ptr(int il, int sl) const {
+        if (loan_ptrs_ && sl >= base_slots_[il]) return kv_loans_[il][sl - base_slots_[il]].ptr;
         const int s1 = S1_l_[il];
         return sl < s1 ? cache_[il] + (size_t) sl * esz_[il].total : cache2_[il] + (size_t) (sl - s1) * esz_[il].total;
     }

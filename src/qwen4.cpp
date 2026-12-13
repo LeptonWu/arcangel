@@ -2717,6 +2717,104 @@ void Engine::set_scratch(const BScratch & s) {
     }
 }
 
+// Use the tails of K, V and pooled index keys for extra decode slots.
+// Do not share the raw key ring. It wraps even at short positions.
+void Engine::init_kv_loans() {
+#ifdef INK_XE_HPG
+    const Hp & h = m_.hp;
+    const int cap = getenv("Q4_KV_LOAN") ? atoi(getenv("Q4_KV_LOAN")) : 16;
+    const auto gk = m_.layers[0].gate_exps.ktype;
+    if (gk != IQ3_XXSR && gk != IQ3_SR && gk != IQ4_XSR) return;
+    if (cap <= 0 || m_.host_pageable || kv_bits_ != 4 || !lend_ || n_ctx_ < 8192 ||
+        supports_cpu_moe(m_, nld_) || getenv("Q4_MOE2") || getenv("Q4_FTEST") ||
+        getenv("Q4_DC_FORCEHIT") || h.idx_pool != 4 || h.idx_dim != 128) return;
+    base_slots_ = slots_l_;
+    kv_loans_.resize(nld_);
+    int next = 0;
+    auto borrow = [&](uint8_t * base, int rows, size_t row_bytes, int tokens_per_row) {
+        size_t end = (size_t) rows * row_bytes;
+        while (end >= max_expert_) {
+            const int il = next++ % nld_;
+            const size_t bytes = esz_[il].total;
+            if (end < bytes) break;
+            end -= bytes;
+            // Repay in 4096-token steps, before any write to an overlapping row.
+            const int prefix = int(end / row_bytes) * tokens_per_row / 4096 * 4096;
+            if (prefix < 4096) break;
+            kv_loans_[il].push_back({base + end, prefix});
+        }
+    };
+    for (size_t i = 0; i < kc_.size(); ++i) {
+        if (!kc_[i]) continue;
+        const size_t rb = h.n_head_kv * kv_rb(kv_bits_);
+        borrow(kc_[i], n_ctx_, rb, 1);
+        borrow(vc_[i], n_ctx_, rb, 1);
+        borrow((uint8_t *) kpl_[i], n_ctx_ / h.idx_pool, h.idx_dim * sizeof(float), h.idx_pool);
+    }
+    int extra = 0;
+    for (int il = 0; il < nld_; ++il) {
+        auto & v = kv_loans_[il];
+        std::sort(v.begin(), v.end(), [](KVLoan a, KVLoan b) { return a.prefix > b.prefix; });
+        v.resize(std::min<int>(v.size(), std::min(cap, h.n_expert - slots_l_[il])));
+        extra += (int) v.size();
+        slots_l_[il] += (int) v.size();
+        max_slots_ = std::max(max_slots_, slots_l_[il]);
+        slot_e_[il].resize(slots_l_[il], -1);
+    }
+    if (!extra) return;
+    total_slots_ += extra;
+    const size_t n = (size_t) nld_ * max_slots_;
+    std::vector<uint8_t *> ptrs(n);
+    for (int il = 0; il < nld_; ++il)
+        for (int sl = base_slots_[il]; sl < slots_l_[il]; ++sl)
+            ptrs[il * max_slots_ + sl] = kv_loans_[il][sl - base_slots_[il]].ptr;
+    loan_ptrs_ = sycl::malloc_device<uint8_t *>(n, q_);
+    active_slots_ = sycl::malloc_device<int32_t>(nld_, q_);
+    allocs_.push_back(loan_ptrs_);
+    allocs_.push_back(active_slots_);
+    if (!loan_ptrs_ || !active_slots_) throw std::runtime_error("qwen4: KV loan map allocation failed");
+    q_.memcpy(loan_ptrs_, ptrs.data(), n * sizeof(uint8_t *)).wait();
+    resize_kv_loans(kv_written_);
+    std::fprintf(stderr, "qwen4: KV loans up to %d slots, protected through %d tokens\n", extra, kv_limit_);
+#endif
+}
+
+// Called with the host cache current. The pointer table and stride stay
+// fixed across graph replays. Only the active prefix of each layer changes.
+void Engine::resize_kv_loans(int end) {
+    kv_limit_ = n_ctx_;
+    int live = 0;
+    for (int il = 0; il < nld_; ++il) {
+        int n = base_slots_[il];
+        for (const auto & loan : kv_loans_[il]) {
+            if (loan.prefix < end) break;
+            kv_limit_ = std::min(kv_limit_, loan.prefix);
+            ++n;
+            ++live;
+        }
+        for (int sl = n; sl < slots_l_[il]; ++sl) {
+            // MTP can skip positions (e.g. a committed batch without a
+            // subsequent draft). Never read expert bytes as KV in a gap.
+            if (slot_e_[il][sl] >= 0) q_.memset(slot_ptr(il, sl), 0, esz_[il].total);
+            const int e = slot_e_[il][sl];
+            if (e >= 0) cmap_[il][e] = -1;
+            slot_e_[il][sl] = -1;
+        }
+        slots_l_[il] = n;
+    }
+    if (getenv("Q4_CACHECHECK"))
+        std::fprintf(stderr, "qwen4: KV loans %d live at %d, protected through %d\n", live, end, kv_limit_);
+}
+
+void Engine::protect_kv(int end) {
+    kv_written_ = std::max(kv_written_, end);
+    if (!loan_ptrs_ || end <= kv_limit_) return;
+    pull_cache();
+    if (getenv("Q4_LOAN_DEBUG")) check_cache();
+    resize_kv_loans(end);
+    push_cache();
+}
+
 // Borrow only the prefix of the cache occupied by prompt scratch. With
 // staging, the staging area follows the full scratch and needs the whole loan.
 void Engine::lend_begin(int tokens) {
@@ -2733,7 +2831,7 @@ void Engine::lend_begin(int tokens) {
 #endif
     pull_cache();
     for (size_t il = 0; il < slot_e_.size(); ++il)
-        for (int sl = S1_l_[il]; sl < slots_l_[il]; ++sl) {
+        for (int sl = S1_l_[il]; sl < (loan_ptrs_ ? base_slots_[il] : slots_l_[il]); ++sl) {
             if (end && slot_ptr(il, sl) >= end) break;
             const int e = slot_e_[il][sl];
             if (e >= 0) cmap_[il][e] = -1;
@@ -2801,6 +2899,14 @@ void Engine::pull_cache() {
             cnt_[il][e] = sc[(size_t) il * NE + e];
         }
         for (int sl = 0; sl < slots_l_[il]; ++sl) slot_e_[il][sl] = se[(size_t) il * stride + sl];
+        static const bool loan_debug = getenv("Q4_LOAN_DEBUG") != nullptr;
+        if (loan_debug) {
+            for (int e = 0; e < NE; ++e) {
+                const int sl = cmap_[il][e];
+                if (sl >= slots_l_[il] || (sl >= 0 && slot_e_[il][sl] != e))
+                    throw std::runtime_error("qwen4: invalid cache map layer " + std::to_string(il));
+            }
+        }
     }
     dcache_dirty_ = false;
 }
@@ -2853,6 +2959,7 @@ void Engine::push_cache() {
         for (int e = 0; e < NE; ++e) sc[(size_t) il * NE + e] = (float) cnt_[il][e];
         for (int sl = 0; sl < slots_l_[il]; ++sl) se[(size_t) il * stride + sl] = slot_e_[il][sl];
     }
+    if (active_slots_) q_.memcpy(active_slots_, slots_l_.data(), (size_t) nL * sizeof(int32_t));
     if (max_slots_) q_.memcpy(slote_dev_, se.data(), se.size() * sizeof(int32_t));
     q_.memcpy(score_dev_, sc.data(), sc.size() * sizeof(float)).wait();
 }
@@ -3251,6 +3358,7 @@ const std::vector<float> & Engine::step(int32_t tok, int pos) {
     const Hp & h = m_.hp;
     if (pos != (int) toks_.size()) throw std::runtime_error("qwen4 engine: positions must follow each other from 0");
     if (pos >= n_ctx_) throw std::runtime_error("qwen4 engine: context is full");
+    protect_kv(pos + 1);
     toks_.push_back(tok);
     static const bool fast = fused_on();
     if (fast && can_fuse_ && !hook) {
@@ -3389,6 +3497,7 @@ const std::vector<float> & Engine::prefill(const std::vector<int32_t> & toks, in
     if (pos0 + n > n_ctx_) throw std::runtime_error("qwen4 engine: context is full");
     if (all && n > 16) throw std::runtime_error("qwen4 engine: all-logits batches are limited to 16 tokens");
     pull_cache();
+    protect_kv(pos0 + n);
     // Medium prompts can reuse rollback memory when experts need no staging.
     // Verification and any pending commit retain exclusive use of the snapshots.
     const uint32_t gk = m_.layers[0].gate_exps.ktype;
@@ -3876,6 +3985,8 @@ std::vector<int32_t> Engine::draft(int32_t y, int pos, int k) {
     const size_t HD = (size_t) h.hc * h.n_embd;
     std::vector<int32_t> out;
     if (k <= 0) return out;
+    if (pos < 0 || k > n_ctx_ - pos) throw std::runtime_error("qwen4 engine: draft outside context");
+    protect_kv(pos + k);
     // rows: the accepted tokens after the first of the last verify batch (with their trunk residuals: rows 0..), then
     // (y, the last accepted residual); positions pos - (catch_n_ - 1) ..
     std::vector<int32_t> rows;
@@ -3981,6 +4092,8 @@ void Engine::route_small(int il, int T, const float * x, float * out) {
         uint32_t * cnt = cnt_dev_ + (size_t) il * NE;
         const uint8_t * cbase = cache_[il], * cbase2 = lend_ ? cache2_[il] : nullptr;
         const int s1 = S1_l_[il];
+        uint8_t * const * loans = loan_ptrs_ ? loan_ptrs_ + (size_t) il * max_slots_ : nullptr;
+        const int base_slots = loans ? base_slots_[il] : 0;
         const ExpertSizes es = esz_[il];
         q_.parallel_for(sycl::range<1>((size_t) NP), [=](sycl::id<1> i) {
             const int e = ids[i];
@@ -3988,7 +4101,8 @@ void Engine::route_small(int il, int T, const float * x, float * out) {
             sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device> a(cnt[e]);
             a.fetch_add(1u);
             if (sl >= 0) {
-                const uint8_t * g = sl < s1 ? cbase + (size_t) sl * es.total : cbase2 + (size_t) (sl - s1) * es.total;
+                const uint8_t * g = loans && sl >= base_slots ? loans[sl] :
+                                    sl < s1 ? cbase + (size_t) sl * es.total : cbase2 + (size_t) (sl - s1) * es.total;
                 pg[i] = g;
                 pu[i] = g + es.g;
                 pd[i] = g + es.g + es.u;
@@ -4157,6 +4271,19 @@ void Engine::save(int id) {
     }
     q_.wait();
     sn.toks = toks_;
+    // A new prompt may replace a much longer one. Only reopen slots once
+    // all snapshots that rely on device KV fit below the new limit.
+    if (!last_T_ && kv_written_ > (int) toks_.size()) {
+        int end = (int) toks_.size();
+        for (const auto & entry : snaps_)
+            if (!entry.second.has_kv) end = std::max(end, (int) entry.second.toks.size());
+        if (loan_ptrs_ && std::max(0, end - 1) / 4096 < (kv_written_ - 1) / 4096) {
+            pull_cache();
+            resize_kv_loans(end);
+            push_cache();
+        }
+        kv_written_ = end;
+    }
 }
 
 int Engine::stash(int src, int dst) {
@@ -4207,6 +4334,7 @@ int Engine::restore(int id) {
     auto it = snaps_.find(id);
     if (it == snaps_.end()) return -1;
     const Snap & sn = it->second;
+    protect_kv((int) sn.toks.size());
     const size_t ns = (size_t) h.ssm_heads * h.ssm_state * h.ssm_state, nc = (size_t) (h.ssm_conv - 1) * h.conv_ch();
     const size_t HD = (size_t) h.hc * h.n_embd, np = (size_t) (h.ple_conv - 1) * h.ple_ngram * HD;
     int r = 0;
@@ -7452,7 +7580,13 @@ struct DCache {
     int forcehit = 0;                 // timing experiments only (Q4_DC_FORCEHIT, wrong output): expert m read from slot m % S
     bool fast_route = false;
     int gate_admit = 0;               // only admit a missed expert when its decayed score beats the victim slot
-    uint8_t * slot(int sl) const { return sl < S1 ? cache + (size_t) sl * total : cache2 + (size_t) (sl - S1) * total; }
+    uint8_t * const * loans = nullptr;
+    const int32_t * capacity = nullptr;
+    int base_slots = 0;
+    uint8_t * slot(int sl) const {
+        if (loans && sl >= base_slots) return loans[sl];
+        return sl < S1 ? cache + (size_t) sl * total : cache2 + (size_t) (sl - S1) * total;
+    }
 };
 
 constexpr int CPUJ_MAX = 32;  // FT * NUF: the most distinct experts a pass can miss
@@ -7597,6 +7731,8 @@ struct UOut {
 inline void topk_body(const sycl::nd_item<1> & it, int T, const float * lg, bool coherent, int32_t * ids, float * wts, const uint8_t ** pg,
                       const uint8_t ** pu, const uint8_t ** pd, float * sgate, const DCache & C, const TopkSlm & S, const UOut U = UOut{}) {
     constexpr int NE = 256;
+    // Graph captures survive loan repayment, so read the live slot count.
+    const int capacity = C.capacity ? *C.capacity : C.S;
     const auto grp = it.get_group();
     const int e = (int) it.get_local_id(0);
     // plain loads also when other work-groups wrote lg (coherent): after the caller's acquire fence, and this
@@ -7607,7 +7743,7 @@ inline void topk_body(const sycl::nd_item<1> & it, int T, const float * lg, bool
         return a.load();
     };
     S.cm[e] = C.cmap[e];
-    S.se[e] = e < C.S ? C.slote[e] : -1;
+    S.se[e] = e < capacity ? C.slote[e] : -1;
     S.used[e] = 0;
     S.prot[e] = 0;
     if (e == 0) S.nj[0] = 0;
@@ -7710,7 +7846,7 @@ inline void topk_body(const sycl::nd_item<1> & it, int T, const float * lg, bool
         }
         const int nadm = C.cpuj ? sycl::min(nmiss, C.nadm) : nmiss;
         float key = INFINITY;
-        if (e < C.S) {
+        if (e < capacity) {
             const int old = S.se[e];
             key = old < 0 ? -1.0f : S.used[old] ? INFINITY : S.scs[old];
         }
@@ -7725,7 +7861,7 @@ inline void topk_body(const sycl::nd_item<1> & it, int T, const float * lg, bool
         }
         if (nadm > 0 && key < INFINITY && (!one || e == victim)) {
             int rk = 0;
-            for (int j = 0; !one && j < C.S; ++j) {
+            for (int j = 0; !one && j < capacity; ++j) {
                 const float kj = S.p[j];
                 rk += kj < key || (kj == key && j < e);
             }
@@ -7755,7 +7891,7 @@ inline void topk_body(const sycl::nd_item<1> & it, int T, const float * lg, bool
         sycl::group_barrier(grp);
     }
     C.cmap[e] = S.cm[e];
-    if (e < C.S) C.slote[e] = S.se[e];
+    if (e < capacity) C.slote[e] = S.se[e];
     if (e == 0) C.jobs[0] = S.nj[0];
     int nu = T * NUF;
     if (U.uw) {  // the distinct experts in index order (CPU mode: the cached ones; the missing ones to the CPU's list)
@@ -7804,7 +7940,7 @@ inline void topk_body(const sycl::nd_item<1> & it, int T, const float * lg, bool
         }
     }
     if (e < nu) {
-        const int m = U.uw ? S.ul[e] : S.sid[e], sl = C.forcehit ? m % C.S : S.cm[m];
+        const int m = U.uw ? S.ul[e] : S.sid[e], sl = C.forcehit ? m % capacity : S.cm[m];
         bool fresh = false;
         if (sl >= 0) {
             const uint8_t * g = C.slot(sl);
@@ -8924,6 +9060,7 @@ void Engine::fused_alloc() {
             if ((esz_[il].g | esz_[il].u | esz_[il].d) % 16) dcache_ = false;
     }
     if (dcache_) {
+        init_kv_loans();
         slote_dev_ = devi((size_t) nld_ * std::max(max_slots_, 1));
         score_dev_ = dev((size_t) nld_ * h.n_expert);
         jobs_dev_ = devi(1 + 2 * FT * NUF);
@@ -9034,6 +9171,7 @@ static int q4_cpu_min_t(bool host_pageable = false) {
 }
 
 void Engine::fforward(int T, int pos0, bool copy_logits) {
+    protect_kv(pos0 + T);
     const Hp & h = m_.hp;
     if (T > FT) throw std::runtime_error("qwen4 fused: batch too large");
     // On Arc A580 (8 GiB), Q2 graph mode (!cpu_) keeps multiple 40-layer SYCL command graphs inside a tight 320 MiB
@@ -9268,6 +9406,11 @@ void Engine::fused_moe(int il, int T, int pos0, FGraph * rec, const std::functio
     DCache C{cmap_dev_ + (size_t) il * h.n_expert, slote_dev_ + (size_t) il * std::max(max_slots_, 1), score_dev_ + (size_t) il * h.n_expert,
              hptr_dev_ + (size_t) il * h.n_expert * 3, cache_[il], es.g, es.u, es.d, es.total, slots_l_[il], decay, jobs_dev_, f_csrc_};
     C.cache2 = lend_ ? cache2_[il] : nullptr;
+    if (loan_ptrs_) {
+        C.loans = loan_ptrs_ + (size_t) il * max_slots_;
+        C.capacity = active_slots_ + il;
+        C.base_slots = base_slots_[il];
+    }
     C.S1 = S1_l_[il];
     static const int forcehit = getenv("Q4_DC_FORCEHIT") ? 1 : 0;
     C.forcehit = forcehit;
