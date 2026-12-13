@@ -852,7 +852,9 @@ void mv(sycl::queue & q, const Wt & w, const float * x, float * y, float alpha =
 }
 
 // y[r][i] = x[r][i] / rms(x[r]) * (w ? w[r * len + i] or w[i] : 1); per-row (wstride = len) or shared (0) weights
-void rms(sycl::queue & q, const float * x, const float * w, size_t wstride, float * y, int len, int rows, float eps, int wrows = 0) {
+template <bool pack = false>
+void rms(sycl::queue & q, const float * x, const float * w, size_t wstride, float * y, int len, int rows, float eps, int wrows = 0,
+         sycl::half * packed = nullptr) {
     q.parallel_for(sycl::nd_range<1>((size_t) rows * WG, WG), [=](sycl::nd_item<1> it) {
         const int r = (int) it.get_group(0), l = (int) it.get_local_id(0);
         const float * xr = x + (size_t) r * len;
@@ -860,7 +862,11 @@ void rms(sycl::queue & q, const float * x, const float * w, size_t wstride, floa
         for (int i = l; i < len; i += WG) s += xr[i] * xr[i];
         s = sycl::reduce_over_group(it.get_group(), s, sycl::plus<float>());
         const float sc = 1.0f / sycl::sqrt(s / (float) len + eps);
-        for (int i = l; i < len; i += WG) y[(size_t) r * len + i] = xr[i] * sc * (w ? w[(size_t) (wrows ? r % wrows : r) * wstride + i] : 1.0f);
+        for (int i = l; i < len; i += WG) {
+            const float v = xr[i] * sc * (w ? w[(size_t) (wrows ? r % wrows : r) * wstride + i] : 1.0f);
+            y[(size_t) r * len + i] = v;
+            if constexpr (pack) packed[(size_t) r * len + i] = (sycl::half) v;
+        }
     });
 }
 
@@ -1199,22 +1205,40 @@ void mm_lib_bf16(sycl::queue & q, const Wt & w, const float * x, int ntok, float
                           (const oneapi::mkl::bfloat16 *) w.p, cols, 0.0f, y, (int64_t) ldy);
 }
 
-void mm_lib(sycl::queue & q, const Wt & w, const float * x, int ntok, float * y, size_t ldy, float alpha) {
+int mkl_min_tokens() {
+    static const int n = getenv("Q4_MKL_MIN") ? atoi(getenv("Q4_MKL_MIN")) : 256;
+    return n;
+}
+
+void mm_lib_half(sycl::queue & q, const Wt & w, const sycl::half * xh, int ntok, float * y, size_t ldy, float alpha) {
     const int cols = (int) w.ne[0], rows = (int) w.ne[1];
-    const size_t wn = (size_t) rows * cols, xn = (size_t) ntok * cols;
+    const size_t wn = (size_t) rows * cols;
     if (w.ktype != q::F16 && wn > g_dqw_n) {
         q.wait();
         if (g_dqw) sycl::free(g_dqw, q);
         g_dqw = sycl::malloc_device<sycl::half>(wn, q);
         g_dqw_n = wn;
     }
+    if (w.ktype != q::F16 && !g_dqw) throw std::runtime_error("qwen4: dequant scratch: out of device memory");
+    const sycl::half * wh = (const sycl::half *) w.p;
+    if (w.ktype != q::F16) {
+        dispatch_q8(w.ktype, [&](auto tag) { k_dequant<decltype(tag)::value>(q, w, rows, cols, g_dqw); });
+        wh = g_dqw;
+    }
+    using namespace oneapi::mkl;
+    blas::row_major::gemm(q, transpose::nontrans, transpose::trans, ntok, rows, cols, alpha, xh, cols, wh, cols, 0.0f, y,
+                          (int64_t) ldy);
+}
+
+void mm_lib(sycl::queue & q, const Wt & w, const float * x, int ntok, float * y, size_t ldy, float alpha) {
+    const size_t xn = (size_t) ntok * w.ne[0];
     if (xn > g_dqx_n) {
         q.wait();
         if (g_dqx) sycl::free(g_dqx, q);
         g_dqx = sycl::malloc_device<sycl::half>(xn, q);
         g_dqx_n = xn;
     }
-    if ((w.ktype != q::F16 && !g_dqw) || !g_dqx) throw std::runtime_error("qwen4: dequant scratch: out of device memory");
+    if (!g_dqx) throw std::runtime_error("qwen4: dequant scratch: out of device memory");
     sycl::half * xh = g_dqx;
     q.parallel_for(sycl::range<1>(xn / 4), [=](sycl::id<1> i) {
         const sycl::float4 v = ((const sycl::float4 *) x)[i];
@@ -1222,14 +1246,7 @@ void mm_lib(sycl::queue & q, const Wt & w, const float * x, int ntok, float * y,
         for (int e = 0; e < 4; ++e) h[e] = (sycl::half) v[e];
         ((sycl::vec<sycl::half, 4> *) xh)[i] = h;
     });
-    const sycl::half * wh = (const sycl::half *) w.p;
-    if (w.ktype != q::F16) {
-        dispatch_q8(w.ktype, [&](auto tag) { k_dequant<decltype(tag)::value>(q, w, rows, cols, g_dqw); });
-        wh = g_dqw;
-    }
-    using namespace oneapi::mkl;
-    blas::row_major::gemm(q, transpose::nontrans, transpose::trans, ntok, rows, cols, alpha, g_dqx, cols, wh, cols, 0.0f, y,
-                          (int64_t) ldy);
+    mm_lib_half(q, w, xh, ntok, y, ldy, alpha);
 }
 #endif
 
@@ -1425,7 +1442,7 @@ void mm(sycl::queue & q, const Wt & w, const float * x, int ntok, float * y, siz
     static const int xmin = getenv("Q4_XMIN") ? atoi(getenv("Q4_XMIN")) : 8;
 #endif
 #ifdef INK_MKL
-    static const int lmin = getenv("Q4_MKL_MIN") ? atoi(getenv("Q4_MKL_MIN")) : 256;
+    const int lmin = mkl_min_tokens();
     if (w.ktype == q::F16 && lmin > 0 && ntok >= lmin && w.ne[1] > 1) {
         mm_lib(q, w, x, ntok, y, ldy, alpha);
         return;
@@ -4237,9 +4254,24 @@ void Engine::hc_mix_b(int T, const float * res, const Wt & norm, const Wt & down
         pt[k] += std::chrono::duration<double, std::milli>(n - t).count();
         t = n;
     };
-    rms(q_, res, norm.f32(), D, b_xn_, D, T * hc, h.eps, hc);
-    tk(0);
-    mm(q_, down, b_xn_, T, b_lo_, (size_t) R, q8, 1.0f / (float) hc);
+#if defined(INK_XE_HPG) && defined(INK_MKL)
+    const int lmin = mkl_min_tokens();
+    static const bool pack = !getenv("Q4_HC_PACK") || atoi(getenv("Q4_HC_PACK")) != 0;
+    if (pack && !m_.host_pageable && T >= 256 && lmin > 0 && T >= lmin && is_q8(down.ktype) &&
+        down.ne[0] == 8192 && D * hc == 8192 && R == 260 && scratch_width >= 8192 * sizeof(sycl::half)) {
+        // The down projection consumes FP16, while the final mix still needs FP32.
+        // The quantization scratch is idle until the GEMM completes.
+        auto * packed = reinterpret_cast<sycl::half *>(b_q_);
+        rms<true>(q_, res, norm.f32(), D, b_xn_, D, T * hc, h.eps, hc, packed);
+        tk(0);
+        mm_lib_half(q_, down, packed, T, b_lo_, R, 1.0f / (float) hc);
+    } else
+#endif
+    {
+        rms(q_, res, norm.f32(), D, b_xn_, D, T * hc, h.eps, hc);
+        tk(0);
+        mm(q_, down, b_xn_, T, b_lo_, (size_t) R, q8, 1.0f / (float) hc);
+    }
     tk(1);
     float * lo = b_lo_, * l2 = b_b_;
     q_.parallel_for(sycl::range<1>((size_t) T * rank), [=](sycl::id<1> i) {
