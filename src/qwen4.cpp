@@ -1996,6 +1996,12 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
         const uint64_t used = m.device_bytes + eng_dev_bytes + reserve;
         return di.total_bytes > used ? di.total_bytes - used : 0;
     };
+#ifdef INK_XE_HPG
+    int def_margin_mb = 448;
+#else
+    constexpr int def_margin_mb = 320;
+#endif
+    const char * margin_env = getenv("Q4_MARGIN_MB");
     if (chunk <= 0 && !getenv("Q4_CHUNK")) {
         // prompt chunk: larger chunks amortize PCIe expert reads over more tokens (up to 4096 on Xe-HPG when
         // zero-copy skips staging and lending still leaves ample cache slots during prompts, else 2048/1024/512).
@@ -2011,12 +2017,7 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
             nattn += !h.recurrent[il];
         }
         const double fr = (double) est_free();
-#ifdef INK_XE_HPG
-        constexpr int def_margin_mb = 448;
-#else
-        constexpr int def_margin_mb = 320;
-#endif
-        const double margin = (double) ((uint64_t) (getenv("Q4_MARGIN_MB") ? atoi(getenv("Q4_MARGIN_MB")) : def_margin_mb) << 20);
+        const double margin = (double) ((uint64_t) (margin_env ? atoi(margin_env) : def_margin_mb) << 20);
         const double kv = (double) nattn * ((double) n_ctx * h.n_head_kv * kv_rb(kv_bits_) * 2 + (double) (n_ctx / h.idx_pool + 1) * h.idx_dim * 4) +
                           (double) SQ * (n_ctx / h.idx_pool + 1) * 4 + (double) n_ctx * h.n_head * 4;
         const double other = 450.0 * (1 << 20) + 24.0 * maxe;  // snapshots, MTP rows, attention partials, decode staging
@@ -2060,6 +2061,21 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
             const double min_s = tb >= 4096 ? (m.host_pageable ? 16.0 : 48.0) : (tb == 2048 ? (m.host_pageable ? 24.0 : 32.0) : 24.0);
             const double min_tot = m.host_pageable ? 40.0 : 64.0;
             const bool ok = tb >= 4096 ? (s_tot >= min_tot && S >= min_s) : (S >= min_s);
+            // Pinned Q2 experts benefit from 4K batches even with fewer resident
+            // slots during prefill. Leave extra room for adaptive decode graphs.
+            const auto gate_type = m.layers[0].gate_exps.ktype;
+            if (!ok && tb == 4096 && try_lend && !need_bs && h.has_mtp &&
+                (gate_type == IQ3_XXSR || gate_type == IQ3_SR || gate_type == IQ4_XSR)) {
+                constexpr int graph_mb = 64;
+                const double extra = margin_env ? 0.0 : double(graph_mb << 20) / per_slot;
+                if (getenv("Q4_PROF"))
+                    std::fprintf(stderr, "qwen4: 4K estimated slots %.1f total, %.1f after lending\n", s_tot - extra, S - extra);
+                if (s_tot - extra >= min_tot && S - extra >= 40.0) {
+                    if (!margin_env) def_margin_mb += graph_mb;
+                    chunk = tb;
+                    break;
+                }
+            }
 #else
             const bool ok = S >= 64.0;
 #endif
@@ -2233,12 +2249,7 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
     eng_dev_bytes += (size_t) stage_n_ * max_expert_ + 3 * h.n_used * sizeof(void *);
     size_t per_slot = 0;
     for (const auto & es : esz_) per_slot += es.total;
-#ifdef INK_XE_HPG
-    constexpr int def_margin_mb = 448;
-#else
-    constexpr int def_margin_mb = 320;
-#endif
-    const uint64_t margin = (uint64_t) (getenv("Q4_MARGIN_MB") ? atoi(getenv("Q4_MARGIN_MB")) : def_margin_mb) << 20;  // measured: a long prompt uses ~90 MB of it (GEMM scratch) + graph lists
+    const uint64_t margin = (uint64_t) (margin_env ? atoi(margin_env) : def_margin_mb) << 20;
     const uint64_t fr = est_free();
     // the prompt staging areas (two when streaming prefetch engages, one otherwise) hold a
     // layer's uncached experts each: (n_expert - slots) of them. Skip reserving staging when zerocopy is active
