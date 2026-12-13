@@ -7084,13 +7084,16 @@ inline int fck(int nmax) {
 // attention of T queries at pos + t (positions from the device): a work-group per (token, KV head, key chunk of
 // fck(nmax) keys) and all 8 query heads of the KV head; keys: 0..pos+t, or the query's list (sel / seln, list mode).
 // Scores a sub-group per key, the softmax a sub-group per head, values a work-item per dimension. Partial (max, sum, acc).
-void k_fattn2(sycl::queue & q, int T, const int * posd, const float * qf, const uint8_t * Kc, const uint8_t * Vc, int bits, const int32_t * sel,
+template <bool FastKV4>
+void k_fattn2_impl(sycl::queue & q, int T, const int * posd, const float * qf, const uint8_t * Kc, const uint8_t * Vc, int kvbits, const int32_t * sel,
               const int32_t * seln, int LM, float * part) {
     constexpr int NKV = 2, G = 8, NH = 16;
+    constexpr int BK = FastKV4 ? 32 : 256;
+    const int bits = FastKV4 ? 4 : kvbits;
     const size_t rb = kv_rb(bits);
     const float scale = 1.0f / 16.0f;
     q.submit([&](sycl::handler & cgh) {
-        sycl::local_accessor<float, 1> qs(G * 256, cgh), ps(G * 256, cgh), hm(G, cgh), hl(G, cgh), hc(G, cgh);
+        sycl::local_accessor<float, 1> qs(G * 256, cgh), ps(G * BK, cgh), hm(G, cgh), hl(G, cgh), hc(G, cgh);
         cgh.parallel_for(sycl::nd_range<1>((size_t) T * NKV * FMAXC * 256, 256), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
             const auto sg = it.get_sub_group();
             const int gi = (int) it.get_group(0), l = (int) it.get_local_id(0);
@@ -7103,7 +7106,12 @@ void k_fattn2(sycl::queue & q, int T, const int * posd, const float * qf, const 
             if (kb >= ke) return;  // uniform: this chunk is past the query's keys
             const int32_t * sl = sel ? sel + (size_t) t * LM : nullptr;
             float * pp = part + ((((size_t) t * NKV + kvh) * FMAXC + c) * G) * 258;
-            for (int i = l; i < G * 256; i += 256) qs[i] = qf[(size_t) t * NH * 512 + (size_t) (kvh * G + i / 256) * 512 + i % 256] * scale;
+            for (int i = l; i < G * 256; i += 256) {
+                // Match the prompt kernel's lane-contiguous query layout.
+                const int hq = i / 256, d = i % 256;
+                const int qi = FastKV4 ? hq * 256 + (d % 16) * 16 + d / 16 : i;
+                qs[qi] = qf[(size_t) t * NH * 512 + (size_t) (kvh * G + hq) * 512 + d] * scale;
+            }
             if (l < G) {
                 hm[l] = -INFINITY;
                 hl[l] = 0.0f;
@@ -7113,8 +7121,8 @@ void k_fattn2(sycl::queue & q, int T, const int * posd, const float * qf, const 
             float acc[G];
 #pragma unroll
             for (int hq = 0; hq < G; ++hq) acc[hq] = 0.0f;
-            for (int k0 = kb; k0 < ke; k0 += 256) {
-                const int kn = sycl::min(256, ke - k0);
+            for (int k0 = kb; k0 < ke; k0 += BK) {
+                const int kn = sycl::min(BK, ke - k0);
                 for (int kk = sgid; kk < kn; kk += 16) {
                     const int key = sl ? sl[k0 + kk] : k0 + kk;
                     float kv[16];
@@ -7123,22 +7131,22 @@ void k_fattn2(sycl::queue & q, int T, const int * posd, const float * qf, const 
                     for (int hq = 0; hq < G; ++hq) {
                         float d = 0.0f;
 #pragma unroll
-                        for (int e = 0; e < 16; ++e) d += qs[hq * 256 + lane * 16 + e] * kv[e];
+                        for (int e = 0; e < 16; ++e) d += qs[hq * 256 + (FastKV4 ? e * 16 + lane : lane * 16 + e)] * kv[e];
                         d = sycl::reduce_over_group(sg, d, sycl::plus<float>());
-                        if (lane == 0) ps[hq * 256 + kk] = d;
+                        if (lane == 0) ps[hq * BK + kk] = d;
                     }
                 }
                 sycl::group_barrier(it.get_group());
                 if (sgid < G) {  // sub-group hq: the head's softmax over this piece
                     const int hq = sgid;
                     float cm = -INFINITY;
-                    for (int kk = lane; kk < kn; kk += 16) cm = sycl::fmax(cm, ps[hq * 256 + kk]);
+                    for (int kk = lane; kk < kn; kk += 16) cm = sycl::fmax(cm, ps[hq * BK + kk]);
                     cm = sycl::reduce_over_group(sg, cm, sycl::maximum<float>());
                     const float mo = hm[hq], mn = sycl::fmax(mo, cm);
                     float su = 0.0f;
                     for (int kk = lane; kk < kn; kk += 16) {
-                        const float pv = sycl::exp(ps[hq * 256 + kk] - mn);
-                        ps[hq * 256 + kk] = pv;
+                        const float pv = sycl::exp(ps[hq * BK + kk] - mn);
+                        ps[hq * BK + kk] = pv;
                         su += pv;
                     }
                     su = sycl::reduce_over_group(sg, su, sycl::plus<float>());
@@ -7155,7 +7163,7 @@ void k_fattn2(sycl::queue & q, int T, const int * posd, const float * qf, const 
                     const int key = sl ? sl[k0 + kk] : k0 + kk;
                     const float v = kv_get(Vc + ((size_t) key * NKV + kvh) * rb, bits, l);
 #pragma unroll
-                    for (int hq = 0; hq < G; ++hq) a[hq] += ps[hq * 256 + kk] * v;
+                    for (int hq = 0; hq < G; ++hq) a[hq] += ps[hq * BK + kk] * v;
                 }
 #pragma unroll
                 for (int hq = 0; hq < G; ++hq) acc[hq] = acc[hq] * hc[hq] + a[hq];
@@ -7171,6 +7179,19 @@ void k_fattn2(sycl::queue & q, int T, const int * posd, const float * qf, const 
             }
         });
     });
+}
+
+void k_fattn2(sycl::queue & q, int T, const int * posd, const float * qf, const uint8_t * Kc, const uint8_t * Vc, int bits, const int32_t * sel,
+              const int32_t * seln, int LM, float * part, bool pinned) {
+#ifdef INK_XE_HPG
+    // With sparse indexing, both the dense prefix and each query's
+    // selected keys fit in LM. fck therefore assigns only 32 keys to
+    // each work-group. Retain the general kernel for forced dense runs.
+    static const bool fast = !getenv("Q4_KV4_DECODE") || atoi(getenv("Q4_KV4_DECODE")) != 0;
+    if (fast && pinned && bits == 4 && !getenv("Q4_DENSE") && LM <= 32 * FMAXC)
+        return k_fattn2_impl<true>(q, T, posd, qf, Kc, Vc, bits, sel, seln, LM, part);
+#endif
+    k_fattn2_impl<false>(q, T, posd, qf, Kc, Vc, bits, sel, seln, LM, part);
 }
 
 // attention of T queries at pos + t (positions from the device): a work-group per (token, KV head, key chunk) and all
@@ -9621,7 +9642,7 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
             static const bool oldatt = getenv("Q4_OLD_FATTN") != nullptr;
             if (oldatt && kv_bits_ == 16)
                 k_fattn(q_, T, f_pos_, f_qf_, (const sycl::half *) kc_[il], (const sycl::half *) vc_[il], sl, sel_n_, SEL_MAX, att_part_);
-            else k_fattn2(q_, T, f_pos_, f_qf_, kc_[il], vc_[il], kv_bits_, sl, sel_n_, SEL_MAX, att_part_);
+            else k_fattn2(q_, T, f_pos_, f_qf_, kc_[il], vc_[il], kv_bits_, sl, sel_n_, SEL_MAX, att_part_, !m_.host_pageable);
             MK("qsa attn");
             k_fattcomb(q_, T, f_pos_, f_qf_, sl, sel_n_, SEL_MAX, att_part_, xq, xd, xs);
             MK("qsa comb");
@@ -9987,7 +10008,7 @@ bool Engine::mtp_fused_run(int R, int pos0, const int32_t * toks, const float * 
             k_pool(q_, R, f_pos_, kraw_[il], kring_, L.idx_k_norm.f32(), kpl_[il], h.rope_base, h.rope_dims, h.eps);
             if (sel) index_step(il, R, pos0, f_mixed_, false, use_posp ? f_pos_ : nullptr);
             const int32_t * sl = sel ? sel_ : nullptr;
-            k_fattn2(q_, R, f_pos_, f_qf_, kc_[il], vc_[il], kv_bits_, sl, sel_n_, SEL_MAX, att_part_);
+            k_fattn2(q_, R, f_pos_, f_qf_, kc_[il], vc_[il], kv_bits_, sl, sel_n_, SEL_MAX, att_part_, !m_.host_pageable);
             k_fattcomb(q_, R, f_pos_, f_qf_, sl, sel_n_, SEL_MAX, att_part_, f_q_, f_qd_, f_qs_);
             FSegs so;
             so.add(L.wo, f_out_, D);
