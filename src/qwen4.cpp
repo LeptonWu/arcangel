@@ -2146,7 +2146,14 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
         // raw indexer keys are only read to pool their block: a ring over the last chunk (+ the block it starts in)
         const int tb = chunk > 0 ? chunk : getenv("Q4_CHUNK") ? std::max(16, atoi(getenv("Q4_CHUNK"))) : 1024;
         kring_ = (std::max(tb, 16) + 2 * h.idx_pool + 3) / h.idx_pool * h.idx_pool;
-        kr_tmp_ = dev((size_t) std::max(tb, 16) * h.idx_dim);
+#ifdef INK_XE_HPG
+        // The HC normalized rows are dead from the end of hc_mix_b until attention
+        // finishes. Keep the raw key ring and pooled keys persistent across chunks.
+        const size_t index_width = (size_t) (1 + h.idx_heads) * h.idx_dim + SEL_MAX + 1;
+        index_in_scratch_ = !m.host_pageable && tb >= 16 && index_width <= (size_t) HD &&
+                            !getenv("Q4_NO_INDEX_REUSE");
+#endif
+        if (!index_in_scratch_) kr_tmp_ = dev((size_t) std::max(tb, 16) * h.idx_dim);
     }
     for (int il = 0; il < h.n_layer + (h.has_mtp ? 1 : 0); ++il) {
         if (h.recurrent[il]) {
@@ -2157,16 +2164,16 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
             kpl_.push_back(dev((size_t) (n_ctx / h.idx_pool + 1) * h.idx_dim));
         }
     }
-    {
+    isc_ = dev((size_t) SQ * (n_ctx / h.idx_pool + 1));
+    if (h.idx_top_k + h.idx_pool - 1 > SEL_MAX) throw std::runtime_error("qwen4: indexer budget");
+    if (!index_in_scratch_) {
         const size_t TBs = chunk > 0 ? chunk : getenv("Q4_CHUNK") ? std::max(16, atoi(getenv("Q4_CHUNK"))) : 1024;
         iq_ = dev(TBs * h.idx_heads * h.idx_dim);
-        isc_ = dev((size_t) SQ * (n_ctx / h.idx_pool + 1));
         sel_ = sycl::malloc_device<int32_t>(TBs * SEL_MAX, q_);
         sel_n_ = sycl::malloc_device<int32_t>(TBs, q_);
         allocs_.push_back(sel_);
         allocs_.push_back(sel_n_);
         eng_dev_bytes += (TBs * SEL_MAX + TBs) * sizeof(int32_t);
-        if (h.idx_top_k + h.idx_pool - 1 > SEL_MAX) throw std::runtime_error("qwen4: indexer budget");
     }
     // The rollback states are idle during ordinary prefill. Pack them together so
     // medium prompts can use that memory without displacing cached experts.
@@ -2638,7 +2645,7 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
 // the batched path's scratch for chunks of tb tokens, carved from one block (256-byte aligned pieces)
 size_t Engine::scratch_bytes(int tb) const {
     const Hp & h = m_.hp;
-    const size_t TB = tb, W = 16384, HD = (size_t) h.hc * h.n_embd, D = h.n_embd;
+    const size_t TB = tb, W = scratch_width, HD = (size_t) h.hc * h.n_embd, D = h.n_embd;
     const size_t NP = TB * h.n_used, maxt = NP / NT + h.n_expert;
     auto al = [](size_t b) { return (b + 255) / 256 * 256; };
     return al(TB * HD * 4) * 2 + al(TB * D * 4) * 2 + al(TB * h.hc * 4) + al(TB * (h.hc_rank + 8) * 4) + al(TB * W * 4) * 4 + al(TB * W) +
@@ -2647,7 +2654,7 @@ size_t Engine::scratch_bytes(int tb) const {
 
 Engine::BScratch Engine::carve_scratch(uint8_t * base, int tb) const {
     const Hp & h = m_.hp;
-    const size_t TB = tb, W = 16384, HD = (size_t) h.hc * h.n_embd, D = h.n_embd;
+    const size_t TB = tb, W = scratch_width, HD = (size_t) h.hc * h.n_embd, D = h.n_embd;
     const size_t NP = TB * h.n_used, maxt = NP / NT + h.n_expert;
     size_t o = 0;
     auto take = [&](size_t b) {
@@ -2682,6 +2689,15 @@ void Engine::set_scratch(const BScratch & s) {
     b_a_ = s.a, b_b_ = s.b, b_c_ = s.c, b_d_ = s.d, b_out_ = s.out;
     b_q_ = s.q, b_qd_ = s.qd, b_qs_ = s.qs, b_wts_ = s.wts, b_ids_ = s.ids, b_meta_ = s.meta, b_ptr_ = s.ptr;
     TB_ = s.tb;
+    if (index_in_scratch_) {
+        // Bind to the current scratch, including the rollback and lent prompt
+        // regions. Decode graph capture and replay use the same small scratch.
+        const Hp & h = m_.hp;
+        kr_tmp_ = s.xn;
+        iq_ = kr_tmp_ + (size_t) s.tb * h.idx_dim;
+        sel_ = reinterpret_cast<int32_t *>(iq_ + (size_t) s.tb * h.idx_heads * h.idx_dim);
+        sel_n_ = sel_ + (size_t) s.tb * SEL_MAX;
+    }
 }
 
 // a long prompt borrows the lendable slots: emptied (cache maps on the host and the device), then their region is the
@@ -5028,17 +5044,21 @@ void Engine::index_step(int il, int T, int pos0, const float * x, bool update, c
         bool used_igemm = false;
         if (!posp && igemm && nq * nbmax >= 65536) {
             constexpr int BC = 16384;  // blocks a GEMM (scratch [SQ * NI][BC])
-            if (!ic_) {
+            // qsa_b writes attention output to b_d_ only after the last score reduction.
+            // Never retain this pointer across scratch switches or free it separately.
+            const size_t products = (size_t) nq * NI * std::min(BC, nbmax);
+            float * C = index_in_scratch_ && products <= TB_ * scratch_width ? b_d_ : ic_;
+            if (!C) {
                 try {
                     ic_ = sycl::malloc_device<float>((size_t) SQ * NI * BC, q_);
                 } catch (const sycl::exception &) {
                     ic_ = nullptr;
                 }
                 if (ic_) allocs_.push_back(ic_);
+                C = ic_;
             }
-            if (ic_) {
+            if (C) {
                 used_igemm = true;
-                float * C = ic_;
                 for (int b0 = 0; b0 < nbmax; b0 += BC) {
                     const int nb = std::min(BC, nbmax - b0);
                     using namespace oneapi::mkl;

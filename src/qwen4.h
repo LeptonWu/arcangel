@@ -172,6 +172,7 @@ private:
     static constexpr int SQ = 64;         // queries a scoring pass
     std::vector<float *> kraw_, kpl_;  // kraw_: a ring of kring_ positions
     int kring_ = 0;
+    bool index_in_scratch_ = false;
     float * kr_tmp_ = nullptr;
     float * iq_ = nullptr, * isc_ = nullptr, * ic_ = nullptr;  // ic_: the indexer's head products (long prompts)
     int32_t * sel_ = nullptr, * sel_n_ = nullptr;
@@ -279,6 +280,7 @@ private:
     uint8_t * lend_base_ = nullptr;
     uint8_t * bstage_big_ = nullptr;
     int bstage_big_n_ = 0;
+    static constexpr size_t scratch_width = 16384;  // floats per row in each of a, b, c, d
     struct BScratch {
         float * res = nullptr, * xn = nullptr, * mixed = nullptr, * inj = nullptr, * lo = nullptr, * a = nullptr, * b = nullptr;
         float * c = nullptr, * d = nullptr, * out = nullptr, * qd = nullptr, * qs = nullptr, * wts = nullptr;
