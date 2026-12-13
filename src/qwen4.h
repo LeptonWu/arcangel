@@ -161,6 +161,8 @@ private:
     void attend(int il, int T, int pos0, const float * qf, float * att);
     void attend_dec(int il, int T, int pos0, const float * qf, float * att, int toff = 0);
     void attend_prefill(int il, int T, int pos0, const float * qf, float * att);
+    template <bool FastKV4>
+    void attend_prefill_impl(int il, int T, int pos0, const float * qf, float * att);
 #ifndef INK_NO_XMX
     void attend_xmx(int il, int T, int pos0, const float * qf, float * att);
 #endif

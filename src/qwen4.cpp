@@ -4787,12 +4787,22 @@ void Engine::attend_dec(int il, int T, int pos0, const float * qf, float * att, 
 // Prompt attention without chunk-split partials: 1 work-group of 256 per (query, KV head), handling all G=8 query heads
 // together so each quantized K/V row is decoded once per 64-key tile.
 void Engine::attend_prefill(int il, int T, int pos0, const float * qf, float * att) {
+#ifdef INK_XE_HPG
+    static const bool fast = !getenv("Q4_KV4_PREFILL") || atoi(getenv("Q4_KV4_PREFILL")) != 0;
+    if (fast && kv_bits_ == 4 && !m_.host_pageable)
+        return attend_prefill_impl<true>(il, T, pos0, qf, att);
+#endif
+    attend_prefill_impl<false>(il, T, pos0, qf, att);
+}
+
+template <bool FastKV4>
+void Engine::attend_prefill_impl(int il, int T, int pos0, const float * qf, float * att) {
     const Hp & h = m_.hp;
     const int NH = h.n_head, NKV = h.n_head_kv, HDm = h.head_dim;
     constexpr int G = 8, BK = 64;
     if (NH / NKV != G || HDm != 256) throw std::runtime_error("qwen4: attention shape");
     const uint8_t * Kc = kc_[il], * Vc = vc_[il];
-    const int bits = kv_bits_;
+    const int bits = FastKV4 ? 4 : kv_bits_;
     const size_t rb = kv_rb(bits);
     const int32_t * sel_arr = sel_on_ ? sel_ : nullptr, * seln = sel_n_;
     const int LM = SEL_MAX;
@@ -4809,7 +4819,10 @@ void Engine::attend_prefill(int il, int T, int pos0, const float * qf, float * a
             const int32_t * sl = sel_arr ? sel_arr + (size_t) t * LM : nullptr;
             for (int i = l; i < G * 256; i += 256) {
                 const int hq = i / 256, d = i % 256;
-                qs[i] = qf[(size_t) t * NH * 512 + (size_t) (kvh * G + hq) * 512 + d] * scale;
+                // Transpose each 16x16 query tile in local memory so adjacent
+                // lanes read adjacent floats in every dot-product iteration.
+                const int qi = FastKV4 ? hq * 256 + (d % 16) * 16 + d / 16 : i;
+                qs[qi] = qf[(size_t) t * NH * 512 + (size_t) (kvh * G + hq) * 512 + d] * scale;
             }
             if (l < G) {
                 sm[l] = -INFINITY;
@@ -4826,7 +4839,8 @@ void Engine::attend_prefill(int il, int T, int pos0, const float * qf, float * a
                     kv_get16(Kc + ((size_t) skey[kk] * NKV + kvh) * rb, bits, lane * 16, kv);
                     for (int hq = 0; hq < G; ++hq) {
                         float d = 0.0f;
-                        for (int e = 0; e < 16; ++e) d += qs[hq * 256 + lane * 16 + e] * kv[e];
+                        for (int e = 0; e < 16; ++e)
+                            d += qs[hq * 256 + (FastKV4 ? e * 16 + lane : lane * 16 + e)] * kv[e];
                         d = sycl::reduce_over_group(sg, d, sycl::plus<float>());
                         if (lane == 0) ps[hq * BK + kk] = d;
                     }
@@ -4856,7 +4870,20 @@ void Engine::attend_prefill(int il, int T, int pos0, const float * qf, float * a
                 }
                 sycl::group_barrier(it.get_group());
                 float a[G] = {};
-                for (int kk = 0; kk < kn; ++kk) {
+                int kk = 0;
+                if constexpr (FastKV4) {
+                    // Issue four independent value loads, preserving the accumulation order.
+                    for (; kk + 4 <= kn; kk += 4) {
+                        float vs[4];
+#pragma unroll
+                        for (int i = 0; i < 4; ++i)
+                            vs[i] = kv_get(Vc + ((size_t) skey[kk + i] * NKV + kvh) * rb, bits, l);
+#pragma unroll
+                        for (int i = 0; i < 4; ++i)
+                            for (int hq = 0; hq < G; ++hq) a[hq] += ps[hq * BK + kk + i] * vs[i];
+                    }
+                }
+                for (; kk < kn; ++kk) {
                     const float v = kv_get(Vc + ((size_t) skey[kk] * NKV + kvh) * rb, bits, l);
                     for (int hq = 0; hq < G; ++hq) a[hq] += ps[hq * BK + kk] * v;
                 }
