@@ -38,8 +38,9 @@ from jinja2.sandbox import ImmutableSandboxedEnvironment
 from tokenizers import Tokenizer
 
 try:
-    from . import web_search
+    from . import prompt_filter, web_search
 except ImportError:
+    import prompt_filter
     import web_search
 
 HERE = Path(__file__).resolve().parent
@@ -1085,6 +1086,17 @@ class Server:
         tavily_sock = getattr(args, "tavily_unix_socket", None) or None
         daily_cap = int(getattr(args, "tavily_daily_cap", 35))
         self.tavily = web_search.TavilyClient(key_files=key_files, unix_socket=tavily_sock, daily_cap=daily_cap)
+        pf_cfg = getattr(args, "prompt_filter_config", None) or None
+        pf_path = prompt_filter.resolve_config_path(pf_cfg, model_path=getattr(args, "model", None))
+        self.prompt_filter = prompt_filter.PromptFilter.from_file(pf_path)
+        if self.prompt_filter is not None and self.prompt_filter.active:
+            n_active = sum(1 for r in self.prompt_filter.rules if r.enabled)
+            print(f"prompt_filter: loaded {n_active} active rule(s) (mode={self.prompt_filter.mode}) from {pf_path}", flush=True)
+        elif pf_path is not None:
+            if self.prompt_filter is None:
+                print(f"prompt_filter: config not found at {pf_path}; disabled", flush=True)
+            else:
+                print(f"prompt_filter: disabled in {pf_path}", flush=True)
         # running totals for GET /stats (the Omarchy panel's speed line); written only while holding GPU turn
         self.stats = {"started": int(time.time()), "requests": 0, "prompt_tokens": 0, "completion_tokens": 0,
                       "gen_s": 0.0, "last": None, "last_at": None}
@@ -1946,6 +1958,9 @@ def make_handler(server, public=False):
             return {"finish": final_res.get("finish", "stop"), "tool_calls": final_res.get("tool_calls", []), "timing": agg_timing}
 
         def _serve_chat_completion(self, body):
+            pf = getattr(server, "prompt_filter", None)
+            if pf is not None:
+                body = pf.apply(body, self.headers, public=public)
             cid = "chatcmpl-" + uuid.uuid4().hex[:24]
             created = int(time.time())
             stream = bool(body.get("stream"))
@@ -2238,6 +2253,11 @@ def main():
                     help="burst web searches allowed on --public-unix-socket (default: 3)")
     ap.add_argument("--no-public-search", action="store_true",
                     help="disable web_search on --public-unix-socket")
+    ap.add_argument(
+        "--prompt-filter-config",
+        default=os.environ.get("ARCANGEL_PROMPT_FILTER_CONFIG") or None,
+        help="optional JSON config file for client-filtered system prompt injection (default: <model>.prompt_filter.json or prompt_filter.json in model dir; set 'off' to disable)",
+    )
     ap.add_argument("--name", default="inkling-2-mini")
     ap.add_argument("--reasoning-effort", default="low")
     ap.add_argument("--temperature", type=float, default=1.0)

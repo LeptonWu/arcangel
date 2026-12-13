@@ -52,6 +52,7 @@ for v in ARCANGEL_TP ARCANGEL_TP_DEVS ARCANGEL_TP_P2P; do [ -n "${!v}" ] && expo
 [ -n "$ARCANGEL_STASH_RAM_GB" ] && args+=(--stash-ram-gb "$ARCANGEL_STASH_RAM_GB")
 [ -n "$ARCANGEL_TAVILY_KEY_FILE" ] && args+=(--tavily-key-file "$ARCANGEL_TAVILY_KEY_FILE")
 [ -n "$ARCANGEL_TAVILY_UNIX_SOCKET" ] && args+=(--tavily-unix-socket "$ARCANGEL_TAVILY_UNIX_SOCKET")
+[ -n "$ARCANGEL_PROMPT_FILTER_CONFIG" ] && args+=(--prompt-filter-config "$ARCANGEL_PROMPT_FILTER_CONFIG")
 # Optional: disable 100% single-core busy-wait on Intel Linux xe by falling back to kernel user-fence
 # wait after a 500us poll (safe no-op on i915/WDDM; configurable via ARCANGEL_DISABLE_BUSY_LOOP=1 or
 # --disable-busy-loop).

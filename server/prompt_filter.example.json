@@ -1,0 +1,60 @@
+{
+  "enabled": true,
+  "mode": "first",
+  "skip_compaction": true,
+  "rules": [
+    {
+      "name": "windows-chromium",
+      "enabled": true,
+      "match": {
+        "os": "windows",
+        "browser": ["chrome", "edge"],
+        "scope": "all"
+      },
+      "position": "append",
+      "system_prompt": "Client context: Windows desktop web browser. Prefer concise step-by-step explanations and standard Windows paths or PowerShell examples when discussing local commands."
+    },
+    {
+      "name": "macos-safari",
+      "enabled": true,
+      "match": {
+        "os": "macos",
+        "browser": "safari",
+        "scope": "all"
+      },
+      "position": "append",
+      "system_prompt": "Client context: macOS Safari user. Prefer macOS/zsh-friendly examples when giving local command instructions."
+    },
+    {
+      "name": "mobile-browsers",
+      "enabled": true,
+      "match": {
+        "os": ["ios", "android"],
+        "browser": "*",
+        "scope": "all"
+      },
+      "position": "append",
+      "system_prompt": "Client context: mobile browser screen. Keep responses compact, avoid wide tables, and summarize key takeaways first."
+    },
+    {
+      "name": "linux-firefox",
+      "enabled": true,
+      "match": {
+        "os": "linux",
+        "browser": "firefox",
+        "scope": "all"
+      },
+      "position": "append",
+      "system_prompt": "Client context: Linux Firefox user."
+    },
+    {
+      "name": "windows-fallback",
+      "enabled": false,
+      "match": {
+        "os": "windows"
+      },
+      "position": "append",
+      "system_prompt": "Optional fallback prompt for any other Windows client (disabled by default)."
+    }
+  ]
+}
