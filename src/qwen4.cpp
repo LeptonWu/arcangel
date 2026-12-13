@@ -1015,6 +1015,7 @@ constexpr int XMT = Q4_XMT, XT = 32 * XMT, XR = 64, XK = 128, NSN = XR / XN;
 constexpr int ETILE = XT;  // pairs per expert tile
 
 struct XArgs {
+    Q8 quantized;  // optional gate/up output for int8 down projection (no sums needed)
     // weights: dense (base == nullptr: w + aux planes) or per tile
     const uint8_t * w = nullptr, * wa = nullptr, * wa2 = nullptr;
     size_t rb = 0, arb = 0, arb2 = 0;
@@ -1258,7 +1259,8 @@ void mm_lib(sycl::queue & q, const Wt & w, const float * x, int ntok, float * y,
 // int8 XMX for the expert formats (IQ3_XXS, IQ3_S, IQ4_XS: one scale per 32 values, no min): the decoded weight words are
 // already 4 int8 values along k, the packed B layout; activations int8 per 32-value block (quant_x). Per block: an
 // int32 product, rescaled by (activation scale x weight scale) into the float accumulator.
-template <uint32_t T> void k_xmm8(sycl::queue & q, const XArgs a, int ntiles, const Q8 & x8) {
+enum Xmm8Path { X8_DEFAULT = 0, X8_GATE = 1, X8_DOWN = 2 };
+template <uint32_t T, int Path = X8_DEFAULT> void k_xmm8(sycl::queue & q, const XArgs a, int ntiles, const Q8 & x8) {
     static_assert(T == q::IQ3_XXS || T == q::IQ3_S || T == q::IQ4_XS || T == q::Q8_0R || T == IQ3_XXSR || T == IQ3_SR || T == IQ4_XSR,
                   "int8 XMX: single-scale formats");
     const int rtiles = (a.rows + XR - 1) / XR;
@@ -1305,6 +1307,7 @@ template <uint32_t T> void k_xmm8(sycl::queue & q, const XArgs a, int ntiles, co
                 p0 = ti * XT;
                 cnt = sycl::min(XT, a.ntok - p0);
             }
+            const int active = Path ? (cnt + 7) / 8 * 8 : XT;
             const int sm = sgid / NSN, sn = sgid % NSN;
 #ifdef Q4_XMM8_STMP
             const int lane = (int) sg.get_local_id()[0];
@@ -1326,7 +1329,8 @@ template <uint32_t T> void k_xmm8(sycl::queue & q, const XArgs a, int ntiles, co
             auto pC = sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(sC);
 #endif
             const int n = t % XR, stp = t / XR;
-            const int r = row_base + n;
+            // Fused gate and up use 32 rows each in the same group.
+            const int r = Path == X8_GATE ? rt * 32 + n % 32 + (n >= 32 ? a.split : 0) : row_base + n;
             RowRef rr{nullptr, nullptr, nullptr};
             if (r < a.rows) {
                 if (a.base) {
@@ -1339,7 +1343,7 @@ template <uint32_t T> void k_xmm8(sycl::queue & q, const XArgs a, int ntiles, co
             const int nb = a.cols / 32;
             for (int k0 = 0; k0 < a.cols; k0 += XK) {
                 // activations: XT rows x XK int8 (16 bytes an item) and their block scales
-                for (int i = t; i < XT * XK / 16; i += WG) {
+                for (int i = t; i < active * XK / 16; i += WG) {
                     const int u = i / (XK / 16), c = k0 + (i % (XK / 16)) * 16;
                     sycl::int4 v(0);
                     if (u < cnt) {
@@ -1348,7 +1352,7 @@ template <uint32_t T> void k_xmm8(sycl::queue & q, const XArgs a, int ntiles, co
                     }
                     *(sycl::int4 *) &sA[u * XK + (i % (XK / 16)) * 16] = v;
                 }
-                for (int i = t; i < XT * 4; i += WG) {
+                for (int i = t; i < active * 4; i += WG) {
                     const int u = i / 4, kb = i % 4;
                     float d = 0.0f;
                     if (u < cnt) {
@@ -1371,6 +1375,7 @@ template <uint32_t T> void k_xmm8(sycl::queue & q, const XArgs a, int ntiles, co
                 sycl::group_barrier(it.get_group());
 #pragma unroll
                 for (int kb = 0; kb < XK / 32; ++kb) {
+                    if (Path && sm * XMT * 8 >= cnt) continue;
                     xmx::joint_matrix<sycl::sub_group, int8_t, xmx::use::b, 32, XN, xmx::layout::ext_intel_packed> mb;
                     xmx::joint_matrix_load(sg, mb, pB + (size_t) kb * 8 * XR * 4 + sn * (4 * XN), 4 * XR);
 #pragma unroll
@@ -1407,10 +1412,49 @@ template <uint32_t T> void k_xmm8(sycl::queue & q, const XArgs a, int ntiles, co
                 sycl::group_barrier(it.get_group());
             }
 #ifndef Q4_XMM8_STMP
+#ifdef INK_XE_HPG
+            if constexpr (Path == X8_DOWN) {
+                for (int m = 0; m < XMT; ++m) {
+                    const int tok0 = (sm * XMT + m) * 8;
+                    if (tok0 >= cnt) continue;
+                    sycl::ext::intel::experimental::matrix::joint_matrix_apply(sg, acc[m], [&](float & f, size_t row, size_t col) {
+                        const int u = tok0 + (int) row, rr2 = row_base + sn * XN + (int) col;
+                        if (u < cnt && rr2 < a.rows) a.y[(size_t) (p0 + u) * a.ldy + rr2] = a.alpha * f;
+                    });
+                }
+                return;
+            }
+#endif
             for (int m = 0; m < XMT; ++m)
                 if ((sm * XMT + m) * 8 < cnt)
                     xmx::joint_matrix_store(sg, acc[m], pC + (sgid * XMT + m) * (8 * XN), XN, xmx::layout::row_major);
             sycl::group_barrier(it.get_group());
+#endif
+#ifdef INK_XE_HPG
+            // The eight lanes each read four gate/up pairs from sC.
+            // Their common scale covers the same 32 channels as k_act_quant_x.
+            if constexpr (Path == X8_GATE) {
+                const int lane = (int) sg.get_local_id()[0];
+                for (int u = sgid; u < cnt; u += WG / XSG) {
+                    const int base = ((u / (8 * XMT)) * NSN * XMT + (u / 8) % XMT) * 8 * XN + (u % 8) * XN + lane;
+                    const int stride = XMT * 8 * XN;
+                    float v[4];
+                    float peak = 0.0f;
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        v[k] = silu(sC[base + k * stride]) * sC[base + (4 + k) * stride];
+                        peak = sycl::fmax(peak, sycl::fabs(v[k]));
+                    }
+                    peak = sycl::reduce_over_group(sg, peak, sycl::maximum<float>());
+                    const float d = peak / 127.0f, id = d > 0.0f ? 1.0f / d : 0.0f;
+                    const int blk = (p0 + u) * (a.split / 32) + rt;
+                    if (lane == 0) a.quantized.d[blk] = d;
+#pragma unroll
+                    for (int k = 0; k < 4; ++k)
+                        a.quantized.q[blk * 32 + lane + k * 8] = (int8_t) sycl::round(v[k] * id);
+                }
+                return;
+            }
 #endif
             for (int i = t; i < XT * XR; i += WG) {
                 const int u = i / XR, nn = i % XR;
@@ -1422,7 +1466,21 @@ template <uint32_t T> void k_xmm8(sycl::queue & q, const XArgs a, int ntiles, co
     });
 }
 
-void xmm8(sycl::queue & q, uint32_t kt, const XArgs & a, int ntiles, const Q8 & x8) {
+void xmm8(sycl::queue & q, uint32_t kt, const XArgs & a, int ntiles, const Q8 & x8, int path = 0) {
+#if defined(INK_XE_HPG) && !defined(Q4_XMM8_STMP)
+    if (path) {
+        auto run = [&](auto typ) {
+            constexpr uint32_t F = decltype(typ)::value;
+            if (path == X8_GATE) k_xmm8<F, X8_GATE>(q, a, ntiles, x8);
+            else k_xmm8<F, X8_DOWN>(q, a, ntiles, x8);
+        };
+        switch (kt) {
+            case IQ3_XXSR: return run(std::integral_constant<uint32_t, IQ3_XXSR>{});
+            case IQ3_SR: return run(std::integral_constant<uint32_t, IQ3_SR>{});
+            case IQ4_XSR: return run(std::integral_constant<uint32_t, IQ4_XSR>{});
+        }
+    }
+#endif
     switch (kt) {
         case q::IQ3_XXS: k_xmm8<q::IQ3_XXS>(q, a, ntiles, x8); break;
         case q::IQ3_S: k_xmm8<q::IQ3_S>(q, a, ntiles, x8); break;
@@ -5877,16 +5935,32 @@ void Engine::moe_b(int il, int T, const float * x, float * out) {
             a.xrow = md + NP;
             a.y = gu;
             a.ldy = 2 * (size_t) FF;
+            Q8 down_input = q8;
+            int gate_path = 0, down_path = 0;
+#if defined(INK_XE_HPG) && !defined(Q4_XMM8_STMP)
+            static const int mode = getenv("Q4_X8_FUSE") ? atoi(getenv("Q4_X8_FUSE")) : X8_GATE | X8_DOWN;
+            auto repacked = [](uint32_t f) { return f == IQ3_XXSR || f == IQ3_SR || f == IQ4_XSR; };
+            if (mode && x8_gu && x8_dn && !m_.host_pageable && FF == 512 &&
+                repacked(L.gate_exps.ktype) && repacked(L.down_exps.ktype)) {
+                gate_path = mode & X8_GATE;
+                down_path = mode & X8_DOWN;
+            }
+            if (gate_path) {
+                // Keep the gate projection's packed input live until all groups finish.
+                down_input = {(int8_t *) b_b_, b_b_ + (size_t) NP * FF / 4, nullptr};
+                a.quantized = down_input;
+            }
+#endif
             if (x8_gu) {
                 quant_x(q_, x, T * D, q8);
-                xmm8(q_, L.gate_exps.ktype, a, nt, q8);
+                xmm8(q_, L.gate_exps.ktype, a, nt, q8, gate_path);
             } else {
                 xmm(q_, L.gate_exps.ktype, a, nt);
             }
             tk(3);
             sycl::half * acth = (sycl::half *) b_q_;  // NP * FF halves = T * 8192 bytes
             if (x8_dn) {
-                k_act_quant_x(q_, gu, n_act, FF, q8);
+                if (!a.quantized.q) k_act_quant_x(q_, gu, n_act, FF, q8);
             } else {
                 q_.parallel_for(sycl::range<1>((size_t) n_act * FF), [=](sycl::id<1> i) {
                     const size_t p = i[0] / FF, j = i[0] % FF;
@@ -5906,7 +5980,7 @@ void Engine::moe_b(int il, int T, const float * x, float * out) {
             tk(4);
             if (x8_dn) {
                 b.xh = nullptr;
-                xmm8(q_, L.down_exps.ktype, b, nt, q8);
+                xmm8(q_, L.down_exps.ktype, b, nt, down_input, down_path);
             } else {
                 xmm(q_, L.down_exps.ktype, b, nt);
             }
