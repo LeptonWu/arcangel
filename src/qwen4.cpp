@@ -3682,14 +3682,26 @@ const std::vector<float> & Engine::prefill(const std::vector<int32_t> & toks, in
         }
     } lend_guard{this, use_prompt};
 #ifdef INK_XE_HPG
+    // On a cold short prompt the permanent cache still holds the initial
+    // experts. Populate empty loans during routing and publish scores once.
+    // Keep the original path for explicit cache policies and full MTP prefill.
+    static const bool tiny = !getenv("Q4_TINY_FILL") || atoi(getenv("Q4_TINY_FILL")) != 0;
+    const bool seed = tiny && !did_lend && n >= 64 && n <= TB_ && !bstage_big_ &&
+                      (!getenv("Q4_MTP_KEYS") || atoi(getenv("Q4_MTP_KEYS"))) &&
+                      !getenv("Q4_MTP_HOSTCACHE") && !getenv("Q4_HOSTCACHE") && !getenv("Q4_KV_LOAN");
     const bool early = did_lend && n_ctx_ >= 8192 && early_fill(std::min(n, TB_));
-    const bool init_cache = !all && !fused_ && (early || (did_lend && loan_first(n_ctx_))) &&
+    const bool init_cache = !all && !fused_ && (early || seed || (did_lend && loan_first(n_ctx_))) &&
                             lend_ && kv_bits_ == 4 && repacked &&
                             !m_.host_pageable && can_fuse_ && fused_on() && !hook && !getenv("Q4_FTEST") &&
                             !supports_cpu_moe(m_, (int) slots_l_.size());
     // protect_kv already reserved the entire request. Make the remaining
     // loan slots available to the first chunk instead of waiting for refresh.
-    if (init_cache && early) fused_alloc();
+    if (init_cache && (seed || early)) fused_alloc();
+    // Some layers have no loans at small capacities. Those layers can
+    // still populate unused permanent slots before the first multiply.
+    const bool seed_short = init_cache && seed && dcache_;
+#else
+    const bool seed_short = false;
 #endif
     toks_.insert(toks_.end(), toks.begin(), toks.end());
     // the n-gram rows of the next chunk are read (host, file-backed) while the GPU runs this one
@@ -3705,7 +3717,7 @@ const std::vector<float> & Engine::prefill(const std::vector<int32_t> & toks, in
             std::vector<float> & dst = pb[(k + 1) % 2];
             fut = std::async(std::launch::async, [this, &dst, pos0, i2, T2] { ple_rows(pos0 + i2, T2, dst); });
         }
-        forward_b(toks.data() + i, T, pos0 + i, all && i + T == n);
+        forward_b(toks.data() + i, T, pos0 + i, all && i + T == n, seed_short);
         // the MTP block reads every prompt position (its KV): rows (x_p, h_{p-1})
         if (m_.hp.has_mtp && !all && !getenv("Q4_NO_MTP")) {
             const size_t HD = (size_t) m_.hp.hc * m_.hp.n_embd;
@@ -3733,8 +3745,8 @@ const std::vector<float> & Engine::prefill(const std::vector<int32_t> & toks, in
         // For a warm medium prompt the GPU can retain its current slots
         // while the host updates routing counts for subsequent admissions.
         static const bool keep = !getenv("Q4_KEEP_MEDIUM") || atoi(getenv("Q4_KEEP_MEDIUM")) != 0;
-        const bool scores_only = keep && use_prompt && !m_.host_pageable && dcache_ && n < rmin;
-        refresh_cache(!dcache_ || n >= rmin || did_lend || (use_prompt && !m_.host_pageable), scores_only);
+        const bool scores_only = seed_short || (keep && use_prompt && !m_.host_pageable && dcache_ && n < rmin);
+        refresh_cache(seed_short || !dcache_ || n >= rmin || did_lend || (use_prompt && !m_.host_pageable), scores_only);
 #else
         refresh_cache(!dcache_ || n >= rmin);
 #endif
@@ -3743,7 +3755,7 @@ const std::vector<float> & Engine::prefill(const std::vector<int32_t> & toks, in
     return logits_host_;
 }
 
-void Engine::forward_b(const int32_t * toks, int T, int pos0, bool all) {
+void Engine::forward_b(const int32_t * toks, int T, int pos0, bool all, bool seed_short) {
     const Hp & h = m_.hp;
     const int D = h.n_embd, HD = h.hc * D;
     static const bool prof = getenv("Q4_PROF") != nullptr;
@@ -3814,7 +3826,7 @@ void Engine::forward_b(const int32_t * toks, int T, int pos0, bool all) {
         hc_combine_b(T, b_res_, b_out_, b_inj_);
         hc_mix_b(T, b_res_, L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, b_mixed_, b_inj_);
         tick(1);
-        moe_b(il, T, b_mixed_, b_out_);
+        moe_b(il, T, b_mixed_, b_out_, seed_short);
         tick(4);
         hc_combine_b(T, b_res_, b_out_, b_inj_);
     }
@@ -5833,7 +5845,7 @@ static void kcopy(sycl::queue & q, void * dst, const void * src, size_t bytes) {
     q.parallel_for(sycl::range<1>(bytes / 4), [=](sycl::id<1> i) { d4[i] = s4[i]; });
 }
 
-void Engine::moe_b(int il, int T, const float * x, float * out) {
+void Engine::moe_b(int il, int T, const float * x, float * out, bool seed_short) {
     const Hp & h = m_.hp;
     const Layer & L = m_.layers[il];
     const int D = h.n_embd, NE = h.n_expert, NU = h.n_used, FF = h.n_ff_exp;
@@ -5989,19 +6001,30 @@ void Engine::moe_b(int il, int T, const float * x, float * out) {
 #endif
     int host_tiles = 0, local_tiles = 0, next_host = 0, next_local = 0;
 #ifdef INK_XE_HPG
-    // Empty KV loans can hold the most frequently reused experts before
+    // A short first prompt can skip the later weight refresh. Longer
+    // chunks only stage experts reused across multiple tiles before
     // their first multiply. Routing waited for the preceding layer, so its
     // pinned copy descriptors are free. Refresh publishes the map after prefill.
-    if (loan_ptrs_ && lent_ && early_fill(T) && il < nld_ && zerocopy && !pf_on_ &&
-        slots_l_[il] > base_slots_[il] && slot_e_[il][base_slots_[il]] < 0) {
+    const int base = loan_ptrs_ && il < nld_ ? base_slots_[il] : slots_l_[il];
+    const bool empty_loan = base < slots_l_[il] && slot_e_[il][base] < 0;
+    if (il < nld_ && zerocopy && !pf_on_ && (seed_short || (empty_loan && lent_ && early_fill(T)))) {
         std::vector<int> order;
         for (int e = 0; e < NE; ++e)
-            if (cnt[e] > tile && cmap_[il][e] < 0) order.push_back(e);
+            if (cnt[e] > (seed_short ? 0 : tile) && cmap_[il][e] < 0) order.push_back(e);
         std::sort(order.begin(), order.end(), [&](int a, int b) { return cnt[a] > cnt[b]; });
         reserve_refresh_jobs();
         size_t njobs = 0, i = 0;
-        for (int sl = base_slots_[il]; sl < slots_l_[il] && i < order.size(); ++sl)
+        for (int sl = base; sl < slots_l_[il] && i < order.size(); ++sl)
             if (slot_e_[il][sl] < 0) queue_expert(il, sl, order[i++], njobs);
+        // A short first prompt skips the usual post-prompt weight refresh.
+        // If loans are scarcer than permanent slots outside the workspace,
+        // also replace startup experts that no token in this layer needs.
+        if (seed_short && slots_l_[il] - base < S1_l_[il]) {
+            for (int sl = 0; sl < base && i < order.size(); ++sl) {
+                const int e = slot_e_[il][sl];
+                if (e < 0 || !cnt[e]) queue_expert(il, sl, order[i++], njobs);
+            }
+        }
         copy_experts(njobs);
     }
     // Spread zero-copy tiles across the launch so work on resident experts can

@@ -152,14 +152,14 @@ private:
     void moe(int il, const float * x, float * out);
     void ple(const float * res_in, float * res, int pos);
     // batched path (T tokens from pos0)
-    void forward_b(const int32_t * toks, int T, int pos0, bool all);
+    void forward_b(const int32_t * toks, int T, int pos0, bool all, bool seed_short);
     void hc_mix_b(int T, const float * res, const Wt & norm, const Wt & down, const Wt & up, float * mixed, float * inject);
     void hc_combine_b(int T, float * res, const float * out, const float * inject);
     void ple_b(int T, int pos0, float * res);
     void deltanet_b(int il, int T, const float * x, float * out);
     // A null output builds just the prompt KV and index history.
     void qsa_b(int il, int T, int pos0, const float * x, float * out);
-    void moe_b(int il, int T, const float * x, float * out);
+    void moe_b(int il, int T, const float * x, float * out, bool seed_short = false);
     void attend(int il, int T, int pos0, const float * qf, float * att);
     void attend_dec(int il, int T, int pos0, const float * qf, float * att, int toff = 0);
     void attend_prefill(int il, int T, int pos0, const float * qf, float * att);
