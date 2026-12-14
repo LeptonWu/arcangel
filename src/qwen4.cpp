@@ -2145,7 +2145,10 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
                 const double extra = margin_env ? 0.0 : double(graph_mb << 20) / per_slot;
                 if (getenv("Q4_PROF"))
                     std::fprintf(stderr, "qwen4: 4K estimated slots %.1f total, %.1f after lending\n", s_tot - extra, S - extra);
-                if (s_tot - extra >= min_tot && S - extra >= 40.0) {
+                // With 128K KV4, lending the 4K prompt workspace leaves about
+                // 35 slots per layer. Keep the total cache floor and graph reserve.
+                const bool long_kv4 = !m.host_pageable && kv_bits_ == 4 && n_ctx > 98304 && n_ctx <= 131072;
+                if (s_tot - extra >= min_tot && S - extra >= (long_kv4 ? 35.0 : 40.0)) {
                     if (!margin_env) def_margin_mb += graph_mb;
                     chunk = tb;
                     break;
@@ -2780,7 +2783,10 @@ void Engine::set_scratch(const BScratch & s) {
 void Engine::init_kv_loans() {
 #ifdef INK_XE_HPG
     const Hp & h = m_.hp;
-    const int cap = getenv("Q4_KV_LOAN") ? atoi(getenv("Q4_KV_LOAN")) : 16;
+    // The larger KV allocation displaces permanent experts. Reuse its
+    // unwritten rows until the prefix needs them, with the same repayment rules.
+    const int default_cap = n_ctx_ > 98304 && n_ctx_ <= 131072 ? 24 : 16;
+    const int cap = getenv("Q4_KV_LOAN") ? atoi(getenv("Q4_KV_LOAN")) : default_cap;
     const auto gk = m_.layers[0].gate_exps.ktype;
     if (gk != IQ3_XXSR && gk != IQ3_SR && gk != IQ4_XSR) return;
     if (cap <= 0 || m_.host_pageable || kv_bits_ != 4 || !lend_ || n_ctx_ < 8192 ||
