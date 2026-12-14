@@ -94,7 +94,7 @@ void * ink_open(const char * path, int n_ctx, int prompt_chunk, int kv_bits) {
         if (h->file->find("general.architecture") && h->file->get("general.architecture").s == "qwen4exp") {
             h->file.reset();  // the Qwen4 model maps both shards itself
             h->q.emplace(ink::make_queue());
-            h->q4m = std::make_unique<ink::qwen4::Model>(*h->q, path);
+            h->q4m = std::make_unique<ink::qwen4::Model>(*h->q, path, n_ctx, kv_bits);
             h->q4 = std::make_unique<ink::qwen4::Engine>(*h->q, *h->q4m, n_ctx, prompt_chunk, kv_bits == 8 || kv_bits == 4 ? kv_bits : 16);
             return h.release();
         }

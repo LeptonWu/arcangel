@@ -1749,7 +1749,7 @@ void repack_experts_k(uint32_t type, const uint8_t * src, uint8_t * dst, int col
     for (auto & x : th) x.join();
 }
 
-Model::Model(sycl::queue & q, const std::string & path) : q_(q) {
+Model::Model(sycl::queue & q, const std::string & path, int n_ctx, int kv_bits) : q_(q) {
     f0_ = std::make_unique<GgufFile>(path);
     const GgufFile & f = *f0_;
     if (f.get("general.architecture").s != "qwen4exp") throw std::runtime_error("qwen4: not a qwen4exp model");
@@ -1812,7 +1812,8 @@ Model::Model(sycl::queue & q, const std::string & path) : q_(q) {
     hp.n_vocab = (int) need(f, "token_embd.weight").ne[1];
 
     // placement: experts in pinned host memory (read by the GPU over PCIe), or hybrid pinned + pageable host memory when
-    // host experts exceed NEO's ~50% RAM host-USM ceiling, everything else in VRAM
+    // host experts exceed NEO's ~50% RAM host-USM ceiling. Leave room for the optional embedding below.
+    bool pin_embedding = false;
     layer_pageable.assign(blocks, 0);
     {
         uint64_t exp_bytes = 0;
@@ -1825,6 +1826,17 @@ Model::Model(sycl::queue & q, const std::string & path) : q_(q) {
         }
         const long pages = sysconf(_SC_PHYS_PAGES), psize = sysconf(_SC_PAGE_SIZE);
         const uint64_t phys_ram = (pages > 0 && psize > 0) ? (uint64_t) pages * (uint64_t) psize : 0;
+#ifdef INK_XE_HPG
+        // Decode reads a single row per token from this table. Keep the dense
+        // output projection in VRAM and spend the freed space on hot experts.
+        const auto & emb = need(f, "token_embd.weight");
+        const auto gate = need(f, "blk.0.ffn_gate_exps.weight").type;
+        const int bits = getenv("Q4_KV") ? atoi(getenv("Q4_KV")) : kv_bits;
+        pin_embedding = n_ctx > 0 && bits == 4 && hp.has_mtp && hp.idx_pool == 4 &&
+                        emb.type == q::IQ4_NL && (gate == q::IQ3_XXS || gate == q::IQ3_S || gate == q::IQ4_XS) &&
+                        exp_bytes + emb.n_bytes <= (uint64_t) ((double) phys_ram * 0.45) &&
+                        (!getenv("Q4_HOST_EMBED") || atoi(getenv("Q4_HOST_EMBED")) != 0);
+#endif
         if (const char * hm = getenv("Q4_HOST_MALLOC")) {
             host_pageable = atoi(hm) != 0;
             layer_pageable.assign(blocks, host_pageable ? 1 : 0);
@@ -1971,7 +1983,7 @@ Model::Model(sycl::queue & q, const std::string & path) : q_(q) {
     };
     auto dev = [&](const std::string & n) { return load(need(f, n), false); };
     auto opt = [&](const std::string & n) { const GgufTensor * t = f.tensor(n); return t ? load(*t, false) : Wt{}; };
-    tok_embd = dev("token_embd.weight");
+    if (!pin_embedding || host_pageable) tok_embd = dev("token_embd.weight");
     output = dev("output.weight");
     out_hc_norm = dev("output_hc_norm.weight");
     out_hc_down = dev("output_hc_down.weight");
@@ -2033,6 +2045,18 @@ Model::Model(sycl::queue & q, const std::string & path) : q_(q) {
         }
         (void) opt;
     }
+    if (pin_embedding && !host_pageable) {
+        // Give the experts priority if the driver cannot pin both.
+        const auto & emb = need(f, "token_embd.weight");
+        try {
+            tok_embd = load(emb, true);
+            std::fprintf(stderr, "qwen4: pinned token embedding (%.1f MiB)\n", emb.n_bytes / 1048576.0);
+        } catch (const sycl::exception &) {
+            tok_embd = load(emb, false);
+        } catch (const std::runtime_error &) {
+            tok_embd = load(emb, false);
+        }
+    }
     const GgufTensor & pt = need(*f1_, "per_layer_token_embd.weight");
     ple_table = pt.data;
     ple_type = pt.type;
@@ -2077,7 +2101,7 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
     constexpr int def_margin_mb = 320;
 #endif
     const char * margin_env = getenv("Q4_MARGIN_MB");
-    bool flexible_prompt = false;
+    bool flexible_prompt = false, compact = false;
     if (chunk <= 0 && !getenv("Q4_CHUNK")) {
         // prompt chunk: larger chunks amortize PCIe expert reads over more tokens (up to 4096 on Xe-HPG when
         // zero-copy skips staging and lending still leaves ample cache slots during prompts, else 2048/1024/512).
@@ -2107,6 +2131,12 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
         const bool try_lend = !getenv("Q4_NO_LEND") && !getenv("Q4_CACHE_SLOTS");
         chunk = 512;
 #ifdef INK_XE_HPG
+        // Reclaim temporary storage independently of the large-window
+        // prompt fallback. Small windows usually pass the first size check.
+        const auto gate_type = m.layers[0].gate_exps.ktype;
+        const bool iq_mtp = h.has_mtp && (gate_type == IQ3_XXSR || gate_type == IQ3_SR || gate_type == IQ4_XSR);
+        compact = iq_mtp && h.idx_pool == 4 && kv_bits_ == 4 && try_lend && zc_est && !supports_cpu_moe(m, nL) &&
+                  (!getenv("Q4_COMPACT_TEMP") || atoi(getenv("Q4_COMPACT_TEMP")) != 0);
         for (int tb : {4096, 2048, 1024}) {
 #else
         for (int tb : {2048, 1024}) {
@@ -2139,10 +2169,11 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
             const bool ok = tb >= 4096 ? (s_tot >= min_tot && S >= min_s) : (S >= min_s);
             // Pinned Q2 experts benefit from 4K batches even with fewer resident
             // slots during prefill. Leave extra room for adaptive decode graphs.
-            const auto gate_type = m.layers[0].gate_exps.ktype;
-            if (!ok && tb == 4096 && try_lend && !need_bs && h.has_mtp &&
-                (gate_type == IQ3_XXSR || gate_type == IQ3_SR || gate_type == IQ4_XSR)) {
-                constexpr int graph_mb = 64;
+            constexpr int graph_mb = 64;
+            // Compact sizing spends even fractional layer sets. Retain the
+            // graph allowance when the freed embedding makes 4K fit directly.
+            if (ok && tb == 4096 && compact && !margin_env) def_margin_mb += graph_mb;
+            if (!ok && tb == 4096 && try_lend && !need_bs && iq_mtp) {
                 const double extra = margin_env ? 0.0 : double(graph_mb << 20) / per_slot;
                 if (getenv("Q4_PROF"))
                     std::fprintf(stderr, "qwen4: 4K estimated slots %.1f total, %.1f after lending\n", s_tot - extra, S - extra);
@@ -2204,7 +2235,9 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
     t0_ = dev(16384);
     t1_ = dev(16384);
     t2_ = dev(16384);
-    t3_ = dev((size_t) std::max(16384, n_ctx * h.n_head));
+    // Single-token PLE, DeltaNet gates and MoE down rows. Attention now
+    // has its own partials and does not need a dense context in t3_.
+    t3_ = dev(compact ? std::max({16384, HD, 64 + h.ssm_heads, h.n_used * D}) : std::max(16384, n_ctx * h.n_head));
     out_ = dev(D);
     if (!g_actq) g_actq = dev(16384);
     if (!g_q8.q) {
@@ -2220,7 +2253,12 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
     allocs_.push_back(ids_);
     eng_dev_bytes += 16 * sizeof(int32_t);
     logits_host_.resize(h.n_vocab);
-    att_part_ = dev((size_t) 16 * h.n_head_kv * 64 * 8 * 258);
+    // Selection consumes index scores before attention writes partials.
+    // The output head runs after both on the same in-order queue.
+    const size_t att_size = (size_t) 16 * h.n_head_kv * 64 * 8 * 258;
+    const size_t score_size = (size_t) SQ * (n_ctx / h.idx_pool + 1);
+    const size_t logit_size = (size_t) 16 * h.n_vocab;
+    att_part_ = dev(compact ? std::max({att_size, score_size, logit_size}) : att_size);
     shb_ = dev((size_t) 16 * D);
     sh_t_ = dev((size_t) 16 * (3 * h.n_ff_shexp + 16) + 16);
     {
@@ -2245,7 +2283,7 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
             kpl_.push_back(dev((size_t) (n_ctx / h.idx_pool + 1) * h.idx_dim));
         }
     }
-    isc_ = dev((size_t) SQ * (n_ctx / h.idx_pool + 1));
+    isc_ = compact ? att_part_ : dev(score_size);
     if (h.idx_top_k + h.idx_pool - 1 > SEL_MAX) throw std::runtime_error("qwen4: indexer budget");
     if (!index_in_scratch_) {
         const size_t TBs = chunk > 0 ? chunk : getenv("Q4_CHUNK") ? std::max(16, atoi(getenv("Q4_CHUNK"))) : 1024;
@@ -2302,7 +2340,7 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
     int big_tb = chunk > 0 ? chunk : getenv("Q4_CHUNK") ? std::max(16, atoi(getenv("Q4_CHUNK"))) : 1024;
     const int small_tb = std::min(128, big_tb);
     {
-        b_logits_ = dev((size_t) 16 * h.n_vocab);
+        b_logits_ = compact ? att_part_ : dev(logit_size);
         const size_t NP = (size_t) big_tb * h.n_used, maxt = NP / NT + h.n_expert;
         b_meta_host_ = sycl::malloc_host<int32_t>(3 * NP + 2 * maxt, q_);
         b_ptr_host_ = sycl::malloc_host<const uint8_t *>(3 * maxt, q_);
@@ -2329,11 +2367,17 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
     }
     const int min_stage = m.host_pageable ? FT * h.n_used : 8;
     stage_n_ = getenv("Q4_STAGE") ? std::max(min_stage, atoi(getenv("Q4_STAGE"))) : std::max(24, min_stage);  // experts a small batch can miss (staged)
-    stage_ = sycl::malloc_device<uint8_t>((size_t) stage_n_ * max_expert_, q_);
+    // The pinned GPU router reads uncached weights directly.
+    if (compact && !getenv("Q4_HOST_ROUTE") && !getenv("Q4_STAGE")) stage_n_ = 0;
+    if (stage_n_) {
+        stage_ = sycl::malloc_device<uint8_t>((size_t) stage_n_ * max_expert_, q_);
+        if (!stage_) throw std::runtime_error("qwen4: expert staging allocation failed");
+        allocs_.push_back(stage_);
+    }
     ptr_dev_ = sycl::malloc_device<const uint8_t *>(3 * h.n_used, q_);
     ids_host_ = sycl::malloc_host<int32_t>(16 * h.n_used, q_);
     ptr_host_ = sycl::malloc_host<const uint8_t *>(3 * 128, q_);
-    allocs_.insert(allocs_.end(), {(void *) stage_, (void *) ptr_dev_, (void *) ids_host_, (void *) ptr_host_});
+    allocs_.insert(allocs_.end(), {(void *) ptr_dev_, (void *) ids_host_, (void *) ptr_host_});
     eng_dev_bytes += (size_t) stage_n_ * max_expert_ + 3 * h.n_used * sizeof(void *);
     size_t per_slot = 0;
     for (const auto & es : esz_) per_slot += es.total;
@@ -2486,7 +2530,9 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
             lend_bytes = (size_t) V * per_slot;
         } else {
             const int lo_s = std::min(S_base, std::max(16, (int) std::floor(S_base * 0.45)));
-            alloc_uneven((size_t) S_total * per_slot, lo_s);
+            // Spend the remainder smaller than a full set of per-layer
+            // slots without dipping into the graph reserve.
+            alloc_uneven(compact ? fr - margin : (size_t) S_total * per_slot, lo_s);
             S1_l_ = slots_l_;
             auto get_min_s1 = [&]() {
                 int m = h.n_expert;

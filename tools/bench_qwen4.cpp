@@ -211,12 +211,12 @@ int main(int argc, char ** argv) {
     sycl::queue q = ink::make_queue(getenv("Q4_KPROF") != nullptr);
     if (sample_test) return run_sample_test(q);
     auto t0 = std::chrono::steady_clock::now();
-    ink::qwen4::Model m(q, argv[1]);
+    // Q4_CTX: the engine's context (the server's 98304 sizes the K/V cache and so the expert cache); Q4_KV its bits
+    const int n_ctx = getenv("Q4_CTX") ? std::atoi(getenv("Q4_CTX")) : n_prompt + n_dec + 16;
+    ink::qwen4::Model m(q, argv[1], n_ctx);
     std::printf("loaded in %.1f s: %.2f GiB VRAM, %.2f GiB host\n",
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), m.device_bytes / 1073741824.0,
                 m.host_bytes / 1073741824.0);
-    // Q4_CTX: the engine's context (the server's 98304 sizes the K/V cache and so the expert cache); Q4_KV its bits
-    const int n_ctx = getenv("Q4_CTX") ? std::atoi(getenv("Q4_CTX")) : n_prompt + n_dec + 16;
     ink::qwen4::Engine eng(q, m, n_ctx);
     int pos = 0, tok = 760;
     std::vector<int32_t> prompt(n_prompt);

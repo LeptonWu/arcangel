@@ -68,7 +68,8 @@ struct Layer {
 class Model {
 public:
     // path: the first shard; the second (the n-gram table) is found next to it
-    Model(sycl::queue & q, const std::string & path);
+    // The KV4 configuration lets pinned Q2 models trade embedding placement for expert slots.
+    Model(sycl::queue & q, const std::string & path, int n_ctx = 0, int kv_bits = 16);
     ~Model();
     Model(const Model &) = delete;
     Model & operator=(const Model &) = delete;
