@@ -17,11 +17,33 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/itstxl/arcangel/releases/latest"><img alt="release" src="https://img.shields.io/github/v/release/itstxl/arcangel?label=release&labelColor=08080c&color=e2d9cb"></a>
+  <a href="https://github.com/LeptonWu/arcangel/tags"><img alt="tag" src="https://img.shields.io/github/v/tag/LeptonWu/arcangel?sort=semver&label=version&labelColor=08080c&color=e2d9cb"></a>
   <a href="LICENSE"><img alt="license" src="https://img.shields.io/github/license/itstxl/arcangel?labelColor=08080c&color=e2d9cb"></a>
   <a href="docs/docker.md"><img alt="docker" src="https://img.shields.io/badge/docker-ghcr.io-e2d9cb?labelColor=08080c"></a>
   <a href="https://enpora.ai"><img alt="by Enpora" src="https://img.shields.io/badge/by-Enpora-e2d9cb?labelColor=08080c"></a>
 </p>
+
+## Arc A580 Fork Highlights (`v1.2.1-a580.2`)
+
+This fork extends [itstxl/arcangel](https://github.com/itstxl/arcangel) for **Intel Arc Alchemist (`Xe-HPG` / 8 GB Arc A580)** running **Qwen4-35B-A3B** on Linux (`xe` driver):
+
+- **A580 Q2 performance (`65k` ctx, 4-bit KV, `UD-Q2_K_XL`):** `986.8 t/s` weighted prefill (`1,128.9 t/s` at 22k context), `71.3 t/s` weighted harness decode (`85.2 t/s` copy-heavy refactor, `72.16 t/s` on MMLU-Pro shard 295). Full progression and `llama.cpp` comparison: **[a580.md](a580.md)**.
+- **A580 Q4 on 32 GB RAM (`UD-Q4_K_XL`, `code/edit/needle`):** Hybrid pinned + pageable host experts past `xe`'s 50% RAM TTM cap (`609.0 t/s` weighted prefill, `55.2 t/s` weighted decode, `66.4 t/s` refactor).
+- **Alchemist engine optimizations:** SIMD8 XMX prefill, uneven per-layer hot-expert VRAM cache, unused KV-row cache loans, chained fused MTP speculative drafting, and automatic `xe` vs `i915` L0 handling.
+- **Built-in offline Web Chat UI & server features:** Offline chat UI on `GET /` (KaTeX math, sandboxed HTML/SVG preview, multi-session history, auto/manual context compaction, mobile/PWA layout), optional Tavily web search, restricted `--public-unix-socket`, repetition-loop guard, and optional client-filtered system prompt injection.
+
+**Quick A580 build (Qwen4 only, oneAPI 2026.2 + `ocloc`):**
+```sh
+git clone https://github.com/LeptonWu/arcangel && cd arcangel
+source /opt/intel/oneapi/setvars.sh
+cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=icpx -DCMAKE_BUILD_TYPE=Release \
+  -DINK_AOT_TARGETS=acm_g10 -DINK_QWEN4_ONLY=ON -DINK_CORE_SHARED=ON -DINK_AOT_JOBS=4
+cmake --build build --target inkling
+```
+
+---
+
+## Upstream Overview (`itstxl/arcangel`)
 
 **Free, open source, and fully local.** ArcAngel runs
 [Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) and
