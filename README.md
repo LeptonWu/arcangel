@@ -5,10 +5,11 @@
   </picture>
 </p>
 
-<h3 align="center">Fast local AI for Intel Arc GPUs.</h3>
-<p align="center">An inference engine built for Intel Xe2, running on your own machine.</p>
+<h3 align="center">Fast local AI for Intel Arc A580 (Xe-HPG).</h3>
+<p align="center">An Arc A580-focused fork of <a href="https://github.com/itstxl/arcangel">itstxl/arcangel</a> — tuned for 8 GB Alchemist GPUs running Qwen4-35B-A3B, with a built-in Web Chat UI.</p>
 
 <p align="center">
+  <a href="a580.md"><b>A580 Report</b></a> ·
   <a href="#install"><b>Install</b></a> ·
   <a href="#models">Models</a> ·
   <a href="#how-it-works">How it works</a> ·
