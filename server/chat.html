@@ -321,6 +321,7 @@
   #prompt:focus { border-color: var(--accent); }
   .composer-btn { height: 36px; flex-shrink: 0; white-space: nowrap; }
   .composer-btn.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+  #btn-regen { padding: 0 10px; }
   .thinking-select {
     height: 36px; padding: 0 10px; border-radius: 7px; border: 1px solid var(--border);
     background: var(--panel2); color: var(--text); font: inherit; font-size: 12.5px;
@@ -436,7 +437,8 @@
     #btn-sys, #btn-search, .thinking-select, #btn-rand { height: 32px; font-size: 12px; padding: 0 7px; }
     .composer-break { display: block; flex-basis: 100%; height: 0; order: 2; }
     #prompt { order: 3; flex: 1 1 0; min-width: 0; font-size: 16px; min-height: 44px; max-height: 140px; padding: 9px 11px; }
-    #btn-stop, #btn-send { order: 4; height: 44px; padding: 0 14px; font-size: 14px; flex-shrink: 0; }
+    #btn-regen, #btn-stop, #btn-send { order: 4; height: 44px; padding: 0 12px; font-size: 14px; flex-shrink: 0; }
+    #btn-regen .regen-label { display: none; }
     #rand-pop { position: fixed; left: 12px; right: 12px; bottom: 116px; width: auto; max-width: 320px; margin: 0 auto; }
     .hint-desc { display: none; }
     .hint { justify-content: flex-end; margin-top: 4px; font-size: 11px; }
@@ -472,7 +474,6 @@
     </div>
   </div>
   <div class="actions">
-    <button id="btn-regen" title="Regenerate last reply" disabled>Regenerate</button>
     <button id="btn-clear">New Chat</button>
     <button id="btn-theme" title="Toggle light/dark theme">Dark</button>
   </div>
@@ -538,6 +539,7 @@
       </div>
     </div>
     <div class="composer-break" aria-hidden="true"></div>
+    <button type="button" id="btn-regen" class="composer-btn" title="Regenerate last reply (uses current Think / Rand settings)" aria-label="Regenerate last reply" style="display:none" disabled>↻<span class="regen-label"> Regen</span></button>
     <button id="btn-stop" class="danger" style="display:none">Stop</button>
     <button id="btn-send" class="primary">Send</button>
   </div>
@@ -1978,7 +1980,7 @@
     }
     renderSessionPills();
     updateMemoryBanner();
-    btnRegen.disabled = busy || messages.length < 2;
+    updateRegenBtn();
   }
 
   function switchToSession(id, { syncCurrent = true, closeMobile = true } = {}) {
@@ -2241,6 +2243,12 @@
     return true;
   }
 
+  function updateRegenBtn() {
+    const canRegen = !busy && messages.length >= 2;
+    btnRegen.disabled = !canRegen;
+    btnRegen.style.display = canRegen ? "inline-block" : "none";
+  }
+
   function setBusy(v) {
     busy = v;
     btnSend.disabled = v;
@@ -2248,7 +2256,7 @@
     btnSbNew.disabled = v;
     sbListEl.classList.toggle("busy", v);
     btnStop.style.display = v ? "inline-block" : "none";
-    btnRegen.disabled = v || messages.length < 2;
+    updateRegenBtn();
     btnBannerCompact.disabled = v || messages.length < 2;
     btnBannerNew.disabled = v;
     statusEl.textContent = v ? "Generating..." : "Ready";
