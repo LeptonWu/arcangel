@@ -208,6 +208,12 @@ private:
     std::vector<void *> allocs_;
     template <typename T> T * dev(size_t n);
     size_t dev_bytes_ = 0;  // what dev() allocated
+    // a scratch buffer grown (or first made) after setup: frees `old` (and drops it from allocs_), allocates
+    // `bytes` of device (host: pinned host) memory and tracks it in allocs_, so the destructor frees each buffer once
+    void * regrow(void * old, size_t bytes, const char * what, bool host = false);
+    template <typename T> void regrow(T *& p, size_t & have, size_t n, const char * what) {
+        if (n > have) p = (T *) regrow((void *) p, n * sizeof(T), what), have = n;
+    }
     void ensure_sampler();
     float * smp_lse_ = nullptr, * smp_tv_ = nullptr;
     int32_t * smp_ti_ = nullptr, * smp_io_ = nullptr;

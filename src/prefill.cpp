@@ -585,8 +585,8 @@ void FastEngine::run_bmm(const char * label, const std::vector<BJob> & js, int n
     for (const BJob & j : js) {
         if (!lib(j)) continue;
         const size_t wn = (size_t) j.rows * j.cols, xn = (size_t) ntok * j.cols;
-        if (wn > dq_wn_) { if (dq_w_) sycl::free(dq_w_, q_); dq_w_ = sycl::malloc_device<sycl::half>(wn, q_); dq_wn_ = wn; if (!dq_w_) throw std::runtime_error("dequant scratch: out of device memory"); }
-        if (xn > dq_xn_) { if (dq_x_) sycl::free(dq_x_, q_); dq_x_ = sycl::malloc_device<sycl::half>(xn, q_); dq_xn_ = xn; if (!dq_x_) throw std::runtime_error("dequant scratch: out of device memory"); }
+        regrow(dq_w_, dq_wn_, wn, "dequant scratch");
+        regrow(dq_x_, dq_xn_, xn, "dequant scratch");
         if (j.x != dq_xsrc_ || j.x2 != dq_x2src_ || j.split != dq_split_ || j.cols != dq_cols_) {
             P(label, k_tohalf(q_, j.x, j.x2, j.split, j.xs, ntok, j.cols, dq_x_));
             dq_xsrc_ = j.x; dq_x2src_ = j.x2; dq_split_ = j.split; dq_cols_ = j.cols;
@@ -818,13 +818,13 @@ void FastEngine::bvisit(const Visit & v, int n, int pos0) {
         sycl::half * bt = nullptr;
         if (use_bt && use_xmx && n_rel <= 16) {
             const size_t need = (size_t) TB_ * nh * extent;
-            if (need > bt_n_) { if (bt_) sycl::free(bt_, q_); bt_ = sycl::malloc_device<sycl::half>(need, q_); bt_n_ = need; if (!bt_) throw std::runtime_error("bias table: out of device memory"); }
+            regrow(bt_, bt_n_, need, "bias table");
             bt = bt_;
             const int nhh = nh;
 #ifdef INK_MKL
             if (n_rel == 16) {  // bt = rf (n*nh x 16) . rb^T (16 x extent), on the matrix units
                 const size_t na = (size_t) n * nh * 16, nb = (size_t) extent * 16;
-                if (na + nb > bth_n_) { if (bth_) sycl::free(bth_, q_); bth_ = sycl::malloc_device<sycl::half>(na + nb, q_); bth_n_ = na + nb; if (!bth_) throw std::runtime_error("bias table: out of device memory"); }
+                regrow(bth_, bth_n_, na + nb, "bias table");
                 sycl::half * ah = bth_, * bh = bth_ + na;
                 P("b_bias", q_.parallel_for(sycl::range<1>(na + nb), [=](sycl::id<1> i) {
                     ah[i] = (sycl::half) (i < na ? rf[i] : rb[i - na]);
@@ -872,12 +872,7 @@ void FastEngine::bvisit(const Visit & v, int n, int pos0) {
         sycl::half * kp = nullptr, * vp = nullptr;
         if (!fa2_on && use_kvp && use_xmx && rows % 8 == 0 && kstride <= 16384 + 2 * KT) {
             const size_t need = (size_t) 2 * nkv * HD * kstride;
-            if (need > kvp_n_) {
-                if (kvp_) sycl::free(kvp_, q_);
-                kvp_ = sycl::malloc_device<sycl::half>(need, q_);
-                kvp_n_ = need;
-                if (!kvp_) throw std::runtime_error("prompt attention: out of device memory");
-            }
+            regrow(kvp_, kvp_n_, need, "prompt attention");
             kp = kvp_;
             vp = kvp_ + (size_t) nkv * HD * kstride;
             P("b_kvpack", q_.parallel_for(sycl::range<3>(nkv, kstride / 2, HD / 8), [=](sycl::id<3> id) {
@@ -1607,7 +1602,7 @@ void FastEngine::bexperts(const Visit & v, int n) {
         }));
         int32_t * pairs = bpairs_, * tiles = btiles_;
         const int tsz = use_xmx ? GT : B;
-        if (!ex_offd_) ex_offd_ = sycl::malloc_device<int32_t>(257, q_);
+        if (!ex_offd_) ex_offd_ = (int32_t *) regrow(nullptr, 257 * sizeof(int32_t), "expert offsets");
         int32_t * offs = ex_offd_;
         const int np = n * nu;
         // stable grouping by expert, in parallel: a work-group per expert counts its pairs, one task turns the
@@ -2227,9 +2222,9 @@ void FastEngine::expert_lib(const W & wg, const float * gs, const W & wd, const 
     const Hparams & h = hp_;
     const int D = h.n_embd, nff = h.n_ff, nu = h.n_used, ne = h.n_expert, np = n * nu;
     auto grow = [&](void *& p, size_t & have, size_t bytes) {
-        if (bytes > have) { if (p) sycl::free(p, q_); p = sycl::malloc_device(bytes, q_); have = bytes; if (!p) throw std::runtime_error("expert scratch: out of device memory"); }
+        if (bytes > have) p = regrow(p, bytes, "expert scratch"), have = bytes;
     };
-    if (!ex_off_) ex_off_ = sycl::malloc_host<int32_t>(257, q_);
+    if (!ex_off_) ex_off_ = (int32_t *) regrow(nullptr, 257 * sizeof(int32_t), "expert offsets", true);
     q_.memcpy(ex_off_, ex_offd_, (ne + 1) * sizeof(int32_t)).wait();
     std::vector<int> o(ex_off_, ex_off_ + ne + 1);
     // Experts in batches of about np / 8 pairs (whole experts): a batch's inputs, gate-up outputs and activations

@@ -29,6 +29,10 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
   that matches the request exactly wins over the longer live conversation. Up to 3 conversations are stashed (was
   2; the host RAM budget, `--stash-ram-gb`, still applies), so `long`, its follow-up and an edited file all stay
   cached between short requests.
+- **Inkling engine: prompt scratch buffers freed once on close:** buffers the prompt path grows after start-up (dequant
+  scratch, bias table, attention K/V packing, expert scratch and offsets) were allocated outside the engine's list of
+  allocations: a grown buffer leaked on `ink_close`, and the planned one it replaced was freed a second time. One
+  helper (`FastEngine::regrow`) now swaps the entry in that list, so the destructor frees each buffer exactly once.
 - **The server now exits on a dead tensor-parallel engine:** a failed shard breaks the engine for good ("a shard
   failed earlier; restart the engine"), but the process kept serving `GET /health` 200 and 500ing every request, so
   a supervisor with `Restart=on-failure` never saw a failure -- the slot sat dead until someone noticed. The engine
