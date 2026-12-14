@@ -323,7 +323,15 @@ private:
     uint8_t * bstage_ = nullptr;  // prompt staging: a layer's uncached experts
     int bstage_n_ = 0, bstage_bufs_ = 0;
     int32_t * bstage_ids_ = nullptr, * bstage_ids_host_ = nullptr;
-    void * rjobs_ = nullptr;
+    struct RefreshJob {
+        uint8_t * dst;
+        const uint8_t * sg, * su, * sd;
+        uint32_t eg, eu, ed;
+    };
+    RefreshJob * rjobs_ = nullptr;
+    void reserve_refresh_jobs();
+    void queue_expert(int il, int sl, int e, size_t & njobs);
+    void copy_experts(size_t njobs);
     size_t rjobs_cap_ = 0;
     // prompt: the next layer's uncached experts stream in on a second (copy) queue
     std::unique_ptr<sycl::queue> cq_;

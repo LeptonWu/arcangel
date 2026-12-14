@@ -3105,6 +3105,59 @@ static bool loan_first(int n_ctx) {
     return override_order < 0 ? n_ctx > 131072 : override_order != 0;
 }
 
+#ifdef INK_XE_HPG
+static bool early_fill(int tokens) {
+    static const bool enabled = !getenv("Q4_EARLY_FILL") || atoi(getenv("Q4_EARLY_FILL")) != 0;
+    return enabled && tokens >= 2048;
+}
+#endif
+
+void Engine::reserve_refresh_jobs() {
+    const size_t max_jobs = (size_t) total_slots_;
+    if (!m_.host_pageable && max_jobs > rjobs_cap_) {
+        RefreshJob * p = sycl::malloc_host<RefreshJob>(max_jobs, q_);
+        if (!p) throw std::runtime_error("qwen4: refresh job alloc failed");
+        allocs_.push_back(p);
+        rjobs_ = p;
+        rjobs_cap_ = max_jobs;
+    }
+}
+
+void Engine::queue_expert(int il, int sl, int e, size_t & njobs) {
+    const Layer & L = m_.layers[il];
+    const ExpertSizes & es = esz_[il];
+    uint8_t * dst = slot_ptr(il, sl);
+    const uint8_t * sg = L.gate_exps.p + (size_t) e * es.g;
+    const uint8_t * su = L.up_exps.p + (size_t) e * es.u;
+    const uint8_t * sd = L.down_exps.p + (size_t) e * es.d;
+    if (!m_.host_pageable && ((es.g | es.u | es.d) & 15) == 0 &&
+        ((((uintptr_t) dst | (uintptr_t) sg | (uintptr_t) su | (uintptr_t) sd) & 15) == 0) &&
+        es.g + es.u + es.d <= UINT32_MAX) {
+        rjobs_[njobs++] = {dst, sg, su, sd, (uint32_t) es.g, (uint32_t) es.u, (uint32_t) es.d};
+        if (slot_e_[il][sl] >= 0) cmap_[il][slot_e_[il][sl]] = -1;
+        slot_e_[il][sl] = e;
+        cmap_[il][e] = sl;
+    } else {
+        load_slot(il, sl, e);
+    }
+}
+
+void Engine::copy_experts(size_t njobs) {
+    if (njobs > 0) {
+        const RefreshJob * jr = rjobs_;
+        q_.parallel_for(sycl::nd_range<1>(njobs * 256, 256), [=](sycl::nd_item<1> it) {
+            const RefreshJob & jb = jr[it.get_group(0)];
+            const size_t g16 = jb.eg / 16, u16 = jb.eu / 16, tot = g16 + u16 + jb.ed / 16;
+            sycl::uint4 * d4 = (sycl::uint4 *) jb.dst;
+            const sycl::uint4 * s0 = (const sycl::uint4 *) jb.sg;
+            const sycl::uint4 * s1 = (const sycl::uint4 *) jb.su;
+            const sycl::uint4 * s2 = (const sycl::uint4 *) jb.sd;
+            for (size_t i = it.get_local_id(0); i < tot; i += 256)
+                d4[i] = i < g16 ? s0[i] : i < g16 + u16 ? s1[i - g16] : s2[i - g16 - u16];
+        });
+    }
+}
+
 void Engine::refresh_cache(bool trunk, bool scores_only) {
     const Hp & h = m_.hp;
     if (!max_slots_) return;
@@ -3120,20 +3173,7 @@ void Engine::refresh_cache(bool trunk, bool scores_only) {
         for (int il = 0; il < nL; ++il)
             for (int e = 0; e < h.n_expert; ++e) cnt_[il][e] += c[(size_t) il * h.n_expert + e];
     }
-    struct RefreshJob {
-        uint8_t * dst;
-        const uint8_t * sg, * su, * sd;
-        uint32_t eg, eu, ed;
-    };
-    const size_t max_jobs = (size_t) total_slots_;
-    if (!m_.host_pageable && max_jobs > rjobs_cap_) {
-        RefreshJob * p = sycl::malloc_host<RefreshJob>(max_jobs, q_);
-        if (!p) throw std::runtime_error("qwen4: refresh job alloc failed");
-        allocs_.push_back(p);
-        rjobs_ = p;
-        rjobs_cap_ = max_jobs;
-    }
-    RefreshJob * rjobs = (RefreshJob *) rjobs_;
+    reserve_refresh_jobs();
     size_t njobs = 0;
     for (int il = 0; il < h.n_layer + (h.has_mtp ? 1 : 0); ++il) {
         if (dcache_ && !trunk && il < nld_) continue;  // the device manages these layers between prompts
@@ -3157,25 +3197,10 @@ void Engine::refresh_cache(bool trunk, bool scores_only) {
                 std::rotate(scratch, loans, free_slots.end());
             }
             size_t f = 0;
-            const Layer & L = m_.layers[il];
-            const ExpertSizes & es = esz_[il];
             for (int i = 0; i < sl_n && f < free_slots.size(); ++i)
                 if (cmap_[il][order[i]] < 0) {
                     const int sl = free_slots[f++], e = order[i];
-                    uint8_t * dst = slot_ptr(il, sl);
-                    const uint8_t * sg = L.gate_exps.p + (size_t) e * es.g;
-                    const uint8_t * su = L.up_exps.p + (size_t) e * es.u;
-                    const uint8_t * sd = L.down_exps.p + (size_t) e * es.d;
-                    if (!m_.host_pageable && ((es.g | es.u | es.d) & 15) == 0 &&
-                        ((((uintptr_t) dst | (uintptr_t) sg | (uintptr_t) su | (uintptr_t) sd) & 15) == 0) &&
-                        es.g + es.u + es.d <= UINT32_MAX) {
-                        rjobs[njobs++] = {dst, sg, su, sd, (uint32_t) es.g, (uint32_t) es.u, (uint32_t) es.d};
-                        if (slot_e_[il][sl] >= 0) cmap_[il][slot_e_[il][sl]] = -1;
-                        slot_e_[il][sl] = e;
-                        cmap_[il][e] = sl;
-                    } else {
-                        load_slot(il, sl, e);
-                    }
+                    queue_expert(il, sl, e, njobs);
                     ++loads;
                 }
         }
@@ -3197,19 +3222,7 @@ void Engine::refresh_cache(bool trunk, bool scores_only) {
                 for (double & v : cnt_[il]) v *= scale;
         }
     }
-    if (njobs > 0) {
-        const RefreshJob * jr = rjobs;
-        q_.parallel_for(sycl::nd_range<1>(njobs * 256, 256), [=](sycl::nd_item<1> it) {
-            const RefreshJob & jb = jr[it.get_group(0)];
-            const size_t g16 = jb.eg / 16, u16 = jb.eu / 16, tot = g16 + u16 + jb.ed / 16;
-            sycl::uint4 * d4 = (sycl::uint4 *) jb.dst;
-            const sycl::uint4 * s0 = (const sycl::uint4 *) jb.sg;
-            const sycl::uint4 * s1 = (const sycl::uint4 *) jb.su;
-            const sycl::uint4 * s2 = (const sycl::uint4 *) jb.sd;
-            for (size_t i = it.get_local_id(0); i < tot; i += 256)
-                d4[i] = i < g16 ? s0[i] : i < g16 + u16 ? s1[i - g16] : s2[i - g16 - u16];
-        });
-    }
+    copy_experts(njobs);
     push_cache();
     if (getenv("Q4_PROF")) {
         q_.wait();
@@ -3668,6 +3681,16 @@ const std::vector<float> & Engine::prefill(const std::vector<int32_t> & toks, in
             else e->lend_end();
         }
     } lend_guard{this, use_prompt};
+#ifdef INK_XE_HPG
+    const bool early = did_lend && n_ctx_ >= 8192 && early_fill(std::min(n, TB_));
+    const bool init_cache = !all && !fused_ && (early || (did_lend && loan_first(n_ctx_))) &&
+                            lend_ && kv_bits_ == 4 && repacked &&
+                            !m_.host_pageable && can_fuse_ && fused_on() && !hook && !getenv("Q4_FTEST") &&
+                            !supports_cpu_moe(m_, (int) slots_l_.size());
+    // protect_kv already reserved the entire request. Make the remaining
+    // loan slots available to the first chunk instead of waiting for refresh.
+    if (init_cache && early) fused_alloc();
+#endif
     toks_.insert(toks_.end(), toks.begin(), toks.end());
     // the n-gram rows of the next chunk are read (host, file-backed) while the GPU runs this one
     std::vector<float> pb[2];
@@ -3706,13 +3729,7 @@ const std::vector<float> & Engine::prefill(const std::vector<int32_t> & toks, in
         // short prompt (a follow-up turn) leaves the trunk layers to decode's admissions
         static const int rmin = getenv("Q4_REFRESH_MIN") ? atoi(getenv("Q4_REFRESH_MIN")) : 1024;
 #ifdef INK_XE_HPG
-        // Make the KV slots available to the first long-prompt refresh.
-        // Otherwise the next prompt evicts the hottest experts before
-        // the refresh has ever seen slots outside its scratch region.
-        if (!fused_ && did_lend && loan_first(n_ctx_) && kv_bits_ == 4 && repacked &&
-            !m_.host_pageable && can_fuse_ && fused_on() && !hook && !getenv("Q4_FTEST") &&
-            !supports_cpu_moe(m_, (int) slots_l_.size()))
-            fused_alloc();
+        if (init_cache && !fused_) fused_alloc();
         // For a warm medium prompt the GPU can retain its current slots
         // while the host updates routing counts for subsequent admissions.
         static const bool keep = !getenv("Q4_KEEP_MEDIUM") || atoi(getenv("Q4_KEEP_MEDIUM")) != 0;
@@ -5972,6 +5989,21 @@ void Engine::moe_b(int il, int T, const float * x, float * out) {
 #endif
     int host_tiles = 0, local_tiles = 0, next_host = 0, next_local = 0;
 #ifdef INK_XE_HPG
+    // Empty KV loans can hold the most frequently reused experts before
+    // their first multiply. Routing waited for the preceding layer, so its
+    // pinned copy descriptors are free. Refresh publishes the map after prefill.
+    if (loan_ptrs_ && lent_ && early_fill(T) && il < nld_ && zerocopy && !pf_on_ &&
+        slots_l_[il] > base_slots_[il] && slot_e_[il][base_slots_[il]] < 0) {
+        std::vector<int> order;
+        for (int e = 0; e < NE; ++e)
+            if (cnt[e] > tile && cmap_[il][e] < 0) order.push_back(e);
+        std::sort(order.begin(), order.end(), [&](int a, int b) { return cnt[a] > cnt[b]; });
+        reserve_refresh_jobs();
+        size_t njobs = 0, i = 0;
+        for (int sl = base_slots_[il]; sl < slots_l_[il] && i < order.size(); ++sl)
+            if (slot_e_[il][sl] < 0) queue_expert(il, sl, order[i++], njobs);
+        copy_experts(njobs);
+    }
     // Spread zero-copy tiles across the launch so work on resident experts can
     // run while reads from pinned host memory are in flight.
     static const bool interleave = !getenv("Q4_INTERLEAVE") || atoi(getenv("Q4_INTERLEAVE")) != 0;
