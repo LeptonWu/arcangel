@@ -2077,6 +2077,7 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
     constexpr int def_margin_mb = 320;
 #endif
     const char * margin_env = getenv("Q4_MARGIN_MB");
+    bool flexible_prompt = false;
     if (chunk <= 0 && !getenv("Q4_CHUNK")) {
         // prompt chunk: larger chunks amortize PCIe expert reads over more tokens (up to 4096 on Xe-HPG when
         // zero-copy skips staging and lending still leaves ample cache slots during prompts, else 2048/1024/512).
@@ -2145,10 +2146,12 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
                 const double extra = margin_env ? 0.0 : double(graph_mb << 20) / per_slot;
                 if (getenv("Q4_PROF"))
                     std::fprintf(stderr, "qwen4: 4K estimated slots %.1f total, %.1f after lending\n", s_tot - extra, S - extra);
-                // With 128K KV4, lending the 4K prompt workspace leaves about
-                // 35 slots per layer. Keep the total cache floor and graph reserve.
-                const bool long_kv4 = !m.host_pageable && kv_bits_ == 4 && n_ctx > 98304 && n_ctx <= 131072;
-                if (s_tot - extra >= min_tot && S - extra >= (long_kv4 ? 35.0 : 40.0)) {
+                // Pinned KV4 can reuse unused KV rows for decode experts.
+                // Below the normal prompt floor, check the exact workspace
+                // budget after allocating KV and rollback storage.
+                const bool long_kv4 = !m.host_pageable && kv_bits_ == 4 && n_ctx > 98304 && h.idx_pool == 4;
+                flexible_prompt = long_kv4 && n_ctx > 131072 && s_tot - extra >= 24 && !supports_cpu_moe(m, nL);
+                if (flexible_prompt || (s_tot - extra >= min_tot && S - extra >= (long_kv4 ? 35.0 : 40.0))) {
                     if (!margin_env) def_margin_mb += graph_mb;
                     chunk = tb;
                     break;
@@ -2296,7 +2299,7 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
     cq_ = std::make_unique<sycl::queue>(make_queue_in(q_.get_context(), q_.get_device()));
     // batched path scratch: a chunk of TB_ tokens (big: the prompt chunk; small: 128 rows for decode, checks, MTP rows
     // and short prompts; the big set may be lent from the expert cache, see lend_begin)
-    const int big_tb = chunk > 0 ? chunk : getenv("Q4_CHUNK") ? std::max(16, atoi(getenv("Q4_CHUNK"))) : 1024;
+    int big_tb = chunk > 0 ? chunk : getenv("Q4_CHUNK") ? std::max(16, atoi(getenv("Q4_CHUNK"))) : 1024;
     const int small_tb = std::min(128, big_tb);
     {
         b_logits_ = dev((size_t) 16 * h.n_vocab);
@@ -2339,8 +2342,6 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
     // the prompt staging areas (two when streaming prefetch engages, one otherwise) hold a
     // layer's uncached experts each: (n_expert - slots) of them. Skip reserving staging when zerocopy is active
     // and prompt streaming prefetch won't engage.
-    const int64_t big_b = big_tb > small_tb ? (int64_t) scratch_bytes(big_tb) : 0;
-    const int64_t big_b_al = big_b > 0 ? (big_b + 255) / 256 * 256 : 0;
 #ifdef INK_XE_HPG
     const bool zc_on = !m.host_pageable && (getenv("Q4_ZEROCOPY") ? atoi(getenv("Q4_ZEROCOPY")) != 0 : true);
     const int pf_min_est = getenv("Q4_PF_MIN") ? atoi(getenv("Q4_PF_MIN")) : (1 << 20);
@@ -2351,6 +2352,26 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
     const bool need_bstage = !zc_on || big_tb >= pf_min_est;
     const int bs_mult = big_tb >= pf_min_est ? 2 : 1;
     bstage_bufs_ = need_bstage ? bs_mult : 0;
+    int64_t big_b = big_tb > small_tb ? (int64_t) scratch_bytes(big_tb) : 0;
+    // During prefill, the 128 MiB normalization buffer can use idle
+    // rollback memory. Keep at least 16 permanent slots for GPU decode.
+    if (flexible_prompt && !need_bstage) {
+        const int64_t available = (int64_t) fr - (int64_t) margin;
+        const int64_t slots = available / (int64_t) per_slot;
+        const int64_t xn_bytes = (int64_t) big_tb * h.hc * h.n_embd * sizeof(float);
+        if (slots >= 16 && big_b > (slots - 16) * (int64_t) per_slot && bs_prompt_.res &&
+            xn_bytes <= (int64_t) scratch_bytes(bs_prompt_.tb) && big_b - xn_bytes <= (slots - 1) * (int64_t) per_slot) {
+            prompt_xn_ = bs_prompt_.res;
+            std::fprintf(stderr, "qwen4: sharing %lld MiB of idle rollback storage with prefill\n", (long long) (xn_bytes >> 20));
+            big_b -= xn_bytes;
+        }
+        // A smaller automatic tile is safer than giving up the decode cache.
+        while (big_tb > 512 && (slots < 16 || big_b > (slots - 1) * (int64_t) per_slot)) {
+            big_tb /= 2;
+            big_b = scratch_bytes(big_tb);
+        }
+    }
+    const int64_t big_b_al = big_b > 0 ? (big_b + 255) / 256 * 256 : 0;
     // without lending: the big scratch and (when staging is used) the staging areas allocated beside the cache
     const int64_t avail = (int64_t) fr - (int64_t) margin - big_b - (need_bstage ? (int64_t) bs_mult * (int64_t) h.n_expert * (int64_t) max_expert_ : 0);
     const int64_t nolend = avail > 0 ? avail / (int64_t) (per_slot - (need_bstage ? (int64_t) bs_mult * max_expert_ : 0)) : 0;
@@ -2358,8 +2379,12 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
     // (and staging when needed)
     int64_t S_total = std::min<int64_t>(h.n_expert, ((int64_t) fr - (int64_t) margin) / (int64_t) per_slot), V = 0;
     while (V < S_total && (int64_t) V * (int64_t) per_slot < big_b_al + (need_bstage ? (int64_t) bs_mult * (int64_t) (h.n_expert - (S_total - V)) * (int64_t) max_expert_ : 0)) ++V;
-    lend_ = big_b > 0 && !getenv("Q4_NO_LEND") && !getenv("Q4_CACHE_SLOTS") && nolend < h.n_expert && S_total - V >= 16 &&
+    // Only zero-copy prefill can tolerate fewer than 16 active experts.
+    // Decode regains the whole workspace before it uses the device cache.
+    const int prompt_floor = flexible_prompt && !need_bstage && S_total >= 16 ? 1 : 16;
+    lend_ = big_b > 0 && !getenv("Q4_NO_LEND") && !getenv("Q4_CACHE_SLOTS") && nolend < h.n_expert && S_total - V >= prompt_floor &&
             S_total > nolend;
+    if (prompt_xn_ && !lend_) throw std::runtime_error("qwen4: shared normalization requires prompt lending");
     const int S_base = lend_ ? (int) S_total
                              : std::max(0, std::min(getenv("Q4_CACHE_SLOTS") ? atoi(getenv("Q4_CACHE_SLOTS")) : (int) nolend, h.n_expert));
     static constexpr double k_qwen4_layer_w[40] = {
@@ -2482,7 +2507,7 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
                 --S1_l_[best];
                 lend_bytes += esz_[best].total;
             }
-            if (lend_bytes < need_lb(get_min_s1()) || get_min_s1() < 16) {
+            if (lend_bytes < need_lb(get_min_s1()) || get_min_s1() < prompt_floor) {
                 slots_l_.assign(nL, (int) S_total);
                 S1_l_.assign(nL, (int) (S_total - V));
                 lend_bytes = (size_t) V * per_slot;
@@ -2493,7 +2518,7 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
         lend_base_ = sycl::malloc_device<uint8_t>(lend_bytes, q_);
         if (!lend_base_) throw std::runtime_error("qwen4 engine: expert cache allocation failed");
         allocs_.push_back(lend_base_);
-        bs_big_ = carve_scratch(lend_base_, big_tb);
+        bs_big_ = carve_scratch(lend_base_, big_tb, prompt_xn_);
         bstage_big_ = need_bstage ? lend_base_ + big_b_al : nullptr;
         bstage_big_n_ = need_bstage ? (h.n_expert - lend_min_s1) : 0;
         bstage_n_ = 0;  // outside a lent prompt: no staging (short prompts read uncached experts from host memory or CPU)
@@ -2730,7 +2755,7 @@ size_t Engine::scratch_bytes(int tb) const {
            al(TB * W / 32 * 4) * 2 + al(TB * h.n_used * 4) * 2 + al((3 * NP + 2 * maxt) * 4) + al(3 * maxt * sizeof(void *));
 }
 
-Engine::BScratch Engine::carve_scratch(uint8_t * base, int tb) const {
+Engine::BScratch Engine::carve_scratch(uint8_t * base, int tb, float * xn) const {
     const Hp & h = m_.hp;
     const size_t TB = tb, W = scratch_width, HD = (size_t) h.hc * h.n_embd, D = h.n_embd;
     const size_t NP = TB * h.n_used, maxt = NP / NT + h.n_expert;
@@ -2743,7 +2768,7 @@ Engine::BScratch Engine::carve_scratch(uint8_t * base, int tb) const {
     BScratch s;
     s.tb = tb;
     s.res = (float *) take(TB * HD * 4);
-    s.xn = (float *) take(TB * HD * 4);
+    s.xn = xn ? xn : (float *) take(TB * HD * 4);
     s.mixed = (float *) take(TB * D * 4);
     s.inj = (float *) take(TB * h.hc * 4);
     s.lo = (float *) take(TB * (h.hc_rank + 8) * 4);
@@ -2785,7 +2810,7 @@ void Engine::init_kv_loans() {
     const Hp & h = m_.hp;
     // The larger KV allocation displaces permanent experts. Reuse its
     // unwritten rows until the prefix needs them, with the same repayment rules.
-    const int default_cap = n_ctx_ > 98304 && n_ctx_ <= 131072 ? 24 : 16;
+    const int default_cap = n_ctx_ > 131072 ? h.n_expert : n_ctx_ > 98304 ? 24 : 16;
     const int cap = getenv("Q4_KV_LOAN") ? atoi(getenv("Q4_KV_LOAN")) : default_cap;
     const auto gk = m_.layers[0].gate_exps.ktype;
     if (gk != IQ3_XXSR && gk != IQ3_SR && gk != IQ4_XSR) return;
@@ -2889,8 +2914,9 @@ void Engine::lend_begin(int tokens) {
     static const bool partial = !getenv("Q4_PARTIAL_LEND") || atoi(getenv("Q4_PARTIAL_LEND")) != 0;
     if (partial && !m_.host_pageable && !bstage_big_ && tokens < bs_big_.tb) {
         const int rows = std::min(bs_big_.tb, (tokens + 127) / 128 * 128);
-        scratch = carve_scratch(lend_base_, rows);
-        end = lend_base_ + scratch_bytes(rows);
+        scratch = carve_scratch(lend_base_, rows, prompt_xn_);
+        const size_t saved = prompt_xn_ ? (size_t) rows * m_.hp.hc * m_.hp.n_embd * sizeof(float) : 0;
+        end = lend_base_ + (scratch_bytes(rows) - saved);
     }
 #endif
     pull_cache();
@@ -3028,6 +3054,11 @@ void Engine::push_cache() {
     q_.memcpy(score_dev_, sc.data(), sc.size() * sizeof(float)).wait();
 }
 
+static bool loan_first(int n_ctx) {
+    static const int override_order = getenv("Q4_LOAN_FIRST") ? (atoi(getenv("Q4_LOAN_FIRST")) != 0) : -1;
+    return override_order < 0 ? n_ctx > 131072 : override_order != 0;
+}
+
 void Engine::refresh_cache(bool trunk, bool scores_only) {
     const Hp & h = m_.hp;
     if (!max_slots_) return;
@@ -3072,6 +3103,13 @@ void Engine::refresh_cache(bool trunk, bool scores_only) {
             std::vector<int> free_slots;
             for (int sl = 0; sl < sl_n; ++sl)
                 if (slot_e_[il][sl] < 0 || !want[slot_e_[il][sl]]) free_slots.push_back(sl);
+            // Fill in descending popularity. Keep hot experts outside the
+            // prompt workspace, using the longest-lived KV loans first.
+            if (loan_ptrs_ && loan_first(n_ctx_) && sl_n > base_slots_[il]) {
+                auto scratch = std::lower_bound(free_slots.begin(), free_slots.end(), S1_l_[il]);
+                auto loans = std::lower_bound(scratch, free_slots.end(), base_slots_[il]);
+                std::rotate(scratch, loans, free_slots.end());
+            }
             size_t f = 0;
             const Layer & L = m_.layers[il];
             const ExpertSizes & es = esz_[il];
@@ -3574,7 +3612,7 @@ const std::vector<float> & Engine::prefill(const std::vector<int32_t> & toks, in
     const bool use_prompt = lend_ && !all && !save_on_ && !last_T_ && no_stage &&
                             n > lend_thresh && n <= bs_prompt_.tb && n <= bs_big_.tb;
     if (use_prompt) set_scratch(bs_prompt_);
-    else if (n > lend_thresh) lend_begin(n);
+    else if (n > lend_thresh && !(prompt_xn_ && (all || save_on_ || last_T_))) lend_begin(n);
     const bool did_lend = lent_;
     struct LendGuard {  // the region goes back to the cache also when the prompt throws
         Engine * e;
@@ -3622,6 +3660,13 @@ const std::vector<float> & Engine::prefill(const std::vector<int32_t> & toks, in
         // short prompt (a follow-up turn) leaves the trunk layers to decode's admissions
         static const int rmin = getenv("Q4_REFRESH_MIN") ? atoi(getenv("Q4_REFRESH_MIN")) : 1024;
 #ifdef INK_XE_HPG
+        // Make the KV slots available to the first long-prompt refresh.
+        // Otherwise the next prompt evicts the hottest experts before
+        // the refresh has ever seen slots outside its scratch region.
+        if (!fused_ && did_lend && loan_first(n_ctx_) && kv_bits_ == 4 && repacked &&
+            !m_.host_pageable && can_fuse_ && fused_on() && !hook && !getenv("Q4_FTEST") &&
+            !supports_cpu_moe(m_, (int) slots_l_.size()))
+            fused_alloc();
         // For a warm medium prompt the GPU can retain its current slots
         // while the host updates routing counts for subsequent admissions.
         static const bool keep = !getenv("Q4_KEEP_MEDIUM") || atoi(getenv("Q4_KEEP_MEDIUM")) != 0;
@@ -5502,10 +5547,23 @@ void Engine::index_step(int il, int T, int pos0, const float * x, bool update, c
         const int SW = SWs;
         static const bool regs_s = !getenv("Q4_IDX_NOREG");
         static const bool stable = getenv("Q4_STABLE_INDEX") && atoi(getenv("Q4_STABLE_INDEX")) != 0;
-        const bool ordered = stable && !m_.host_pageable && n_ctx_ / P < 65536;
+        const bool ordered = stable && !m_.host_pageable && n_ctx_ / P < (1 << 20);
         const bool regs = regs_s;
+        // Select at replay time because a captured graph spans many depths.
+        // The host decision only depends on the configured engine and overrides.
+        static const int radix_override = getenv("Q4_IDX_RADIX") ? atoi(getenv("Q4_IDX_RADIX")) : -1;
+        bool radix_on = radix_override > 0;
+#ifdef INK_XE_HPG
+        if (radix_override < 0) {
+            const auto gk = m_.layers[0].gate_exps.ktype;
+            radix_on = n_ctx_ > 131072 && kv_bits_ == 4 && P == 4 && !cpu_ &&
+                       (gk == IQ3_XXSR || gk == IQ3_SR || gk == IQ4_XSR);
+        }
+#endif
+        const bool radix = radix_on && SW >= 256 && topb > 0 && topb < 65536 && !m_.host_pageable;
         q_.submit([&](sycl::handler & cgh) {
             sycl::local_accessor<int, 1> ctr(2, cgh);
+            sycl::local_accessor<int, 1> histogram(radix ? 4 * 256 : 1, cgh);
             cgh.parallel_for(sycl::nd_range<1>((size_t) nq * SW, SW), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
                 const auto grp = it.get_group();
                 const int p0 = posp ? *posp : pos0;
@@ -5515,7 +5573,36 @@ void Engine::index_step(int il, int T, int pos0, const float * x, bool update, c
                 int32_t * out = sel + (size_t) t * SEL_MAX;
                 const int take = sycl::min(nv, topb);
                 uint32_t thr = 0;
-                if (nv > topb && nv <= UMAX * SW && regs) {
+                if (radix && nv > 16384 && nv > topb) {
+                    // Nonnegative score bits sort as unsigned integers.
+                    // Select one byte per pass, descending, without changing
+                    // the output order or the tie policy below.
+                    uint32_t mask = 0;
+                    int rank = topb;
+                    for (int shift = 24; shift >= 0; shift -= 8) {
+                        for (int j = l; j < 1024; j += SW) histogram[j] = 0;
+                        sycl::group_barrier(grp);
+                        for (int b = l; b < nv; b += SW) {
+                            const uint32_t u = sycl::bit_cast<uint32_t>(s[b]);
+                            if ((u & mask) != thr) continue;
+                            const int bin = 255 - int((u >> shift) & 255);
+                            sycl::atomic_ref<int, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                                             sycl::access::address_space::local_space> bucket(histogram[(l & 3) * 256 + bin]);
+                            bucket.fetch_add(1);
+                        }
+                        sycl::group_barrier(grp);
+                        const int count = l < 256 ? histogram[l] + histogram[256 + l] + histogram[512 + l] + histogram[768 + l] : 0;
+                        const int before = sycl::exclusive_scan_over_group(grp, count, sycl::plus<int>());
+                        // Exactly one bin spans the requested one-based rank.
+                        const uint32_t hit = before < rank && rank <= before + count
+                            ? ((uint32_t)(255 - l) << 16) | (uint32_t)(rank - before) : 0;
+                        const uint32_t chosen = sycl::reduce_over_group(grp, hit, sycl::maximum<uint32_t>());
+                        thr |= (chosen >> 16) << shift;
+                        rank = chosen & 65535;
+                        mask |= 255u << shift;
+                        sycl::group_barrier(grp);
+                    }
+                } else if (nv > topb && nv <= UMAX * SW && regs) {
                     // the same search with this thread's scores in registers
                     uint32_t u[UMAX];
 #pragma unroll
@@ -5556,14 +5643,16 @@ void Engine::index_step(int il, int T, int pos0, const float * x, bool update, c
                         for (int b = l; b < nv; b += SW)
                             gt += sycl::bit_cast<uint32_t>(s[b]) > thr;
                         gt = sycl::reduce_over_group(grp, gt, sycl::plus<int>());
-                        // Pack two prefix counts. No half can exceed nv.
+                        // Fewer than topb scores exceed the threshold. Give that
+                        // count 12 bits and use the other 20 for ties at long depths.
+                        static_assert(SEL_MAX < 4096);
                         uint32_t base = 0;
                         for (int first = 0; first < nv; first += SW) {
                             const int b = first + l;
                             const uint32_t u = b < nv ? sycl::bit_cast<uint32_t>(s[b]) : 0;
-                            const uint32_t flag = b >= nv ? 0 : u > thr ? 1 : u == thr ? 65536 : 0;
+                            const uint32_t flag = b >= nv ? 0 : u > thr ? 1 : u == thr ? 4096 : 0;
                             const uint32_t prefix = base + sycl::exclusive_scan_over_group(grp, flag, sycl::plus<uint32_t>());
-                            const int slot = flag == 1 ? int(prefix & 65535) : gt + int(prefix >> 16);
+                            const int slot = flag == 1 ? int(prefix & 4095) : gt + int(prefix >> 12);
                             if (flag && slot < take)
                                 for (int j = 0; j < P; ++j) out[slot * P + j] = b * P + j;
                             base += sycl::reduce_over_group(grp, flag, sycl::plus<uint32_t>());

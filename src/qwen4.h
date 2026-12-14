@@ -294,7 +294,8 @@ private:
     };
     BScratch bs_small_, bs_big_, bs_prompt_;  // bs_prompt_ aliases speculative rollback storage
     size_t scratch_bytes(int tb) const;
-    BScratch carve_scratch(uint8_t * base, int tb) const;  // base: scratch_bytes(tb) of device memory
+    float * prompt_xn_ = nullptr;  // optional alias of idle rollback storage during large prompts
+    BScratch carve_scratch(uint8_t * base, int tb, float * xn = nullptr) const;
     void set_scratch(const BScratch & s);
     void lend_begin(int tokens);
     void lend_end();
