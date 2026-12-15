@@ -3106,9 +3106,11 @@ static bool loan_first(int n_ctx) {
 }
 
 #ifdef INK_XE_HPG
+static constexpr int EARLY_FILL_MIN = 2048;
+
 static bool early_fill(int tokens) {
     static const bool enabled = !getenv("Q4_EARLY_FILL") || atoi(getenv("Q4_EARLY_FILL")) != 0;
-    return enabled && tokens >= 2048;
+    return enabled && tokens >= EARLY_FILL_MIN;
 }
 #endif
 
@@ -3158,7 +3160,7 @@ void Engine::copy_experts(size_t njobs) {
     }
 }
 
-void Engine::refresh_cache(bool trunk, bool scores_only) {
+void Engine::refresh_cache(bool trunk, float fill_fraction) {
     const Hp & h = m_.hp;
     if (!max_slots_) return;
     if (dcache_ && !trunk && nld_ == h.n_layer + (h.has_mtp ? 1 : 0)) return;  // every layer device-managed
@@ -3183,7 +3185,7 @@ void Engine::refresh_cache(bool trunk, bool scores_only) {
         for (int e = 0; e < h.n_expert; ++e) order[e] = e;
         const auto & c = cnt_[il];
         std::partial_sort(order.begin(), order.begin() + sl_n, order.end(), [&](int a, int b) { return c[a] > c[b]; });
-        if (!scores_only || il >= nld_) {
+        if (fill_fraction > 0 || il >= nld_) {
             std::vector<char> want(h.n_expert, 0);
             for (int i = 0; i < sl_n; ++i) want[order[i]] = 1;
             std::vector<int> free_slots;
@@ -3195,6 +3197,12 @@ void Engine::refresh_cache(bool trunk, bool scores_only) {
                 auto scratch = std::lower_bound(free_slots.begin(), free_slots.end(), S1_l_[il]);
                 auto loans = std::lower_bound(scratch, free_slots.end(), base_slots_[il]);
                 std::rotate(scratch, loans, free_slots.end());
+            }
+            if (il < nld_ && fill_fraction < 1.0f) {
+                // Reuse holes left by prompt scratch before evicting warm weights.
+                std::stable_partition(free_slots.begin(), free_slots.end(),
+                                      [&](int sl) { return slot_e_[il][sl] < 0; });
+                free_slots.resize(size_t(free_slots.size() * fill_fraction));
             }
             size_t f = 0;
             for (int i = 0; i < sl_n && f < free_slots.size(); ++i)
@@ -3681,12 +3689,20 @@ const std::vector<float> & Engine::prefill(const std::vector<int32_t> & toks, in
             else e->lend_end();
         }
     } lend_guard{this, use_prompt};
+    static const int rmin = getenv("Q4_REFRESH_MIN") ? atoi(getenv("Q4_REFRESH_MIN")) : 1024;
 #ifdef INK_XE_HPG
+    // Bridge the rollback workspace and large-prompt loading policies.
+    // Only single chunks can seed slots using the original cache map.
+    static const bool keep = !getenv("Q4_KEEP_MEDIUM") || atoi(getenv("Q4_KEEP_MEDIUM")) != 0;
+    static const bool keep_lent = !getenv("Q4_KEEP_LENT") || atoi(getenv("Q4_KEEP_LENT")) != 0;
+    const bool short_lend = keep_lent && keep && did_lend && !m_.host_pageable && kv_bits_ == 4 &&
+                            repacked && !bstage_big_ && !all && !last_T_ && bs_prompt_.tb > 0 && n > bs_prompt_.tb &&
+                            n < EARLY_FILL_MIN && n < bs_big_.tb;
     // On a cold short prompt the permanent cache still holds the initial
     // experts. Populate empty loans during routing and publish scores once.
     // Keep the original path for explicit cache policies and full MTP prefill.
     static const bool tiny = !getenv("Q4_TINY_FILL") || atoi(getenv("Q4_TINY_FILL")) != 0;
-    const bool seed = tiny && !did_lend && n >= 64 && n <= TB_ && !bstage_big_ &&
+    const bool seed = tiny && (!did_lend || short_lend) && n >= 64 && n <= TB_ && !bstage_big_ &&
                       (!getenv("Q4_MTP_KEYS") || atoi(getenv("Q4_MTP_KEYS"))) &&
                       !getenv("Q4_MTP_HOSTCACHE") && !getenv("Q4_HOSTCACHE") && !getenv("Q4_KV_LOAN");
     const bool early = did_lend && n_ctx_ >= 8192 && early_fill(std::min(n, TB_));
@@ -3739,14 +3755,16 @@ const std::vector<float> & Engine::prefill(const std::vector<int32_t> & toks, in
     if (!all) {
         // the experts this prompt used into the cache (~250 ms for a full refresh); with the device-managed cache a
         // short prompt (a follow-up turn) leaves the trunk layers to decode's admissions
-        static const int rmin = getenv("Q4_REFRESH_MIN") ? atoi(getenv("Q4_REFRESH_MIN")) : 1024;
 #ifdef INK_XE_HPG
         if (init_cache && !fused_) fused_alloc();
-        // For a warm medium prompt the GPU can retain its current slots
-        // while the host updates routing counts for subsequent admissions.
-        static const bool keep = !getenv("Q4_KEEP_MEDIUM") || atoi(getenv("Q4_KEEP_MEDIUM")) != 0;
-        const bool scores_only = seed_short || (keep && use_prompt && !m_.host_pageable && dcache_ && n < rmin);
-        refresh_cache(seed_short || !dcache_ || n >= rmin || did_lend || (use_prompt && !m_.host_pageable), scores_only);
+        // Ramp the share of changed slots reloaded between the rollback
+        // workspace limit and full refresh. Decode admits remaining misses.
+        float fill = 1.0f;
+        if (short_lend && dcache_ && n < rmin)
+            fill = float(n - bs_prompt_.tb) / (rmin - bs_prompt_.tb);
+        else if ((seed_short && !did_lend) || (dcache_ && keep && use_prompt && !m_.host_pageable && n < rmin))
+            fill = 0.0f;
+        refresh_cache(seed_short || !dcache_ || n >= rmin || did_lend || (use_prompt && !m_.host_pageable), fill);
 #else
         refresh_cache(!dcache_ || n >= rmin);
 #endif
@@ -6002,7 +6020,7 @@ void Engine::moe_b(int il, int T, const float * x, float * out, bool seed_short)
 #endif
     int host_tiles = 0, local_tiles = 0, next_host = 0, next_local = 0;
 #ifdef INK_XE_HPG
-    // A short first prompt can skip the later weight refresh. Longer
+    // A short first prompt can reduce the later weight refresh. Longer
     // chunks only stage experts reused across multiple tiles before
     // their first multiply. Routing waited for the preceding layer, so its
     // pinned copy descriptors are free. Refresh publishes the map after prefill.
@@ -6017,11 +6035,12 @@ void Engine::moe_b(int il, int T, const float * x, float * out, bool seed_short)
         size_t njobs = 0, i = 0;
         for (int sl = base; sl < slots_l_[il] && i < order.size(); ++sl)
             if (slot_e_[il][sl] < 0) queue_expert(il, sl, order[i++], njobs);
-        // A short first prompt skips the usual post-prompt weight refresh.
         // If loans are scarcer than permanent slots outside the workspace,
         // also replace startup experts that no token in this layer needs.
         if (seed_short && slots_l_[il] - base < S1_l_[il]) {
-            for (int sl = 0; sl < base && i < order.size(); ++sl) {
+            // Never seed the borrowed region while it holds prompt scratch.
+            const int limit = lent_ ? S1_l_[il] : base;
+            for (int sl = 0; sl < limit && i < order.size(); ++sl) {
                 const int e = slot_e_[il][sl];
                 if (e < 0 || !cnt[e]) queue_expert(il, sl, order[i++], njobs);
             }

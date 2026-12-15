@@ -352,7 +352,7 @@ private:
     uint32_t * cnt_dev_ = nullptr;
     float * r_wts_ = nullptr;
     std::vector<int32_t> cmap_host_;
-    void refresh_cache(bool trunk = true, bool scores_only = false);
+    void refresh_cache(bool trunk = true, float fill_fraction = 1.0f);
     // device-managed hot-expert cache of the trunk layers (fused path): the top-k kernel admits every missed expert
     // into the slot of the lowest-scored expert not in use (decayed counts on the device), k_fill copies it in
     bool dcache_ = false, dcache_dirty_ = false;
