@@ -263,6 +263,10 @@ class Engine:
     STASH_MAX = 2
     stash: list | None = None  # [(id, prompt tokens)], made on first stash (see _stash_active)
     prompt_len = 0
+    # The snapshots hold the engine state at a prompt's end but not the logits there, which the first sampled token
+    # needs: a copy is kept beside each, so a request that is exactly a snapshotted prompt reads nothing again.
+    prompt_logits = None  # beside SNAP_PROMPT
+    stash_logits: dict | None = None  # stash id -> logits
 
     @staticmethod
     def lcp(a, b):
@@ -284,6 +288,10 @@ class Engine:
         self.next_id += 1
         self.check(self.lib.ink_stash(self.h, self.SNAP_PROMPT, sid))
         self.stash.append((sid, ptoks))
+        if self.stash_logits is None:
+            self.stash_logits = {}
+        if self.prompt_logits is not None:
+            self.stash_logits[sid] = self.prompt_logits
         self._trim_stash()
 
     def _trim_stash(self, keep=0):
@@ -295,6 +303,8 @@ class Engine:
                               sum(len(p) for _, p in self.stash) * self.stash_bpt > self.stash_budget):
             old, _ = self.stash.pop(0)
             self.lib.ink_drop(self.h, old)
+            if self.stash_logits:
+                self.stash_logits.pop(old, None)
 
     def load_prompt(self, toks):
         """Bring the engine to the state after `toks`, reusing what it holds. Returns tokens processed."""
@@ -306,7 +316,14 @@ class Engine:
             l = self.lcp(ptoks, toks)
             if l > best_l:
                 best, best_l = i, l
-        if best is not None and self.stash is not None and best_l > lcp and best_l >= self.STASH_MIN:
+        # A stashed conversation is worth restoring when it shares more than the live state. It is also worth it when
+        # the request is a strict prefix of the live tokens (the 86k prompt after its 86k+22 follow-up, say): the live
+        # prompt snapshot lies past the request's end and cannot be rewound, so only the exact stashed prompt can avoid
+        # reading the whole prefix again. Without this the longer live conversation shadows its own stashed prefix.
+        exact = (best is not None and len(self.stash[best][1]) == best_l
+                 and self.stash[best][0] in (self.stash_logits or {}))
+        switch = best_l > lcp or (best_l == lcp == len(toks) and exact and lcp < len(self.tokens))
+        if switch and self.stash is not None and best_l >= self.STASH_MIN:
             # an earlier conversation fits better: stash the live one, bring that one back
             sid, ptoks = self.stash.pop(best)  # take it out first so stashing cannot evict it
             self._stash_active()
@@ -315,6 +332,7 @@ class Engine:
             pos = self.check(self.lib.ink_restore(self.h, sid))
             self.check(self.lib.ink_save(self.h, self.SNAP_PROMPT, pos))
             self.tokens, self.prompt_len = list(ptoks), pos
+            self.prompt_logits = (self.stash_logits or {}).get(sid)
             lcp = self.lcp(self.tokens, toks)
             print(f"cache: switched to a stashed conversation ({pos} tokens)", flush=True)
         elif lcp < self.STASH_MIN and self.prompt_len >= self.STASH_MIN:
@@ -324,17 +342,24 @@ class Engine:
             start = lcp  # the prompt extends what the engine holds
         else:
             # diverged (or nothing new): roll back to the prompt snapshot if it lies inside the shared prefix
-            # (strictly before the prompt end, so there is at least one token to process), else start over
+            # (strictly before the prompt end, so there is a token to process and logits come out; at the end only
+            # with the logits kept from when it was read), else start over
             pos = self.lib.ink_restore(self.h, self.SNAP_PROMPT)  # -1: no snapshot yet
-            if 0 < pos <= lcp and pos < len(toks):
+            exact = pos == len(toks) == self.prompt_len and self.prompt_logits is not None
+            if 0 < pos <= lcp and (pos < len(toks) or exact):
                 start = pos
             else:
                 self.check(self.lib.ink_restore(self.h, self.SNAP_ZERO))
                 start = 0
-        self.prefill(toks[start:], start)
+        if start < len(toks):
+            self.prefill(toks[start:], start)
+            self.prompt_logits = self.logits.copy()
+        else:
+            self.logits[:] = self.prompt_logits  # the request is exactly the snapshotted prompt
         self.tokens = list(toks)
         self.prompt_len = len(toks)
-        self.check(self.lib.ink_save(self.h, self.SNAP_PROMPT, len(toks)))
+        if start < len(toks):
+            self.check(self.lib.ink_save(self.h, self.SNAP_PROMPT, len(toks)))
         return len(toks) - start
 
 

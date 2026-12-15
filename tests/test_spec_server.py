@@ -687,3 +687,103 @@ def test_metrics_integration_counts_error_before_dead_engine_exit(stream):
         finally:
             httpd.shutdown()
             worker.join()
+
+
+# --------------------------------------------------------------------------------------------------
+# prompt-cache snapshots (Engine.load_prompt): no GPU/.so required, the ctypes calls are stubbed
+
+class _StashLib:
+    """The snapshot calls load_prompt makes: named snapshots and stashed conversations, by id, as the sequence the
+    stub engine held (restoring one puts that sequence back)."""
+
+    def __init__(self, eng):
+        self.eng = eng
+        self.seq = {srv.Engine.SNAP_ZERO: []}
+
+    def ink_save(self, h, snap, pos):
+        assert pos == len(self.eng.read)
+        self.seq[snap] = list(self.eng.read)
+        return 0
+
+    def ink_restore(self, h, snap):
+        if snap not in self.seq:
+            return -1
+        self.eng.read = list(self.seq[snap])
+        return len(self.eng.read)
+
+    def ink_stash(self, h, snap, sid):
+        self.seq[sid] = self.seq[snap]
+        return 0
+
+    def ink_drop(self, h, sid):
+        self.seq.pop(sid, None)
+        return 0
+
+
+def _logits_after(toks):
+    """What the stub engine's logits are after reading `toks`: a function of the whole prefix."""
+    out = np.zeros(16, dtype=np.float32)
+    out[hash(tuple(toks)) % 16] = 1.0
+    return out
+
+
+def _bare_engine():
+    """An Engine with the ctypes .so stubbed: load_prompt's bookkeeping, and logits that depend on what was read."""
+    e = srv.Engine.__new__(srv.Engine)
+    e.h = 1
+    e.n_ctx = 1 << 20
+    e.tokens = []
+    e.stash_bpt = 1
+    e.stash_budget = 1 << 40
+    e.lib = _StashLib(e)
+    e.logits = np.zeros(16, dtype=np.float32)
+    e.read = []  # the engine's sequence, as prefill and restore leave it
+    e.processed = []
+    e.check = lambda rc: rc
+
+    def prefill(toks, start):
+        assert toks, "a prefill of no tokens leaves the logits stale"
+        e.read = e.read[:start] + list(toks)
+        e.logits[:] = _logits_after(e.read)
+        e.processed.append(len(toks))
+
+    e.prefill = prefill
+    return e
+
+
+def _load(e, toks):
+    e.load_prompt(toks)
+    assert e.read == list(toks)
+    assert np.array_equal(e.logits, _logits_after(toks)), "first-token logits do not belong to this prompt"
+    e.logits[:] = 0  # generation overwrites them
+    return e.processed.pop() if e.processed else 0
+
+
+def test_an_exact_repeat_reads_nothing_and_keeps_its_logits():
+    e = _bare_engine()
+    p = list(range(1, 2000))
+    assert _load(e, p) == len(p)
+    e.tokens = p + [3, 4, 5]  # what generation leaves behind
+    e.read = list(e.tokens)
+    assert _load(e, p) == 0  # a retry of the same request: the prompt snapshot, with its logits
+    assert _load(e, p[:-1]) == len(p) - 1  # a strict prefix of the snapshot cannot be rewound: read again
+    assert _load(e, p[:-1] + [9]) == 1
+
+
+def test_a_stashed_prompt_serves_a_shorter_prefix():
+    # issue #24: long (74k) and its follow-up (long + 22) alternate with short requests. The follow-up came from long's
+    # stash, but long itself -- a strict prefix of the live follow-up -- was read again on every pass.
+    e = _bare_engine()
+    long_p = list(range(1, 1100))  # >= Engine.STASH_MIN
+    follow_p = long_p + [7] * 22
+    short = [5, 6, 7]
+    assert _load(e, long_p) == len(long_p)  # pass 1
+    assert _load(e, short) == 3  # stashes long
+    assert _load(e, follow_p) == 22  # from long's stash
+    for _ in range(3):  # later passes
+        assert _load(e, long_p) == 0  # long's stash, exactly (the live follow-up is stashed)
+        assert _load(e, follow_p) == 0  # the follow-up's own stash, exactly
+        assert _load(e, short) == 3
+    assert sorted(len(p) for _, p in e.stash) == [len(long_p), len(follow_p)]
+    assert set(e.stash_logits) == {sid for sid, _ in e.stash}
+

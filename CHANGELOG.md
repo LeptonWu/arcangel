@@ -16,6 +16,13 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
 
 ## Unreleased (nightly)
 
+- **A long prompt is served from the cache again after its own follow-up (#24, #14):** in `bench/sbench.py`'s
+  `long` / `follow` pair, `long` was read in full on every pass (74k-87k tokens, 76-92 s) though the follow-up was
+  cached: `long` is a strict prefix of the follow-up the engine held, and a snapshot cannot be rewound, so only a
+  request at least one token past a snapshot could use it (its first token needs logits, which snapshots do not
+  hold). The server now keeps the logits beside the prompt snapshot and each stashed conversation, so a request that
+  is exactly a snapshotted prompt (a retried request, or `long` from its stash) reads nothing, and a stashed prompt
+  that matches the request exactly wins over the longer live conversation.
 - **The server now exits on a dead tensor-parallel engine:** a failed shard breaks the engine for good ("a shard
   failed earlier; restart the engine"), but the process kept serving `GET /health` 200 and 500ing every request, so
   a supervisor with `Restart=on-failure` never saw a failure -- the slot sat dead until someone noticed. The engine
