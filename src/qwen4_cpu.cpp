@@ -1,4 +1,5 @@
 #include "qwen4_cpu.h"
+#include "quant_tables.h"
 
 #include <immintrin.h>
 
@@ -14,7 +15,8 @@ namespace ink::qwen4 {
 
 namespace {
 
-// the repacked expert layouts of qwen4.cpp (lossless planes of the file's K-quant blocks)
+// the repacked expert layouts of qwen4.cpp (lossless planes of the file's K-quant and IQ blocks)
+constexpr uint32_t IQ3_SR = 2021, IQ4_XSR = 2023;
 constexpr uint32_t Q4_KE = 2032, Q5_KE = 2033, Q6_KE = 2034;
 
 inline void scale_min_k4(int j, const uint8_t * q, int & d, int & m) {
@@ -331,9 +333,86 @@ void rows2(uint32_t fmt, const uint8_t * m0, const uint8_t * m1, int R, int cols
     }
 }
 
+// bit i of sg -> -1 in byte i if set, +1 if clear (for _mm256_sign_epi8)
+__attribute__((target("avx2,fma"))) inline __m256i signmask32(uint32_t sg) {
+    const __m256i sh = _mm256_set_epi64x(0x0303030303030303ll, 0x0202020202020202ll, 0x0101010101010101ll, 0);
+    const __m256i bm = _mm256_set1_epi64x(0x8040201008040201ll);
+    const __m256i b = _mm256_and_si256(_mm256_shuffle_epi8(_mm256_set1_epi32((int) sg), sh), bm);
+    return _mm256_or_si256(_mm256_cmpeq_epi8(b, bm), _mm256_set1_epi8(1));
+}
+
+// one row of an IQ4_XSR matrix: [nibbles: R x nb x 16][d, scales_h, scales_l[4]: R x nsb x 8]
+template <int nt>
+__attribute__((target("avx2,fma,f16c"))) void row_iq4_xsr(const uint8_t * mat, int R, int cols, int r, const XK * x, float * out) {
+    const size_t nb = cols / 32, nsb = cols / 256;
+    const uint8_t * nib = mat + (size_t) r * nb * 16;
+    const uint8_t * hd = mat + (size_t) R * nb * 16 + (size_t) r * nsb * 8;
+    const __m256i lut = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *) tables::kvalues_iq4nl));
+    const __m256i ones = _mm256_set1_epi16(1);
+    __m256 acc[nt];
+    for (int t = 0; t < nt; ++t) acc[t] = _mm256_setzero_ps();
+    for (size_t sb = 0; sb < nsb; ++sb) {
+        const uint8_t * mt = hd + sb * 8;
+        const float d = h2f(mt);
+        uint16_t sh;
+        std::memcpy(&sh, mt + 2, 2);
+        for (int c = 0; c < 8; ++c) {
+            const size_t ib = sb * 8 + c;
+            const int ls = ((mt[4 + c / 2] >> (4 * (c % 2))) & 0xF) | (((sh >> (2 * c)) & 3) << 4);
+            const float s = d * (float) (ls - 32);
+            const __m256i w = _mm256_shuffle_epi8(lut, nib32(nib + ib * 16));
+            const __m256i aw = _mm256_sign_epi8(w, w);
+            for (int t = 0; t < nt; ++t) {
+                const __m256i xv = _mm256_loadu_si256((const __m256i *) (x[t].q + ib * 32));
+                const __m256i sx = _mm256_sign_epi8(xv, w);
+                const __m256i p32 = _mm256_madd_epi16(_mm256_maddubs_epi16(aw, sx), ones);
+                acc[t] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p32), _mm256_set1_ps(s * x[t].d[ib]), acc[t]);
+            }
+        }
+    }
+    for (int t = 0; t < nt; ++t) out[t] += hsum(acc[t]);
+}
+
+// one row of an IQ3_SR matrix: [grid indices: R x nb x 8][signs: R x nb x 4][qh[8] scales[4] d: R x nsb x 14]
+template <int nt>
+__attribute__((target("avx2,fma,f16c"))) void row_iq3_sr(const uint8_t * mat, int R, int cols, int r, const XK * x, float * out) {
+    const size_t nb = cols / 32, nsb = cols / 256;
+    const uint8_t * gp = mat + (size_t) r * nb * 8;
+    const uint8_t * sp = mat + (size_t) R * nb * 8 + (size_t) r * nb * 4;
+    const uint8_t * hd = mat + (size_t) R * nb * 12 + (size_t) r * nsb * 14;
+    const __m256i ones = _mm256_set1_epi16(1);
+    __m256 acc[nt];
+    for (int t = 0; t < nt; ++t) acc[t] = _mm256_setzero_ps();
+    for (size_t sb = 0; sb < nsb; ++sb) {
+        const uint8_t * mt = hd + sb * 14;
+        const float d = h2f(mt + 12);
+        for (int c = 0; c < 8; ++c) {
+            const size_t ib = sb * 8 + c;
+            const uint32_t qh = mt[c];
+            const float s = d * (float) (1 + 2 * ((mt[8 + c / 2] >> (4 * (c % 2))) & 0xF));
+            const uint8_t * qs = gp + ib * 8;
+            alignas(32) uint32_t gw[8];
+            for (int k = 0; k < 8; ++k) gw[k] = tables::iq3s_grid[qs[k] | (((qh >> k) & 1u) << 8)];
+            const __m256i wu = _mm256_load_si256((const __m256i *) gw);
+            uint32_t sg32;
+            std::memcpy(&sg32, sp + ib * 4, 4);
+            const __m256i sm = signmask32(sg32);
+            for (int t = 0; t < nt; ++t) {
+                const __m256i xv = _mm256_loadu_si256((const __m256i *) (x[t].q + ib * 32));
+                const __m256i sx = _mm256_sign_epi8(xv, sm);
+                const __m256i p32 = _mm256_madd_epi16(_mm256_maddubs_epi16(wu, sx), ones);
+                acc[t] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p32), _mm256_set1_ps(s * x[t].d[ib]), acc[t]);
+            }
+        }
+    }
+    for (int t = 0; t < nt; ++t) out[t] += hsum(acc[t]);
+}
+
 template <int nt> void row_dot_t(uint32_t fmt, const uint8_t * mat, int R, int cols, int r, const XK * x, float * out) {
     if (fmt == Q4_KE) row_q45<false, nt>(mat, R, cols, r, x, out);
     else if (fmt == Q5_KE) row_q45<true, nt>(mat, R, cols, r, x, out);
+    else if (fmt == IQ4_XSR) row_iq4_xsr<nt>(mat, R, cols, r, x, out);
+    else if (fmt == IQ3_SR) row_iq3_sr<nt>(mat, R, cols, r, x, out);
     else row_q6<nt>(mat, R, cols, r, x, out);
 }
 
@@ -380,8 +459,8 @@ __attribute__((target("avx2,fma"))) void quant_k(const float * v, int n, int8_t 
 }  // namespace
 
 bool CpuMoe::supports(uint32_t g, uint32_t d) {
-    return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c") && (g == Q4_KE || g == Q5_KE) &&
-           (d == Q4_KE || d == Q5_KE || d == Q6_KE);
+    auto ok = [](uint32_t f) { return f == Q4_KE || f == Q5_KE || f == Q6_KE || f == IQ4_XSR || f == IQ3_SR; };
+    return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c") && ok(g) && ok(d);
 }
 
 CpuMoe::CpuMoe(int threads) {
@@ -467,7 +546,7 @@ void CpuMoe::run(const Layer & L, int n, const int32_t * ids, const float * w, i
             }
             for (int r = r0; r < r0 + RC; ++r) {
                 float gv[4] = {}, uv[4] = {};
-                if (old_) {
+                if (old_ || (L.gfmt != Q4_KE && L.gfmt != Q5_KE)) {
                     row_dot(L.gfmt, g, FF, D, r, nt, xk, gv);
                     row_dot(L.gfmt, u, FF, D, r, nt, xk, uv);
                 } else {

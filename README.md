@@ -117,33 +117,36 @@ on a B580.
 <details>
 <summary><b>Performance and recipes</b></summary>
 
-96k context, MTP drafting + copy drafting. Q2: UD-Q2_K_XL, 8-bit K/V cache; Q4: UD-Q4_K_XL, 4-bit K/V cache (on a
-12 GB card ~86 of its 256 experts a layer fit the card's cache; the CPU computes the ones a token misses, from system
-RAM, so Q4 runs at ~90% of Q2's speed; larger cards keep more of them).
+96k context, MTP drafting + copy drafting. Q2: UD-Q2_K_XL, 8-bit K/V cache; Q3: UD-Q3_K_XL, 8-bit K/V cache (~104 of
+256 experts a layer in the card's cache; AVX2 CPU kernels for `IQ3_SR`, `IQ4_XSR`, `Q4_KE` misses); Q4: UD-Q4_K_XL,
+4-bit K/V cache (on a 12 GB card ~86 of its 256 experts a layer fit the card's cache; the CPU computes the ones a token
+misses, from system RAM, so Q4 runs at ~90% of Q2's speed; larger cards keep more of them).
 
-| | Q2 | Q4 | llama.cpp, Q2 |
-|---|---|---|---|
-| Short answer (prose) | **92 tok/s** | 83 tok/s | 23 tok/s |
-| New code, short context (1,200 tokens) | **118 tok/s** | 110 tok/s | 23 tok/s |
-| Rewriting a file (1,600 tokens) | **164 tok/s** | 147 tok/s | 23 tok/s |
-| New code after 4k / 30k / 90k of source files | **98 / 92 / 83 tok/s** | 98 / 89 / 78 tok/s | 22 at 4k / 1.8 at 30k |
-| Prompt reading at 4k / 30k / 90k | 1,296 / 1,302 / 1,276 tok/s | **1,348 / 1,424 / 1,436 tok/s** | 307 at 4k / 38 at 30k |
+| | Q2 | Q3 *(32 GB 1-ch DDR5)* | Q4 | llama.cpp, Q2 |
+|---|---|---|---|---|
+| Short answer (prose) | **92 tok/s** | 65 tok/s | 83 tok/s | 23 tok/s |
+| New code, short context (1,200 tokens) | **118 tok/s** | 73 tok/s | 110 tok/s | 23 tok/s |
+| Rewriting a file (1,600 tokens) | **164 tok/s** | 81 tok/s | 147 tok/s | 23 tok/s |
+| New code after 4k / 30k / 90k of source files | **98 / 92 / 83 tok/s** | — | 98 / 89 / 78 tok/s | 22 at 4k / 1.8 at 30k |
+| Prompt reading at 4k / 30k / 90k | 1,296 / 1,302 / 1,276 tok/s | — | **1,348 / 1,424 / 1,436 tok/s** | 307 at 4k / 38 at 30k |
 
 Q4 column measured 2026-12-05 (`bench/sbench.py`, then `bench/depth.py PORT 4000|30000|90000 SEED` for seeds 1
 and 2); the Q2 column 2026-12-05 with the earlier depth script.
 
 llama.cpp: Vulkan, the same quant, context and 8-bit K/V cache, the experts of 16 layers in system RAM (the least
 that loads; it slows down sharply past ~14k tokens there), no drafting (its server does not use Qwen4's MTP block).
+Q3 column measured on an Arc B580 (12 GB) paired with 32 GB single-channel DDR5 (Core Ultra 5 250K Plus, 96k context,
+8-bit K/V, 104/256 cache slots, ~20.1 GB RAM used; vs 57 / 63 tok/s on Q4 on the same single-channel machine).
 
-| GPU | Memory | Q2 (`--setup q2`) | Q4 (`--setup q4`) | Tested |
-|---|---|---|---|---|
-| Arc B570 | 10 GB | UD-Q2_K_XL, 64k, 4-bit K/V | UD-Q4_K_XL, 32k, 4-bit | not yet |
-| **Arc B580** | 12 GB | UD-Q2_K_XL, 96k, 8-bit | UD-Q4_K_XL, 96k, 4-bit | both |
-| Arc Pro B50 | 16 GB | UD-Q2_K_XL, 384k, 8-bit | UD-Q4_K_XL, 192k, 8-bit | not yet |
-| Arc Pro B60 | 24 GB | UD-Q2_K_XL, 1M, 8-bit | UD-Q4_K_XL, 768k, 8-bit | not yet |
-| Arc Pro B70 | 32 GB | UD-Q2_K_XL, 1M, 8-bit | UD-Q4_K_XL, 1M, 8-bit | not yet |
+| GPU | Memory | Q2 (`--setup q2`) | Q3 (`UD-Q3_K_XL`) | Q4 (`--setup q4`) | Tested |
+|---|---|---|---|---|---|
+| Arc B570 | 10 GB | UD-Q2_K_XL, 64k, 4-bit K/V | UD-Q3_K_XL, 48k, 4-bit | UD-Q4_K_XL, 32k, 4-bit | not yet |
+| **Arc B580** | 12 GB | UD-Q2_K_XL, 96k, 8-bit | **UD-Q3_K_XL, 96k, 8-bit** | UD-Q4_K_XL, 96k, 4-bit | Q2, Q3, Q4 |
+| Arc Pro B50 | 16 GB | UD-Q2_K_XL, 384k, 8-bit | UD-Q3_K_XL, 256k, 8-bit | UD-Q4_K_XL, 192k, 8-bit | not yet |
+| Arc Pro B60 | 24 GB | UD-Q2_K_XL, 1M, 8-bit | UD-Q3_K_XL, 1M, 8-bit | UD-Q4_K_XL, 768k, 8-bit | not yet |
+| Arc Pro B70 | 32 GB | UD-Q2_K_XL, 1M, 8-bit | UD-Q3_K_XL, 1M, 8-bit | UD-Q4_K_XL, 1M, 8-bit | not yet |
 
-System RAM for the experts and the n-gram table: 32 GB for Q2, 48 GB recommended for Q4. Each recipe uses an 8-bit
+System RAM for the experts and the n-gram table: 32 GB for Q2 and Q3 (~20 GB resident for Q3), 48 GB recommended for Q4. Each recipe uses an 8-bit
 K/V cache where the card can spare the memory and 4-bit where it cannot (the cache of experts gets the rest). Lunar
 Lake has no Qwen4 recipe yet. Two of the same card can split either recipe between them (`--dual`, experimental:
 each card caches twice the experts; estimated ~1.3x decoding and ~1.5x prompt reading, not yet measured on two cards). Recipes: [cards-qwen4.tsv](cards-qwen4.tsv); details: [docs/qwen4.md](docs/qwen4.md).
