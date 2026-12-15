@@ -787,3 +787,21 @@ def test_a_stashed_prompt_serves_a_shorter_prefix():
     assert sorted(len(p) for _, p in e.stash) == [len(long_p), len(follow_p)]
     assert set(e.stash_logits) == {sid for sid, _ in e.stash}
 
+
+
+def test_the_bench_order_keeps_every_long_prompt_cached():
+    # issue #14: bench/sbench.py "code edit follow long short" read long (86k) again on every pass: long, a strict
+    # prefix of the live follow-up, and a third stashable conversation (edit) pushed each other out of a 2-entry stash
+    e = _bare_engine()
+    long_p = list(range(1000, 3000))
+    reqs = {"code": [1, 2, 3], "edit": list(range(5000, 6200)), "follow": long_p + list(range(5, 27)), "long": long_p,
+            "short": [7, 8, 9]}
+    order = ["code", "edit", "follow", "long", "short"]
+    for rep in range(4):
+        read = {}
+        for n in order:
+            read[n] = _load(e, reqs[n])
+            e.tokens = e.tokens + [42] * 5  # generation
+            e.read = list(e.tokens)
+        if rep >= 2:
+            assert read == {"code": 3, "edit": 0, "follow": 0, "long": 0, "short": 3}

@@ -260,7 +260,7 @@ class Engine:
     # Whole conversations stashed in host RAM (full KV up to their prompt end), so a short unrelated request
     # (opencode's titles and summaries) does not cost the main conversation a full re-read.
     STASH_MIN = 1024  # only conversations with prompts at least this long are worth stashing
-    STASH_MAX = 2
+    STASH_MAX = 3  # a long prompt, its follow-up and an edit stay cached between short requests (RAM budget permitting)
     stash: list | None = None  # [(id, prompt tokens)], made on first stash (see _stash_active)
     prompt_len = 0
     # The snapshots hold the engine state at a prompt's end but not the logits there, which the first sampled token

@@ -22,7 +22,9 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
   request at least one token past a snapshot could use it (its first token needs logits, which snapshots do not
   hold). The server now keeps the logits beside the prompt snapshot and each stashed conversation, so a request that
   is exactly a snapshotted prompt (a retried request, or `long` from its stash) reads nothing, and a stashed prompt
-  that matches the request exactly wins over the longer live conversation.
+  that matches the request exactly wins over the longer live conversation. Up to 3 conversations are stashed (was
+  2; the host RAM budget, `--stash-ram-gb`, still applies), so `long`, its follow-up and an edited file all stay
+  cached between short requests.
 - **The server now exits on a dead tensor-parallel engine:** a failed shard breaks the engine for good ("a shard
   failed earlier; restart the engine"), but the process kept serving `GET /health` 200 and 500ing every request, so
   a supervisor with `Restart=on-failure` never saw a failure -- the slot sat dead until someone noticed. The engine
