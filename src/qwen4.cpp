@@ -5611,7 +5611,7 @@ void Engine::index_step(int il, int T, int pos0, const float * x, bool update, c
             sc[(size_t) tq * sc_stride + b] = s;
         });
         IT(1);
-        // per query: the top `topb` blocks (threshold by bisection on the float bits; scores >= 0), then the tail
+        // Per query, select the top blocks by nonnegative score bits, then append the tail.
 #ifdef INK_XE_HPG
         static const int SWs = getenv("Q4_IDX_SW") ? atoi(getenv("Q4_IDX_SW")) : 512;  // work-group size of the selection
         constexpr int UMAX = 16;  // 16 * 512 = 8192 blocks = 32k ctx; avoids 128-GRF spill on Alchemist
@@ -5625,13 +5625,14 @@ void Engine::index_step(int il, int T, int pos0, const float * x, bool update, c
         const bool ordered = stable && !m_.host_pageable && n_ctx_ / P < (1 << 20);
         const bool regs = regs_s;
         // Select at replay time because a captured graph spans many depths.
-        // The host decision only depends on the configured engine and overrides.
+        // Skip histogram storage when the window cannot reach the radix path.
+        constexpr int RADIX_CUTOFF = 16384;  // complete pooled blocks
         static const int radix_override = getenv("Q4_IDX_RADIX") ? atoi(getenv("Q4_IDX_RADIX")) : -1;
         bool radix_on = radix_override > 0;
 #ifdef INK_XE_HPG
         if (radix_override < 0) {
             const auto gk = m_.layers[0].gate_exps.ktype;
-            radix_on = n_ctx_ > 131072 && kv_bits_ == 4 && P == 4 && !cpu_ &&
+            radix_on = kv_bits_ == 4 && P == 4 && n_ctx_ / P > RADIX_CUTOFF && !cpu_ &&
                        (gk == IQ3_XXSR || gk == IQ3_SR || gk == IQ4_XSR);
         }
 #endif
@@ -5648,7 +5649,7 @@ void Engine::index_step(int il, int T, int pos0, const float * x, bool update, c
                 int32_t * out = sel + (size_t) t * SEL_MAX;
                 const int take = sycl::min(nv, topb);
                 uint32_t thr = 0;
-                if (radix && nv > 16384 && nv > topb) {
+                if (radix && nv > RADIX_CUTOFF && nv > topb) {
                     // Nonnegative score bits sort as unsigned integers.
                     // Select one byte per pass, descending, without changing
                     // the output order or the tie policy below.
