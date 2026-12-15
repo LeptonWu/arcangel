@@ -1029,6 +1029,18 @@ template <typename T> T * FastEngine::dev(size_t n) {
     return p;
 }
 
+void * FastEngine::regrow(void * old, size_t bytes, const char * what, bool host) {
+    if (old) {
+        const auto it = std::find(allocs_.begin(), allocs_.end(), old);
+        if (it != allocs_.end()) allocs_.erase(it);
+        sycl::free(old, q_);
+    }
+    void * p = host ? sycl::malloc_host(bytes, q_) : sycl::malloc_device(bytes, q_);
+    if (!p) throw std::runtime_error(std::string(what) + ": out of " + (host ? "host" : "device") + " memory");
+    allocs_.push_back(p);
+    return p;
+}
+
 // Job tables are built once (prepare_jobs) on a separate queue, so recording the graph never waits;
 // every later record() asks for them in the same order and gets the cached ones.
 MvJob * FastEngine::jobs(const std::vector<MvJob> & js) {
