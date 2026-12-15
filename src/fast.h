@@ -62,7 +62,11 @@ public:
     // cache entries it wrote at `pos` are overwritten by the full step(token, pos) that follows.
     const std::vector<float> & draft(int token, int pos, int n_pass);
     static constexpr int VMAX = 16;
+#ifdef INK_NO_XMX
+    static constexpr int VFAST = 8;  // 16-token attention requires Xe2 matrix kernels
+#else
     static constexpr int VFAST = 16;
+#endif
     // the longest check the fast path runs: VFAST, or with CPU experts (offload) what CpuExperts::run_batch takes (a
     // 16-token check there failed with "cpu experts: at most 8 tokens per batch"); ink_max_check() reports it
     int max_check() const { return cpu_ ? CpuExperts::MAX_BATCH : VFAST; }

@@ -952,6 +952,7 @@ void k_mmf(sycl::queue & q, const Wt & w, int cols, int rows, int ntok, const fl
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+#ifndef INK_NO_XMX
 // XMX (matrix unit) products for the batched path: a work-group computes XT tokens x XR rows; per k-step of XK
 // values the activations go to local memory as f16 and the weight tile is decoded (load_blk) into the packed f16
 // B layout. Tiles: dense = consecutive tokens; experts = (first pair, count) of one expert with its own base pointer,
@@ -1089,7 +1090,7 @@ template <uint32_t T> void k_xmm(sycl::queue & q, const XArgs a, int ntiles) {
 void xmm(sycl::queue & q, uint32_t kt, const XArgs & a, int ntiles) {
     dispatch_q8(kt, [&](auto tag) { k_xmm<decltype(tag)::value>(q, a, ntiles); });
 }
-
+#endif
 
 #ifdef INK_MKL
 // oneMKL path for big batches: the weight dequantized to f16 (load_blk), the activations converted, one GEMM
@@ -1184,6 +1185,7 @@ void mm_lib(sycl::queue & q, const Wt & w, const float * x, int ntok, float * y,
 #endif
 
 
+#ifndef INK_NO_XMX
 // int8 XMX for the expert formats (IQ3_XXS, IQ3_S, IQ4_XS: one scale per 32 values, no min): the decoded weight words are
 // already 4 int8 values along k, the packed B layout; activations int8 per 32-value block (quant_x). Per block: an
 // int32 product, rescaled by (activation scale x weight scale) into the float accumulator.
@@ -1312,11 +1314,14 @@ void xmm8(sycl::queue & q, uint32_t kt, const XArgs & a, int ntiles, const Q8 & 
         default: throw std::runtime_error("qwen4: int8 XMX format " + std::to_string(kt));
     }
 }
+#endif
 
 // Y = W . X for ntok tokens (X [ntok][ne0] contiguous); q8: scratch for the quantized X (ntok * ne0 values)
 void mm(sycl::queue & q, const Wt & w, const float * x, int ntok, float * y, size_t ldy, const Q8 & q8, float alpha = 1.0f) {
     const int cols = (int) w.ne[0], rows = (int) w.ne[1];
+#ifndef INK_NO_XMX
     static const int xmin = getenv("Q4_XMIN") ? atoi(getenv("Q4_XMIN")) : 8;
+#endif
 #ifdef INK_MKL
     static const int lmin = getenv("Q4_MKL_MIN") ? atoi(getenv("Q4_MKL_MIN")) : 256;
     if (w.ktype == q::F16 && lmin > 0 && ntok >= lmin && w.ne[1] > 1) {
@@ -1338,6 +1343,7 @@ void mm(sycl::queue & q, const Wt & w, const float * x, int ntok, float * y, siz
         return;
     }
 #endif
+#ifndef INK_NO_XMX
     if (is_q8(w.ktype) && ntok >= xmin && cols % XK == 0) {
         XArgs a;
         a.w = w.p;
@@ -1355,7 +1361,9 @@ void mm(sycl::queue & q, const Wt & w, const float * x, int ntok, float * y, siz
         a.ldy = ldy;
         a.alpha = alpha;
         xmm(q, w.ktype, a, (ntok + XT - 1) / XT);
-    } else if (is_q8(w.ktype)) {
+    } else
+#endif
+    if (is_q8(w.ktype)) {
         quant_x(q, x, ntok * cols, q8);
         dispatch_q8(w.ktype, [&](auto tag) { k_mmq<decltype(tag)::value>(q, w, cols, rows, ntok, q8, y, ldy, alpha); });
     } else if (w.ktype == q::F32) {
@@ -4157,6 +4165,7 @@ void Engine::attend_dec(int il, int T, int pos0, const float * qf, float * att, 
 // QSA indexer for T tokens at pos0 (x: their attention input [T][n_embd]): caches the raw keys, pools the blocks these
 // tokens complete, and when some query sees more than top_k / pool complete blocks, builds every query's key list
 // (the top blocks by score + the incomplete tail) and turns the list mode on (sel_on_)
+#ifndef INK_NO_XMX
 // prompt attention on the matrix units: a work-group (2 sub-groups) per (query, KV head); the 8 query heads of the KV
 // head are the 8 rows of the XMX tiles. Keys in tiles of 16 (the query's list or 0..pos), gathered into local memory
 // as packed f16 (K for the scores, V for the values); online softmax; each sub-group owns 128 of the 256 value dims.
@@ -4431,6 +4440,7 @@ void Engine::attend_sx(int il, int T, int pos0, const float * qf, float * att) {
         });
     });
 }
+#endif
 
 void fmvf_one(sycl::queue & q, const Wt & w, float * y, int ldy, int cols, int T, const float * x, int ldx);
 
@@ -4727,11 +4737,14 @@ void Engine::qsa_b(int il, int T, int pos0, const float * x, float * out) {
     index_step(il, T, pos0, x);
     tm.tick(3);
     float * att = b_d_;
+#ifndef INK_NO_XMX
     if (T > 16 && getenv("Q4_XATT") && kv_bits_ == 16) {
         attend_xmx(il, T, pos0, qf, att);
     } else if (T > 16 && !getenv("Q4_OLD_ATT2") && !getenv("Q4_OLD_ATT")) {
         attend_sx(il, T, pos0, qf, att);  // Q4_OLD_ATT2: the scalar kernel in 16-query pieces (below)
-    } else if (T <= 16 || !getenv("Q4_OLD_ATT")) {
+    } else
+#endif
+    if (T <= 16 || !getenv("Q4_OLD_ATT")) {
         const int NH = h.n_head, HDm = h.head_dim;
         for (int t0 = 0; t0 < T; t0 += 16)
             attend_dec(il, std::min(16, T - t0), pos0 + t0, qf + (size_t) t0 * NH * 2 * HDm, att + (size_t) t0 * NH * HDm, t0);
@@ -4828,7 +4841,11 @@ void Engine::moe_b(int il, int T, const float * x, float * out) {
         pinv[i] = p;
     }
     const ExpertSizes & es = esz_[il];
+#ifdef INK_NO_XMX
+    const int tile = NT;
+#else
     const int tile = getenv("Q4_NO_XMX_EXP") ? NT : ETILE;
+#endif
     int nt = 0, nstage = 0;
     const uint8_t ** pg = b_ptr_host_, ** pu = pg + maxt, ** pd = pu + maxt;
     for (int e = 0; e < NE; ++e) {
@@ -4879,11 +4896,15 @@ void Engine::moe_b(int il, int T, const float * x, float * out) {
     }
     const int32_t * dpinv = md + 2 * NP, * dtp = md + 3 * NP;
     float * act = b_b_, * dn = b_c_;
-    if (getenv("Q4_NO_XMX_EXP")) {
+#ifndef INK_NO_XMX
+    if (getenv("Q4_NO_XMX_EXP"))
+#endif
+    {
         quant_x(q_, x, T * D, q8);
         mm_experts<true>(q_, L.gate_exps.ktype, nt, dtp, b_ptr_, b_ptr_ + maxt, L.gate_exps.row_bytes, D, FF, md + NP, q8, act);
         quant_x(q_, act, NP * FF, q8);
         mm_experts<false>(q_, L.down_exps.ktype, nt, dtp, b_ptr_ + 2 * maxt, nullptr, L.down_exps.row_bytes, FF, D, nullptr, q8, dn);
+#ifndef INK_NO_XMX
     } else {
         if (L.gate_exps.type != L.up_exps.type) throw std::runtime_error("qwen4: gate / up expert formats differ");
         float * gu = b_d_;  // [NP][2 FF]: gate rows, then up rows
@@ -4952,6 +4973,7 @@ void Engine::moe_b(int il, int T, const float * x, float * out) {
             xmm(q_, L.down_exps.ktype, b, nt);
         }
         tk(5);
+#endif
     }
     q_.parallel_for(sycl::range<1>((size_t) T * D), [=](sycl::id<1> i) {
         const int t = (int) i[0] / D, d = (int) i[0] % D;

@@ -603,6 +603,7 @@ sycl::event k_head_q4k_rr(sycl::queue & q, const VMvJob * job, const int8_t * xq
     });
 }
 
+#ifndef INK_NO_XMX
 // The LM head of a check on the matrix units: a sub-group per 16 rows, a lane unpacking its row's 64-value group
 // into two int8 32 x 16 B tiles (local memory, the XMX packed layout), the tokens' int8 activations as 8-row A tiles
 // straight from global memory, the int32 tiles then scaled per 32-value block (Q4_K's scale and min). The dp4a
@@ -692,6 +693,7 @@ sycl::event k_head_q4k_x(sycl::queue & q, const VMvJob * job, const int8_t * xq,
         });
     });
 }
+#endif
 
 template <uint32_t T, int VB, bool STAGE = false>
 sycl::event k_mv_batch(sycl::queue & q, const VMvJob * jobs, int njobs, int total_rows) {
@@ -1842,6 +1844,7 @@ sycl::event k_vattn(sycl::queue & q, const VAttnArgs a) {
 // the tokens checked); the tiles do the per-token work on the matrix units.
 static constexpr int XCH = INK_XCH;
 static constexpr int XSWA_CH = INK_XSWA_CH;  // the sliding-window layers: a 1024-key window in more, shorter chunks
+#ifndef INK_NO_XMX
 template <int VB>
 sycl::event k_vattn_x(sycl::queue & q, const VAttnArgs a) {
     namespace xmx = sycl::ext::oneapi::experimental::matrix;
@@ -2081,6 +2084,7 @@ sycl::event k_vattn_x(sycl::queue & q, const VAttnArgs a) {
         });
     });
 }
+#endif
 
 template <int VB>
 sycl::event k_vcombine(sycl::queue & q, const float * part, const float * proj, float * att, const int32_t * pos0p,
@@ -2378,8 +2382,11 @@ void FastEngine::run_vmv(const char * label0, const std::vector<VMvGroup> & plan
                 if (q8_on && g.nx == 1 && g.n == 1 && g.rows >= 65536 && g.ucols[0] == D) {
                     // checks of 4 and 8 on the matrix units (B580 2k: 0.85 -> 0.78 and 1.23 -> 0.80 ms); 2 tokens: the
                     // dp4a kernel (0.61 vs 0.73); 16: 2 rows a sub-group (2.42; 4 rows spilled, 2.69; matrix units 3.14)
+#ifndef INK_NO_XMX
                     if constexpr (VB == 4 || VB == 8) P(label, (k_head_q4k_x<VB>(q_, g.jobs, vmxq_[0], vmxqd_[0], vmxqs_[0])));
-                    else if constexpr (VB >= 16) P(label, (k_head_q4k_rr<VB, 2>(q_, g.jobs, vmxq_[0], vmxqd_[0], vmxqs_[0])));
+                    else
+#endif
+                    if constexpr (VB >= 16) P(label, (k_head_q4k_rr<VB, 2>(q_, g.jobs, vmxq_[0], vmxqd_[0], vmxqs_[0])));
                     else P(label, (k_head_q4k_rr<VB, 4>(q_, g.jobs, vmxq_[0], vmxqd_[0], vmxqs_[0])));
                     return;
                 }
@@ -2535,7 +2542,11 @@ void FastEngine::vvisit(const Visit & v) {
     // 15.8 vs 22.3 ms a check of 8, but 12.9 vs 10.0 a check of 4)
     // checks of 16: the matrix-unit kernel for the sliding-window layers too (the vector kernel's geometry has a
     // sub-group per token)
+#ifdef INK_NO_XMX
+    const bool xattn = false, xswa = false;
+#else
     const bool xattn = (vattn_x_ && VB == 8) || VB >= 16, xswa = VB >= 16;
+#endif
     const int ch = swa ? (xswa ? XSWA_CH : swa_ch) : xattn ? XCH : FCH;
     // 16-token checks: full attention in at most vpmax_ chunks (vchunk), the partials laid out with that stride
     const int pmax = VB >= 16 && !swa ? vpmax_ : 0, pst = VB >= 16 ? vpmax_ : max_vchunks_;
@@ -2544,10 +2555,16 @@ void FastEngine::vvisit(const Visit & v) {
         VAttnArgs aa{vqf_, vrf_, kc_[v.slot], vc_[v.slot], ks_[v.slot], vs_[v.slot], L.rel_bias.f32(), vpos0_, vntok_, vpart_,
                      nh, nkv, nh / nkv, h.n_rel, (int) L.rel_bias.ne[1], h.n_swa, swa ? kv_len_[v.slot] : 0, kv_len_[v.slot], ch, nc,
                      pst, swa, kv4_, pmax};
+#ifndef INK_NO_XMX
         if (swa && xswa) P("v_attn_swa", (k_vattn_x<VB>(q_, aa)));
-        else if (swa) {
+        else
+#endif
+        if (swa) {
             if constexpr (VB <= 8) P("v_attn_swa", (k_vattn<INK_SWA_AWG, VB>(q_, aa)));
-        } else if (xattn) P("v_attn_full", (k_vattn_x<VB>(q_, aa)));
+        }
+#ifndef INK_NO_XMX
+        else if (xattn) P("v_attn_full", (k_vattn_x<VB>(q_, aa)));
+#endif
         else P("v_attn_full", (k_vattn<256, VB>(q_, aa)));
         P(swa ? "v_comb_swa" : "v_comb_full", (k_vcombine<VB>(q_, vpart_, vproj_, vatt_, vpos0_, vntok_, nh, nc, pst, ch, swa, h.n_swa, pmax)));
     }
@@ -2868,7 +2885,9 @@ void FastEngine::prebuild_vsegs() {
     build_vsegs<2>(0);
     build_vsegs<4>(1);
     build_vsegs<8>(2);
+#ifndef INK_NO_XMX
     build_vsegs<16>(3);
+#endif
     q_.wait();
 }
 
@@ -2916,7 +2935,9 @@ int FastEngine::run_fast_verify(const std::vector<int> & tokens, int pos0) {
             if (bi == 0) build_vsegs<2>(0);
             else if (bi == 1) build_vsegs<4>(1);
             else if (bi == 2) build_vsegs<8>(2);
+#ifndef INK_NO_XMX
             else build_vsegs<16>(3);
+#endif
         }
         if (!vsegs_[bi].empty()) {
             const int me = link_ ? m_.shard.index : 0, ot = 1 - me;
@@ -2937,7 +2958,9 @@ int FastEngine::run_fast_verify(const std::vector<int> & tokens, int pos0) {
             if (bi == 0) build_vgraph<2>(0);
             else if (bi == 1) build_vgraph<4>(1);
             else if (bi == 2) build_vgraph<8>(2);
+#ifndef INK_NO_XMX
             else build_vgraph<16>(3);
+#endif
         }
         if (vgraphs_[bi]) {
             q_.ext_oneapi_graph(*vgraphs_[bi]);
@@ -2948,7 +2971,9 @@ int FastEngine::run_fast_verify(const std::vector<int> & tokens, int pos0) {
     if (bi == 0) vrecord<2>();
     else if (bi == 1) vrecord<4>();
     else if (bi == 2) vrecord<8>();
+#ifndef INK_NO_XMX
     else vrecord<16>();
+#endif
     vn_ = n;
     return vb;
 }
@@ -2982,7 +3007,9 @@ std::vector<int32_t> FastEngine::verify_argmax(const std::vector<int> & tokens, 
     if (vb == 2) k_vargmax<2>(q_, vlogits_, (int) V, vargmax_val_, vargmax_idx_, vargmax_out_);
     else if (vb == 4) k_vargmax<4>(q_, vlogits_, (int) V, vargmax_val_, vargmax_idx_, vargmax_out_);
     else if (vb == 8) k_vargmax<8>(q_, vlogits_, (int) V, vargmax_val_, vargmax_idx_, vargmax_out_);
+#ifndef INK_NO_XMX
     else k_vargmax<16>(q_, vlogits_, (int) V, vargmax_val_, vargmax_idx_, vargmax_out_);
+#endif
     std::vector<int32_t> out(n);
     q_.memcpy(out.data(), vargmax_out_, (size_t) n * sizeof(int32_t)).wait();
     vdone(t0, n);

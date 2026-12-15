@@ -2,7 +2,7 @@
 # install.sh --model qwen4: cards-qwen4.tsv; detection and chips come from here.)
 #
 # id      the --card name
-# chip    AOT compile target (bmg_g21, bmg_g31, or lnl_m)
+# chip    AOT compile target (bmg_g21, bmg_g31, lnl_m, or acm_g10)
 # vram    memory on the card, GiB
 # quant   Unsloth UD quant of Inkling 2 Mini downloaded for this card (unsloth/Inkling-2-Mini-GGUF)
 # kv      K/V cache bits (8 or 4)
@@ -33,6 +33,7 @@
 # Q4_K_XL (16.4 GiB) fits with 192k at 4 bits (~11.5 of 12 GiB on card 0).
 #
 #id	chip	vram	quant	kv	ctx	status	match	name	oquant	okv	octx	olayers	ostatus	dquant	dkv	dctx	dstatus
+a580	acm_g10	8	IQ1_S	4	16384	untested	Arc A580|8086:56a2	Arc A580 (8 GB)	Q4_K_XL	4	32768	0-9,18-23	untested	Q2_K_XL	4	131072	untested
 b570	bmg_g21	10	IQ1_S	4	32768	untested	Arc B570|8086:e20c	Arc B570 (10 GB)	Q4_K_XL	4	32768	0-6,18-23	untested	Q2_K_XL	8	262144	untested
 b580	bmg_g21	12	Q2_K_XL	4	98304	tested	Arc B580|8086:e20b	Arc B580 (12 GB)	Q4_K_XL	4	98304	0-5,18-23	tested	Q4_K_XL	4	196608	untested
 b50	bmg_g21	16	Q2_K_XL	8	262144	untested	Arc Pro B50|8086:e212	Arc Pro B50 (16 GB)	Q4_K_XL	8	262144	0-5,18-23	untested	Q4_K_XL	8	524288	untested

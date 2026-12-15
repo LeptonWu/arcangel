@@ -8,7 +8,9 @@
 #include "kernels.h"
 #include "quant.h"
 
+#ifndef INK_NO_XMX
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+#endif
 
 #ifdef INK_MKL
 #include <oneapi/mkl.hpp>
@@ -39,10 +41,12 @@ constexpr int B = 8;    // tokens per sub-group in the batched matrix-vector ker
 #define INK_QB 16
 #endif
 constexpr int QB = INK_QB;  // query tokens per attention work-group
+#ifndef INK_NO_XMX
 #ifndef INK_KT
 #define INK_KT 32
 #endif
 constexpr int KT = INK_KT;  // keys per attention tile
+#endif
 constexpr int MAXR = 4 * QB;  // attention rows per work-group (ratio x QB)
 
 template <uint32_t T> sycl::event k_bmm(sycl::queue & q, const BJobs J, int total_rows, int ntok) {
@@ -88,6 +92,8 @@ template <uint32_t T> sycl::event k_bmm(sycl::queue & q, const BJobs J, int tota
 }
 
 
+constexpr int XR = 64;  // row alignment for XMX jobs in run_bmm
+#ifndef INK_NO_XMX
 // Tiled matrix multiply on the XMX units: Y[t][r] = X[t] . W[r] for a group of jobs of one weight format.
 // Work-group tile: XT tokens x XR rows; each sub-group owns one 8 x 16 output tile. The K dimension goes in
 // steps of XK: the token tile and the decoded weight tile are staged in local memory as fp16, then the XMX
@@ -96,7 +102,7 @@ template <uint32_t T> sycl::event k_bmm(sycl::queue & q, const BJobs J, int tota
 #ifndef INK_XT
 #define INK_XT 32
 #endif
-constexpr int XT = INK_XT, XR = 64, XK = 128, XMT = XT / 32;  // measured: XT=128 (XMT=4) was slower for the projections
+constexpr int XT = INK_XT, XK = 128, XMT = XT / 32;  // measured: XT=128 (XMT=4) was slower for the projections
 namespace xmx = sycl::ext::oneapi::experimental::matrix;
 
 template <uint32_t T> sycl::event k_xmm(sycl::queue & q, const BJobs J, int total_rows, int ntok) {
@@ -329,6 +335,7 @@ sycl::event k_gxmm(sycl::queue & q, const WRef w, int cols, int rows_e, const XT
         });
     });
 }
+#endif
 
 // Depth mix, batched: work-group (token, output row). All per-token arrays are token-major with stride D.
 struct BMix {
@@ -603,7 +610,11 @@ void FastEngine::run_bmm(const char * label, const std::vector<BJob> & js, int n
     for (uint32_t t : order) {
         BJobs g;
         int rows = 0;
+#ifdef INK_NO_XMX
+        const bool xm = false;
+#else
         const bool xm = use_xmx && ntok >= 8;
+#endif
         for (BJob j : js) {
             if (j.type != t || lib(j)) continue;
             if (g.n == 8) throw std::runtime_error("run_bmm: too many jobs of one format");
@@ -614,7 +625,11 @@ void FastEngine::run_bmm(const char * label, const std::vector<BJob> & js, int n
         if (g.n == 0) continue;
         dispatch_type(t, [&](auto tag) {
             constexpr uint32_t T = decltype(tag)::value;
+#ifdef INK_NO_XMX
+            P(label, k_bmm<T>(q_, g, rows, ntok));
+#else
             P(label, xm ? k_xmm<T>(q_, g, rows, ntok) : k_bmm<T>(q_, g, rows, ntok));
+#endif
         });
     }
 }
@@ -812,6 +827,7 @@ void FastEngine::bvisit(const Visit & v, int n, int pos0) {
         const float scale = 1.0f / std::sqrt((float) HD);
         const int nqb = (n + QB - 1) / QB;
         const int rows = ratio * QB;
+#ifndef INK_NO_XMX
         // relative-position bias as a table, bt[tok][head][dist] = rf[tok][head] . rb[dist], computed once per chunk
         // (the attention kernel then reads one value per score instead of a 16-term product from local memory)
         static const bool use_bt = !getenv("INK_BT") || atoi(getenv("INK_BT")) != 0;
@@ -1385,6 +1401,7 @@ void FastEngine::bvisit(const Visit & v, int n, int pos0) {
             });
         }));
         } else
+#endif
         P("b_attn", q_.submit([&](sycl::handler & cgh) {
             constexpr int KT = 32;  // this kernel's softmax takes two keys a lane
             sycl::local_accessor<float, 1> sQ(MAXR * HD, cgh);
@@ -1573,6 +1590,11 @@ void FastEngine::bexperts(const Visit & v, int n) {
     const int nkv = h.n_head_kv, kvw = nkv * HD;
     // router per token, then group the (token, expert) pairs by expert into tiles of at most B tokens
     run_bmm("b_router", {bjob(L.gate_inp, bf_, D, blogits_, 256)}, n);
+#ifdef INK_NO_XMX
+    const int tsz = B;
+#else
+    const int tsz = use_xmx ? GT : B;
+#endif
     {
         const float * lg = blogits_, * pb = L.probs_b.ok() ? L.probs_b.f32() : nullptr;
         const int ne = h.n_expert, nu = h.n_used;
@@ -1601,7 +1623,6 @@ void FastEngine::bexperts(const Visit & v, int n) {
             }
         }));
         int32_t * pairs = bpairs_, * tiles = btiles_;
-        const int tsz = use_xmx ? GT : B;
         if (!ex_offd_) ex_offd_ = (int32_t *) regrow(nullptr, 257 * sizeof(int32_t), "expert offsets");
         int32_t * offs = ex_offd_;
         const int np = n * nu;
@@ -1639,9 +1660,12 @@ void FastEngine::bexperts(const Visit & v, int n) {
             }
         }));
     }
-    const int max_tiles = n * h.n_used / (use_xmx ? GT : B) + h.n_expert;
+    const int max_tiles = n * h.n_used / tsz + h.n_expert;
+#ifndef INK_NO_XMX
     static const int gx_dbg = getenv("INK_EXP_SKIP") ? atoi(getenv("INK_EXP_SKIP")) : 0;  // 1: skip decode, 2: skip XMX  // A/B switch for the transposed expert kernel
+#endif
     if (use_xmx) {
+#ifndef INK_NO_XMX
         // gate-up on XMX into a scratch [pair][2 n_ff], then SITU; down on XMX weighted per pair; per-token sum.
         // Offloaded: each tensor streamed to VRAM by the copy engine first, in expert ranges when it is larger than the
         // staging pool (the hot-expert cache's memory, smaller when a drafter takes VRAM), each range on its own tiles
@@ -1671,6 +1695,7 @@ void FastEngine::bexperts(const Visit & v, int n) {
                 run(stage_range(src, e0, e1), (const int32_t *) btiles2_);
             }
         };
+#endif
 #ifdef INK_MKL
         if (dqe_ && n >= 64) {
             // offloaded experts are read by the unpack kernels straight from pinned system RAM, each expert once a
@@ -1683,6 +1708,7 @@ void FastEngine::bexperts(const Visit & v, int n) {
             return;
         }
 #endif
+#ifndef INK_NO_XMX
         if ((int) L.gate_up.ne[1] != 2 * nff || nff % (GR / 2)) throw std::runtime_error("prefill: gate-up shape does not fit the fused kernel");
         GxOut og;
         og.act = bact_;
@@ -1710,6 +1736,7 @@ void FastEngine::bexperts(const Visit & v, int n) {
         if (!bv_noconv_) P("b_conv", k_bconv_res(q_, bo_, L.ffn_post_conv.f32(), hist_[v.slot] + (size_t) (2 * kvw + D) * 3, bxb_, bxa_, false, n));
         if (!bv_noconv_) bhist("b_conv", bo_, D, v.slot, 2 * kvw + D, D, n);
         return;
+#endif
     }
 
     // experts: gate-up with SITU for every pair, grouped by expert

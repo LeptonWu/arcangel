@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.24)
 project(arcangel CXX)
 
-# ArcAngel: Inkling 2 Mini inference engine for Intel Arc Battlemage (Xe2) cards, SYCL on Level Zero.
+# ArcAngel: Inkling 2 Mini inference engine for Intel Arc cards, SYCL on Level Zero.
 # Configure with the oneAPI compiler (install.sh does this for you):
 #   source /opt/intel/oneapi/setvars.sh
 #   cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=icpx -DCMAKE_BUILD_TYPE=Release -DINK_AOT_TARGETS=bmg_g21
@@ -12,10 +12,10 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)  # inkcore also goes into libinkling.so
 
 # Ahead-of-time compile so there is no kernel JIT at start-up (needs ocloc, from intel-graphics-compiler).
-# bmg_g21: Arc B570, B580, Pro B50, Pro B60. bmg_g31: Arc Pro B70. Several: "bmg_g21,bmg_g31".
+# bmg_g21: Arc B570, B580, Pro B50, Pro B60. bmg_g31: Arc Pro B70. acm_g10: Arc A580/A750/A770.
 # INK_AOT=OFF builds portable SPIR-V that is JIT-compiled on first use (slow first start).
 option(INK_AOT "Compile kernels ahead of time" ON)
-set(INK_AOT_TARGETS "bmg_g21" CACHE STRING "Battlemage chips to compile for (bmg_g21, bmg_g31, comma separated)")
+set(INK_AOT_TARGETS "bmg_g21" CACHE STRING "Intel GPU targets (e.g. bmg_g21,bmg_g31 or acm_g10)")
 
 set(INK_SYCL_FLAGS -fsycl)
 if(INK_AOT)
@@ -44,6 +44,13 @@ if(INK_AOT AND INK_AOT_TARGETS STREQUAL "lnl_m")
   # 8-core Lunar Lake: lower register pressure in k_gate_up_r (INK_GUR=2) and 32 KB SLM tiles
   # in prefill GEMMs (INK_GR=64, INK_XT=64 -> 4 work-groups/Xe-core)
   target_compile_definitions(inkcore PRIVATE INK_GUR=2 INK_GR=64 INK_XT=64)
+endif()
+# Alchemist XMX uses SIMD8. The custom SIMD16 matrix kernels cannot be
+# compiled for it. A multi-target build shares the same host dispatch.
+if(INK_AOT AND INK_AOT_TARGETS MATCHES "(^|,)(acm_g10|acm_g11|acm_g12|dg2)(,|$)")
+  target_compile_definitions(inkcore PUBLIC INK_XE_HPG INK_NO_XMX)
+  target_compile_definitions(inkcore PRIVATE INK_GUR=2)
+  message(STATUS "Xe-HPG: using vector kernels in place of Xe2 SIMD16 matrix kernels")
 endif()
 target_link_options(inkcore PUBLIC ${INK_SYCL_FLAGS})
 # int8 dot products as the packed SPIR-V instruction: sycl::ext::oneapi::dot_acc is byte-wise C++ that IGC

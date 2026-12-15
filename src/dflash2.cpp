@@ -432,6 +432,7 @@ void k_df_head_rr(sycl::queue & q, WRef w, const int8_t * xq, const float * xd, 
     });
 }
 
+#ifndef INK_NO_XMX
 // The same head on the matrix units (k_head_q4k_x in verify.cpp, the checks' version): a sub-group per 16 rows, a lane
 // unpacking its row's 64-value group into int8 B tiles in local memory, the K draft rows' activations as one 8-row
 // A tile (rows past K are ignored).
@@ -499,6 +500,7 @@ void k_df_head_x(sycl::queue & q, WRef w, const int8_t * xq, const float * xd, c
         });
     });
 }
+#endif
 
 // gate/up with RR output rows per sub-group (2 RR weight rows): each activation block loaded serves them all
 // (2 rows: 0.46 ms a draft, one row: 0.59)
@@ -1080,9 +1082,12 @@ void Dflash2Engine::record_draft(int K) {
     k_dspark_quant_lm(q_, hfin_, K, dk, xq_, xd_, lsum_);
     auto head = [&](auto kc) {
         constexpr int KK = decltype(kc)::value;
+#ifndef INK_NO_XMX
         static const bool hx = !getenv("INK_DF_HEAD_X") || std::string(getenv("INK_DF_HEAD_X")) != "0";
         if (o.ktype == q::Q4_KR && hx && KK >= 3) k_df_head_x<KK>(q_, wref(o), xq_, xd_, lsum_, hp_.n_vocab, logits_);
-        else if (o.ktype == q::Q4_KR) k_df_head_rr<KK, 4>(q_, wref(o), xq_, xd_, lsum_, hp_.n_vocab, logits_);
+        else
+#endif
+        if (o.ktype == q::Q4_KR) k_df_head_rr<KK, 4>(q_, wref(o), xq_, xd_, lsum_, hp_.n_vocab, logits_);
         else
             dispatch_type(o.ktype, [&](auto tag) {
                 constexpr uint32_t T = decltype(tag)::value;
