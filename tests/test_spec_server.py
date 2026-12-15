@@ -441,10 +441,12 @@ def test_dspark_server_loop_greedy_stop_and_prob():
     assert not eng2.uncommitted_verify
 
 
-@pytest.mark.parametrize("max_check", [8, 16])
-def test_copy_checks_stay_within_engine_max_check(max_check):
+@pytest.mark.parametrize("max_check,draft_k", [(8, 7), (16, 7), (4, 7)])
+def test_copy_checks_stay_within_engine_max_check(max_check, draft_k):
     # With expert offload the engine reports max_check 8 (CpuExperts::run_batch takes at most 8 tokens): copy drafts
     # accepted whole must not grow the check past it ("cpu experts: at most 8 tokens per batch"). Without offload: 16.
+    # Qwen4 reports its spec_max (4 by default): the first copy draft (--spec-draft-k, up to 7) must fit it as well
+    # ("qwen4 engine: verify batch larger than spec_max()").
     seg = list(range(200, 260))  # a long stretch the answer copies verbatim, so every copy draft is kept whole
     prompt = [1, 3] + seg + [5]
     desired = [1, 3] + seg + [6]
@@ -458,7 +460,7 @@ def test_copy_checks_stay_within_engine_max_check(max_check):
     sizes = []
     verify = eng.verify
     eng.verify = lambda toks, pos0: (sizes.append(len(toks)), verify(toks, pos0))[1]
-    s = make_server(eng, StubTokenizer({}, make_specials()), spec_copy=True, spec_draft_k=7, spec_min_match=8)
+    s = make_server(eng, StubTokenizer({}, make_specials()), spec_copy=True, spec_draft_k=draft_k, spec_min_match=8)
     s.tok.encode = lambda p, add_special_tokens=False: SimpleNamespace(ids=list(prompt))
     res = s.generate({"messages": [], "temperature": 0.0, "max_tokens": 128}, lambda k, v: None)
     assert res["finish"] == "stop" and res["timing"]["spec_accepted"] > 0
@@ -786,7 +788,6 @@ def test_a_stashed_prompt_serves_a_shorter_prefix():
         assert _load(e, short) == 3
     assert sorted(len(p) for _, p in e.stash) == [len(long_p), len(follow_p)]
     assert set(e.stash_logits) == {sid for sid, _ in e.stash}
-
 
 
 def test_the_bench_order_keeps_every_long_prompt_cached():

@@ -1088,6 +1088,7 @@ class Server:
         # a copy run that was kept whole earns a long draft next (a check of up to 16 tokens), a poor one goes back to
         # copy_k (an edited file copies long stretches; elsewhere matches end soon and a long check costs more)
         copy_long = min(15, getattr(self.eng, "max_check", 8) - 1)
+        copy_k = min(copy_k, copy_long)  # --spec-draft-k past the engine's check limit (8 with CPU experts)
         copy_cur = copy_k
         min_match = int(getattr(self.args, "spec_min_match", 8))
         drafter = PromptLookupDrafter(toks, min_match=min_match) if spec_copy else None

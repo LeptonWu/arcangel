@@ -16,6 +16,10 @@ The server reports its version at start-up and in `GET /health` and `GET /stats`
 
 ## Unreleased (nightly)
 
+- **Qwen4: copy drafting with `--spec-draft-k` 4 to 7 no longer fails:** Qwen4 checks at most `spec_max` tokens (4 by
+  default). Copy drafts grown after a fully kept one were already capped there (#21), but the first copy draft took
+  `--spec-draft-k` as given, so with 4 or more a check ran past the limit and the request failed with HTTP 500
+  ("qwen4 engine: verify batch larger than spec_max()"). It is now capped the same way.
 - **A long prompt is served from the cache again after its own follow-up (#24, #14):** in `bench/sbench.py`'s
   `long` / `follow` pair, `long` was read in full on every pass (74k-87k tokens, 76-92 s) though the follow-up was
   cached: `long` is a strict prefix of the follow-up the engine held, and a snapshot cannot be rewound, so only a
