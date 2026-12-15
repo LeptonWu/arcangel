@@ -23,13 +23,13 @@
   <a href="https://enpora.ai"><img alt="by Enpora" src="https://img.shields.io/badge/by-Enpora-e2d9cb?labelColor=08080c"></a>
 </p>
 
-## Arc A580 Fork Highlights (`v1.2.1-a580.2`)
+## Arc A580 Fork Highlights (`v1.2.1-a580.3`)
 
 This fork extends [itstxl/arcangel](https://github.com/itstxl/arcangel) for **Intel Arc Alchemist (`Xe-HPG` / 8 GB Arc A580)** running **Qwen4-35B-A3B** on Linux (`xe` driver):
 
-- **A580 Q2 performance (`65k` ctx, 4-bit KV, `UD-Q2_K_XL`):** `986.8 t/s` weighted prefill (`1,128.9 t/s` at 22k context), `71.3 t/s` weighted harness decode (`85.2 t/s` copy-heavy refactor, `72.16 t/s` on MMLU-Pro shard 295). Full progression and `llama.cpp` comparison: **[a580.md](a580.md)**.
+- **A580 Q2 performance (`65k` ctx, 4-bit KV, `UD-Q2_K_XL`):** `1,028.7 t/s` weighted prefill (`1,193.3 t/s` at 22k context), `75.2 t/s` weighted harness decode (`88.5 t/s` copy-heavy refactor, `72.98 t/s` on MMLU-Pro shard 295), with extended context validated up to `256k–384k` (`--n-ctx 262144` / `393216`, 4-bit KV). Full progression and `llama.cpp` comparison: **[a580.md](a580.md)**.
 - **A580 Q4 on 32 GB RAM (`UD-Q4_K_XL`, `code/edit/needle`):** Hybrid pinned + pageable host experts past `xe`'s 50% RAM TTM cap (`609.0 t/s` weighted prefill, `55.2 t/s` weighted decode, `66.4 t/s` refactor).
-- **Alchemist engine optimizations:** SIMD8 XMX prefill, uneven per-layer hot-expert VRAM cache, unused KV-row cache loans, chained fused MTP speculative drafting, and automatic `xe` vs `i915` L0 handling.
+- **Alchemist engine optimizations:** SIMD8 XMX prefill, uneven per-layer hot-expert VRAM cache, pinned host token embeddings + compact buffer reuse (`+7` hot-expert slots/layer), unused KV-row cache loans + adaptive prefill seeding, shared rollback/prefill workspace, radix sparse index selection past 64K depth, chained fused MTP speculative drafting, and automatic `xe` vs `i915` L0 handling.
 - **Built-in offline Web Chat UI & server features:** Offline chat UI on `GET /` (KaTeX math, sandboxed HTML/SVG preview, multi-session history, auto/manual context compaction, mobile/PWA layout), optional Tavily web search, restricted `--public-unix-socket`, repetition-loop guard, and optional client-filtered system prompt injection.
 
 **Quick A580 build (Qwen4 only, oneAPI 2026.2 + `ocloc`):**
