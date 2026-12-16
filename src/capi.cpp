@@ -11,6 +11,9 @@
 #endif
 #include "gguf_file.h"
 #include "qwen4.h"
+#ifdef INK_HAS_QWEN4_VISION_GPU
+#include "qwen4_vision.h"
+#endif
 
 #include <chrono>
 #include <cstdlib>
@@ -45,7 +48,20 @@ struct Handle {
     // Qwen4 (GGUF architecture qwen4exp): its own model and engine (src/qwen4.h); eng stays null
     std::unique_ptr<ink::qwen4::Model> q4m;
     std::unique_ptr<ink::qwen4::Engine> q4;
+#ifdef INK_HAS_QWEN4_VISION_GPU
+    std::unique_ptr<ink::qwen4::VisionEncoder> q4v;
+#endif
 };
+
+#ifdef INK_HAS_QWEN4_VISION_GPU
+struct StandaloneVision {
+    sycl::queue q;
+    std::unique_ptr<ink::qwen4::VisionEncoder> enc;
+    StandaloneVision(const char * mmproj) : q(ink::make_queue()) {
+        enc = std::make_unique<ink::qwen4::VisionEncoder>(q, mmproj);
+    }
+};
+#endif
 
 #ifndef INK_QWEN4_ONLY
 int32_t argmax_of(const float * v, size_t n) {
@@ -747,5 +763,54 @@ int ink_drop(void * hp, int id) {
 #endif
     });
 }
+
+#ifdef INK_HAS_QWEN4_VISION_GPU
+int ink_qwen4_vision_load(void * hp, const char * mmproj_path) {
+    return guarded([&] {
+        auto * h = (Handle *) hp;
+        if (!h || !h->q4 || !h->q || !mmproj_path || !*mmproj_path)
+            throw std::runtime_error("GPU vision requires an open Qwen4 engine and mmproj path");
+        size_t scratch_bytes = 0;
+        void * scratch = h->q4->vision_scratch(scratch_bytes);
+        h->q4v = std::make_unique<ink::qwen4::VisionEncoder>(
+            *h->q, h->q4->copy_queue(), mmproj_path, scratch, scratch_bytes);
+        return 0;
+    });
+}
+
+int ink_qwen4_vision_encode(void * hp, const unsigned char * bytes, size_t length,
+                            float * rows, size_t capacity, uint32_t * width, uint32_t * height) {
+    return guarded([&] {
+        auto * h = (Handle *) hp;
+        if (!h || !h->q4v) throw std::runtime_error("GPU vision encoder is not loaded");
+        h->q4v->encode(bytes, length, rows, capacity, width, height);
+        return 0;
+    });
+}
+
+void * ink_vision_gpu_open(const char * mmproj_path) {
+    try {
+        if (!mmproj_path || !*mmproj_path) throw std::runtime_error("missing mmproj path");
+        return new StandaloneVision(mmproj_path);
+    } catch (const std::exception & e) {
+        g_error = e.what();
+        return nullptr;
+    }
+}
+
+int ink_vision_gpu_encode(void * vp, const unsigned char * bytes, size_t length,
+                          float * rows, size_t capacity, uint32_t * width, uint32_t * height) {
+    return guarded([&] {
+        auto * v = (StandaloneVision *) vp;
+        if (!v || !v->enc) throw std::runtime_error("invalid GPU vision handle");
+        v->enc->encode(bytes, length, rows, capacity, width, height);
+        return 0;
+    });
+}
+
+void ink_vision_gpu_close(void * vp) {
+    delete (StandaloneVision *) vp;
+}
+#endif
 
 }  // extern "C"

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(arcangel CXX)
+project(arcangel C CXX)
 
 # ArcAngel: Inkling 2 Mini inference engine for Intel Arc Battlemage (Xe2) cards, SYCL on Level Zero.
 # Configure with the oneAPI compiler (install.sh does this for you):
@@ -125,6 +125,33 @@ else()
   target_sources(inkcore PRIVATE src/qwen4.cpp src/qwen4_cpu.cpp src/engine.cpp src/fast.cpp src/prefill.cpp src/verify.cpp src/dspark.cpp src/dflash2.cpp src/sample.cpp src/cpu_experts.cpp src/tp_engine.cpp)
 endif()
 
+set(_ink_wuffs_dir "")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/wuffs/wuffs-v0.4.c")
+  set(_ink_wuffs_dir "${CMAKE_CURRENT_SOURCE_DIR}/third_party/wuffs")
+elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp/vendor/wuffs/wuffs-v0.4.c")
+  set(_ink_wuffs_dir "${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp/vendor/wuffs")
+endif()
+if(_ink_wuffs_dir)
+  add_library(ink_wuffs STATIC
+    "${_ink_wuffs_dir}/wuffs-image.c"
+    "${_ink_wuffs_dir}/wuffs-v0.4-impl.c"
+  )
+  set_target_properties(ink_wuffs PROPERTIES
+    C_STANDARD 11
+    C_STANDARD_REQUIRED ON
+    POSITION_INDEPENDENT_CODE ON
+    C_VISIBILITY_PRESET hidden
+  )
+  target_include_directories(ink_wuffs PUBLIC "${_ink_wuffs_dir}")
+  set_source_files_properties("${_ink_wuffs_dir}/wuffs-v0.4-impl.c" PROPERTIES COMPILE_OPTIONS "-w")
+  target_sources(inkcore PRIVATE src/qwen4_vision.cpp)
+  target_link_libraries(inkcore PRIVATE ink_wuffs)
+  target_compile_definitions(inkcore PUBLIC INK_HAS_QWEN4_VISION_GPU)
+  message(STATUS "Qwen4 GPU vision encoder: on (wuffs: ${_ink_wuffs_dir})")
+else()
+  message(STATUS "Qwen4 GPU vision encoder: off (wuffs not found)")
+endif()
+
 if(NOT INK_QWEN4_ONLY)
 add_executable(test-forward tests/test_forward.cpp)
 target_link_libraries(test-forward PRIVATE inkcore)
@@ -158,6 +185,11 @@ endif()
 
 add_executable(bench-qwen4 tools/bench_qwen4.cpp)
 target_link_libraries(bench-qwen4 PRIVATE inkcore)
+
+if(_ink_wuffs_dir)
+add_executable(bench-qwen4-vision tools/bench_qwen4_vision.cpp)
+target_link_libraries(bench-qwen4-vision PRIVATE inkcore)
+endif()
 
 add_executable(test-qwen4 tests/test_qwen4.cpp)
 target_link_libraries(test-qwen4 PRIVATE inkcore)

@@ -2311,6 +2311,8 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
             if (rollback) {
                 allocs_.push_back(rollback);
                 eng_dev_bytes += per_layer * nrec * sizeof(float);
+                rollback_base_ = rollback;
+                rollback_bytes_ = per_layer * nrec * sizeof(float);
                 bs_prompt_ = carve_scratch(reinterpret_cast<uint8_t *>(rollback), prompt_cap);
             }
         }

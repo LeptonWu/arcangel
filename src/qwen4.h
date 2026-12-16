@@ -118,6 +118,8 @@ public:
     const std::vector<float> & prefill_image(const std::vector<int32_t> & toks, ImageGrid grid, const float * rows);
     const std::vector<float> & prefill_images(const std::vector<int32_t> & toks, int pos0,
                                               const std::vector<ImageSpan> & spans, const float * rows);
+    void * vision_scratch(size_t & bytes) const { bytes = rollback_bytes_; return rollback_base_; }
+    sycl::queue & copy_queue() const { return *cq_; }
     int batch_cap() const { return std::max(TB_, bs_big_.tb); }  // the prompt chunk (bs_big_ is declared below)
 
     // Speculative decoding with the MTP block (greedy). verify(): tokens[0..n) (n <= spec_max()) at pos0 through the
@@ -261,6 +263,8 @@ private:
     const Model & m_;
     int n_ctx_;
     std::vector<void *> allocs_;
+    void * rollback_base_ = nullptr;
+    size_t rollback_bytes_ = 0;
     ImageLayout image_layout_;
     int rope_delta_ = 0;
     const float * image_rows_ = nullptr;  // host rows borrowed only during prefill_images
