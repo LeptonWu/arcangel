@@ -200,6 +200,14 @@ endif()
 add_library(inkling SHARED src/capi.cpp)
 target_link_libraries(inkling PRIVATE inkcore)
 
+# Keep the CPU vision dependencies out of the SYCL link and text-only builds.
+# The sub-build initializes the pinned llama.cpp submodule on first use.
+add_custom_target(qwen4-image
+  COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tools/build_qwen4_image.sh"
+          "${CMAKE_CURRENT_BINARY_DIR}" -G "${CMAKE_GENERATOR}"
+  VERBATIM)
+add_custom_target(inkling-vision DEPENDS inkling qwen4-image)
+
 if(NOT INK_QWEN4_ONLY)
 add_executable(prefill-logits tools/prefill_logits.cpp)
 target_link_libraries(prefill-logits PRIVATE inkcore)

@@ -3659,6 +3659,22 @@ void Engine::ensure_cpu_moe() {
     if (supports_cpu_moe(m_, nL)) cpu_ = std::make_shared<CpuMoe>();
 }
 
+const std::vector<float> & Engine::prefill_image(const std::vector<int32_t> & toks, ImageGrid grid, const float * rows) {
+    const auto & h = m_.hp;
+    if (!rows || h.n_embd != 2048 || h.hc != 4 || h.rope_dims != 64 || grid.start < 0 ||
+        grid.width < 1 || grid.height < 1 || grid.width > 1024 / grid.height ||
+        grid.start > (int) toks.size() - grid.width * grid.height - h.idx_pool)
+        throw std::runtime_error("qwen4: invalid image span or missing text suffix");
+    // The suffix completes every pool containing an image row before normal decode.
+    struct ClearImage {
+        Engine * e;
+        ~ClearImage() { e->image_grid_ = {}; e->image_rows_ = nullptr; }
+    } clear{this};
+    image_grid_ = grid;
+    image_rows_ = rows;
+    return prefill(toks, 0);
+}
+
 const std::vector<float> & Engine::prefill(const std::vector<int32_t> & toks, int pos0, bool all) {
     if (pos0 != (int) toks_.size()) throw std::runtime_error("qwen4 engine: prefill must continue at the end of the sequence");
     const int n = (int) toks.size();
@@ -3735,7 +3751,7 @@ const std::vector<float> & Engine::prefill(const std::vector<int32_t> & toks, in
         }
         forward_b(toks.data() + i, T, pos0 + i, all && i + T == n, seed_short);
         // the MTP block reads every prompt position (its KV): rows (x_p, h_{p-1})
-        if (m_.hp.has_mtp && !all && !getenv("Q4_NO_MTP")) {
+        if (!image_rows_ && m_.hp.has_mtp && !all && !getenv("Q4_NO_MTP")) {
             const size_t HD = (size_t) m_.hp.hc * m_.hp.n_embd;
             for (int r0 = 0; r0 < T; r0 += MR_) {
                 const int R = std::min(MR_, T - r0);
@@ -3803,6 +3819,23 @@ void Engine::forward_b(const int32_t * toks, int T, int pos0, bool all, bool see
                 for (int s = 0; s < 4; ++s) r[(size_t) tt * HD + s * D + e0 + j] = v[j];
         });
         if (E.type != q::IQ4_NL) throw std::runtime_error("qwen4: embedding format");
+    }
+    if (image_rows_) {
+        // Keep the image pad IDs in toks_ for PLE. Replace only the visual
+        // residuals, using existing prompt scratch before the first layer.
+        const auto grid = image_grid_;
+        const int first = std::max(pos0, grid.start);
+        const int end = std::min(pos0 + T, grid.start + grid.width * grid.height);
+        if (end > first) {
+            float * tmp = b_a_;
+            float * dst = b_res_ + (size_t) (first - pos0) * HD;
+            size_t count = (size_t) (end - first) * D;
+            q_.memcpy(tmp, image_rows_ + (size_t) (first - grid.start) * D, count * sizeof(float)).wait_and_throw();
+            q_.parallel_for(sycl::range<1>(count), [=](sycl::id<1> id) {
+                const size_t i = id[0];
+                for (int j = 0; j < 4; ++j) dst[(i / D) * HD + j * D + i % D] = tmp[i];
+            });
+        }
     }
     tick(0);
 #ifdef INK_XE_HPG
@@ -5378,6 +5411,7 @@ void fmvf_one(sycl::queue & q, const Wt & w, float * y, int ldy, int cols, int T
 
 void Engine::index_step(int il, int T, int pos0, const float * x, bool update, const int32_t * posp, bool keys_only) {
     const ScopedNt3 nt3_guard(cpu_ != nullptr);
+    const ImageGrid grid = image_grid_;
     const Hp & h = m_.hp;
     const Layer & L = m_.layers[il];
     const int ID = h.idx_dim, NI = h.idx_heads, P = h.idx_pool, RD = h.rope_dims, topb = h.idx_top_k / P;
@@ -5407,7 +5441,7 @@ void Engine::index_step(int il, int T, int pos0, const float * x, bool update, c
             o[l] = v / sycl::sqrt(ss / (float) ID + eps) * kn[l];
             sycl::group_barrier(it.get_group());
             if (l < RD / 2) {
-                const float th = (float) (b * P) * sycl::pow(base, -2.0f * (float) l / (float) RD);
+                const float th = (float) grid.position(b * P, l) * sycl::pow(base, -2.0f * (float) l / (float) RD);
                 const float c = sycl::cos(th), sn = sycl::sin(th), x0 = o[l], x1 = o[l + RD / 2];
                 o[l] = x0 * c - x1 * sn;
                 o[l + RD / 2] = x0 * sn + x1 * c;
@@ -5454,7 +5488,7 @@ void Engine::index_step(int il, int T, int pos0, const float * x, bool update, c
         o[l] = y;
         sycl::group_barrier(it.get_group());
         if (l < RD / 2) {
-            const float th = (float) (p0 + t) * sycl::pow(base, -2.0f * (float) l / (float) RD);
+            const float th = (float) grid.position(p0 + t, l) * sycl::pow(base, -2.0f * (float) l / (float) RD);
             const float c = sycl::cos(th), sn = sycl::sin(th), x0 = o[l], x1 = o[l + RD / 2];
             o[l] = x0 * c - x1 * sn;
             o[l + RD / 2] = x0 * sn + x1 * c;
@@ -5791,6 +5825,7 @@ void Engine::index_step(int il, int T, int pos0, const float * x, bool update, c
 }
 
 void Engine::qsa_b(int il, int T, int pos0, const float * x, float * out) {
+    const ImageGrid grid = image_grid_;
     const Hp & h = m_.hp;
     const Layer & L = m_.layers[il];
     const int NH = h.n_head, NKV = h.n_head_kv, HDm = h.head_dim, RD = h.rope_dims;
@@ -5816,7 +5851,7 @@ void Engine::qsa_b(int il, int T, int pos0, const float * x, float * out) {
             p[l] = y;
             sycl::group_barrier(it.get_group());
             if (l < RD / 2) {
-                const float theta = (float) (pos0 + t) * sycl::pow(base, -2.0f * (float) l / (float) RD);
+                const float theta = (float) grid.position(pos0 + t, l) * sycl::pow(base, -2.0f * (float) l / (float) RD);
                 const float c = sycl::cos(theta), sn = sycl::sin(theta);
                 const float x0 = p[l], x1 = p[l + RD / 2];
                 p[l] = x0 * c - x1 * sn;

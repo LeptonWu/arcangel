@@ -487,6 +487,9 @@ missing_deps() {
   libfound libze_loader.so || missing+=(level-zero)
   libfound libze_intel_gpu.so || missing+=(gpu-compute-runtime)
   have cmake || missing+=(cmake)
+  if [ "$family" = qwen4 ]; then
+    have gcc && have g++ || missing+=(g++)
+  fi
   have python3 || missing+=(python3)
   have curl || missing+=(curl)
   have git || missing+=(git)
@@ -499,6 +502,9 @@ deps_cmd() {
   local m pk=()
   for m in "${missing[@]}"; do
     case $distro:$m in
+      debian:g++) pk+=(build-essential) ;;
+      fedora:g++) pk+=(gcc-c++) ;;
+      arch:g++) pk+=(gcc) ;;
       debian:oneapi-compiler) pk+=(intel-oneapi-compiler-dpcpp-cpp) ;;  # from Intel's oneAPI apt repository
       debian:ocloc) pk+=(intel-ocloc) ;;
       debian:level-zero) pk+=(libze1) ;;
@@ -532,12 +538,12 @@ install_deps() {
   case $distro in
     arch)
       sudo pacman -S --needed --noconfirm intel-oneapi-dpcpp-cpp intel-compute-runtime level-zero-loader \
-        cmake ninja python curl git pciutils ;;
+        gcc cmake ninja python curl git pciutils ;;
     debian)
       # oneAPI from Intel's apt repository; the GPU runtime (Level Zero, ocloc) from the distribution, which
       # has Battlemage support from Ubuntu 25.04 / Debian 13; on Ubuntu 24.04 from Intel's graphics PPA
       sudo apt-get update
-      sudo apt-get install -y ca-certificates curl gpg git cmake ninja-build python3 python3-venv pciutils
+      sudo apt-get install -y build-essential ca-certificates curl gpg git cmake ninja-build python3 python3-venv pciutils
       if [ ! -f /etc/apt/sources.list.d/oneAPI.list ]; then
         curl -fsSL https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB |
           gpg --dearmor | sudo tee /usr/share/keyrings/oneapi-archive-keyring.gpg >/dev/null
@@ -575,7 +581,7 @@ gpgkey=https://yum.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.
 REPO
       fi
       sudo dnf install -y intel-oneapi-compiler-dpcpp-cpp intel-compute-runtime oneapi-level-zero intel-ocloc \
-        cmake ninja-build python3 curl git pciutils ;;
+        gcc-c++ cmake ninja-build python3 curl git pciutils ;;
   esac
 }
 
@@ -780,6 +786,10 @@ cmake --build "$build" --target inkling ink-probe bench-decode bench-prefill tes
   grep -Ev '^\[|^ninja: |^Build succeeded|^Compilation from IR|^$' || true
 [ -f "$build/libinkling.so" ] || die "build failed (run: cmake --build $build)"
 ok "$build/libinkling.so"
+if [ "$family" = qwen4 ]; then
+  cmake --build "$build" --target qwen4-image || die "Qwen4 CPU vision build failed"
+  ok "$build/libqwen4_vision.so"
+fi
 if [ $build_only = 1 ]; then
   echo; echo "${B}Built.${N} (--build-only: no model, service or opencode set up)"
   exit 0
@@ -838,6 +848,7 @@ cat > "$CONF_DIR/arcangel.env" <<EOF
 # ArcAngel settings, read by $REPO/server/run.sh. Written by install.sh; edit freely.
 ARCANGEL_CARD=$card
 ARCANGEL_MODEL=$model
+$([ "$family" != qwen4 ] || printf '%s\n' '# Optional private image input' "# ARCANGEL_MMPROJ=$(dirname "$model")/mmproj-F16.gguf" '# ARCANGEL_IMAGE_THREADS=4')
 $([ $family = qwen4 ] && echo "# Qwen4-35B-A3B: tokenizer and chat template come from the GGUF (ARCANGEL_ASSETS stays unset); drafts from its MTP block" || echo "ARCANGEL_ASSETS=$assets")
 ARCANGEL_CTX=$ctx
 ARCANGEL_KV_BITS=$kv
@@ -980,6 +991,7 @@ if [ $build_image = 0 ]; then
   fi
 fi
 if [ $pulled = 0 ]; then
+  bash "$REPO/tools/vision/ensure-llama.sh" || die "could not prepare the llama.cpp submodule for Docker"
   docker compose --project-directory "$REPO" build 2>&1 | grep -E '^ *(Image|#[0-9]+ ERROR|ERROR)|failed' || true
   docker image inspect arcangel >/dev/null 2>&1 || die "the image did not build (run: docker compose --project-directory $REPO build)"
   ok "image arcangel (built here for $chip)"

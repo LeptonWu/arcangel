@@ -23,6 +23,8 @@ if [ -z "$model" ]; then
   exit 1
 fi
 args=(--model "$model")
+[ -n "$ARCANGEL_MMPROJ" ] && export ARCANGEL_MMPROJ
+[ -n "$ARCANGEL_IMAGE_THREADS" ] && export ARCANGEL_IMAGE_THREADS
 [ -n "$ARCANGEL_ASSETS" ] && args+=(--assets "$ARCANGEL_ASSETS")
 [ -n "$ARCANGEL_CTX" ] && args+=(--n-ctx "$ARCANGEL_CTX")
 [ -n "$ARCANGEL_KV_BITS" ] && args+=(--kv-bits "$ARCANGEL_KV_BITS")

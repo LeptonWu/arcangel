@@ -3,6 +3,7 @@
 #pragma once
 
 #include "gguf_file.h"
+#include "qwen4_image.h"
 
 #include <sycl/sycl.hpp>
 
@@ -114,6 +115,7 @@ public:
     // Several tokens at positions pos0, pos0 + 1, ... (pos0 = the tokens so far) through the batched path, in chunks of
     // up to batch_cap() tokens. all = false: returns the logits after the last token; true (n <= 16): [n][vocab].
     const std::vector<float> & prefill(const std::vector<int32_t> & toks, int pos0, bool all = false);
+    const std::vector<float> & prefill_image(const std::vector<int32_t> & toks, ImageGrid grid, const float * rows);
     int batch_cap() const { return std::max(TB_, bs_big_.tb); }  // the prompt chunk (bs_big_ is declared below)
 
     // Speculative decoding with the MTP block (greedy). verify(): tokens[0..n) (n <= spec_max()) at pos0 through the
@@ -253,6 +255,8 @@ private:
     const Model & m_;
     int n_ctx_;
     std::vector<void *> allocs_;
+    ImageGrid image_grid_;
+    const float * image_rows_ = nullptr;  // host rows borrowed only during prefill_image
     std::vector<int32_t> toks_;  // the sequence so far (n-gram hashing)
     // state
     float * res_ = nullptr;      // [hc][n_embd]

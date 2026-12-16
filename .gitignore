@@ -12,3 +12,6 @@ bench/requests/
 src.bak*/
 /deploy/
 /.env
+
+# Local dependencies and model downloads
+/tmp

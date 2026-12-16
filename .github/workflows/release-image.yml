@@ -53,6 +53,8 @@ jobs:
           df -h /
 
       - uses: actions/checkout@v4
+        with:
+          submodules: true
 
       - uses: docker/setup-buildx-action@v3
 

@@ -341,6 +341,17 @@ int ink_dspark_markov_step(void * hp, int slot, int32_t prev_tok, float * out_lo
     });
 }
 
+int ink_prefill_image(void * hp, const int32_t * toks, int n, int start, int width, int height,
+                      const float * rows, float * logits) {
+    return guarded([&] {
+        auto * h = (Handle *) hp;
+        if (!h->q4 || !toks || n <= 0) throw std::runtime_error("image prefill requires Qwen4");
+        const auto & l = h->q4->prefill_image(std::vector<int32_t>(toks, toks + n), {start, width, height}, rows);
+        if (logits) std::memcpy(logits, l.data(), (size_t) h->q4->hp().n_vocab * sizeof(float));
+        return 0;
+    });
+}
+
 int ink_prefill(void * hp, const int32_t * toks, int n, int pos0, float * logits) {
     return guarded([&] {
         auto * h = (Handle *) hp;

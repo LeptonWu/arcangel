@@ -22,7 +22,7 @@ RUN --mount=type=cache,id=arcangel-noble-apt-cache,target=/var/cache/apt,sharing
     && echo 'deb [signed-by=/etc/apt/keyrings/intel-graphics.asc,0C0E6AF955CE463C03FC51574D098D70AFBE5E1F] https://ppa.launchpadcontent.net/kobuk-team/intel-graphics/ubuntu noble main' > /etc/apt/sources.list.d/intel-graphics.list \
     && apt-get update \
     && apt-get install -y --no-install-recommends \
-        "intel-oneapi-compiler-dpcpp-cpp-runtime-2026.1=$ONEAPI_VERSION" libhwloc15 libze-intel-gpu1 libze1 python3
+        "intel-oneapi-compiler-dpcpp-cpp-runtime-2026.1=$ONEAPI_VERSION" libgomp1 libhwloc15 libze-intel-gpu1 libze1 python3
 
 COPY <<EOF /etc/ld.so.conf.d/oneapi.conf
 /opt/intel/oneapi/compiler/latest/lib
@@ -55,6 +55,10 @@ RUN base=https://huggingface.co/thinkingmachines/Inkling-2-Mini/resolve/c9d02830
 
 WORKDIR /src
 
+RUN --mount=type=bind,source=tools,target=/src/tools \
+    --mount=type=bind,source=third_party,target=/src/third_party \
+    bash tools/build_qwen4_image.sh /build -G Ninja
+
 # bmg_g31 is required for Arc Pro B70; the other profiles use bmg_g21.
 ARG INK_AOT_TARGETS=bmg_g21
 RUN --mount=type=bind,source=CMakeLists.txt,target=/src/CMakeLists.txt \
@@ -82,6 +86,7 @@ FROM runtime-base AS serving
 WORKDIR /opt/arcangel
 COPY --link --from=build /opt/venv /opt/venv
 COPY --link --from=build /build/libinkling.so build/libinkling.so
+COPY --link --from=build /build/libqwen4_vision.so build/libqwen4_vision.so
 # the four oneMKL libraries libinkling.so loads (176 MB; the runtime packages would add ~750 MB)
 COPY --link --from=build /onemkl/ /opt/intel/oneapi/mkl/2026.1/lib/
 COPY <<EOF /etc/ld.so.conf.d/onemkl.conf
@@ -89,13 +94,13 @@ COPY <<EOF /etc/ld.so.conf.d/onemkl.conf
 EOF
 RUN ldconfig
 COPY --link --from=build /assets/tokenizer.json /assets/chat_template.jinja /assets/chat_template.sha256 server/
-COPY server/inkling_server.py server/
+COPY server/inkling_server.py server/qwen4_image.py server/prompt_filter.py server/web_search.py server/chat.html server/
 
 ENV PYTHONDONTWRITEBYTECODE=1
 USER 10001:10001
 
 # SYCL loads the Level Zero adapter on demand, so loading the engine alone won't catch a missing adapter.
-RUN ["/opt/venv/bin/python", "-c", "import ctypes; ctypes.CDLL('build/libinkling.so'); ctypes.CDLL('libur_adapter_level_zero_v2.so.0'); ctypes.CDLL('libze_loader.so.1'); ctypes.CDLL('libze_intel_gpu.so.1')"]
+RUN ["/opt/venv/bin/python", "-c", "import ctypes; ctypes.CDLL('build/libinkling.so'); ctypes.CDLL('build/libqwen4_vision.so'); ctypes.CDLL('libur_adapter_level_zero_v2.so.0'); ctypes.CDLL('libze_loader.so.1'); ctypes.CDLL('libze_intel_gpu.so.1')"]
 
 EXPOSE 8082
 ENTRYPOINT ["/opt/venv/bin/python", "-u", "server/inkling_server.py", "--host", "0.0.0.0"]

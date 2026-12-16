@@ -38,8 +38,9 @@ from jinja2.sandbox import ImmutableSandboxedEnvironment
 from tokenizers import Tokenizer
 
 try:
-    from . import prompt_filter, web_search
+    from . import prompt_filter, web_search, qwen4_image
 except ImportError:
+    import qwen4_image
     import prompt_filter
     import web_search
 
@@ -108,6 +109,9 @@ class Engine:
         f32p = ctypes.POINTER(ctypes.c_float)
         i32p = ctypes.POINTER(ctypes.c_int32)
         L.ink_prefill.argtypes = [ctypes.c_void_p, i32p, ctypes.c_int, ctypes.c_int, f32p]
+        if hasattr(L, "ink_prefill_image"):
+            L.ink_prefill_image.argtypes = [ctypes.c_void_p, i32p, ctypes.c_int, ctypes.c_int,
+                                            ctypes.c_int, ctypes.c_int, f32p, f32p]
         L.ink_step.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.c_int, f32p]
         L.ink_step_argmax.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.c_int]
         L.ink_step_argmax.restype = ctypes.c_int
@@ -331,6 +335,22 @@ class Engine:
                               sum(len(p) for _, p in self.stash) * self.stash_bpt > self.stash_budget):
             old, _ = self.stash.pop(0)
             self.lib.ink_drop(self.h, old)
+
+    def load_image_prompt(self, toks, start, width, height, rows):
+        # Identical pad IDs may represent entirely different images. Never
+        # restore or save a text prefix for an image conversation.
+        self._stash_active()
+        self.clear_image_prompt()
+        arr = (ctypes.c_int32 * len(toks))(*toks)
+        data = rows.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+        self.check(self.lib.ink_prefill_image(self.h, arr, len(toks), start, width, height, data, self.lp))
+        self.tokens = list(toks)
+        return len(toks)
+
+    def clear_image_prompt(self):
+        self.check(self.lib.ink_restore(self.h, self.SNAP_ZERO))
+        self.lib.ink_drop(self.h, self.SNAP_PROMPT)
+        self.tokens, self.prompt_len = [], 0
 
     def load_prompt(self, toks):
         """Bring the engine to the state after `toks`, reusing what it holds. Returns tokens processed."""
@@ -1027,11 +1047,32 @@ class Server:
     def __init__(self, args):
         self.args = args
         self.qwen4 = gguf_arch(args.model) == "qwen4exp"
+        lib = Path(args.lib) if args.lib else HERE.parent / "build" / "libinkling.so"
+        self.mmproj = getattr(args, "mmproj", None)
+        self.vision = None
+        if self.mmproj:
+            vision_lib = lib.absolute().with_name("libqwen4_vision.so")
+            if not self.qwen4:
+                raise ValueError("--mmproj requires a Qwen4 model")
+            if not vision_lib.is_file():
+                raise ValueError(f"missing {vision_lib}, build the inkling-vision target")
+            meta = gguf_meta(self.mmproj, {"general.name", "clip.vision.projection_dim",
+                                         "clip.projector_type", "clip.vision.is_deepstack_layers"})
+            if (meta.get("general.name") != "Qwen4-35B-A3B" or meta.get("clip.vision.projection_dim") != 2048
+                    or meta.get("clip.projector_type") != "qwen3vl_merger"
+                    or any(meta.get("clip.vision.is_deepstack_layers", []))):
+                raise ValueError("expected a matching Qwen4-35B-A3B projector")
         if self.qwen4:
             assets = Path(args.assets) if args.assets else qwen4_assets(args.model)
             self.tmpl = load_template_qwen4(assets / "chat_template.jinja")
             self.tok = Tokenizer.from_file(str(assets / "tokenizer.json"))
             self.ids = {T_STOP: self.tok.token_to_id("<|im_end|>")}
+            if self.mmproj:
+                meta = gguf_meta(args.model, {"qwen4exp.ple.image_token_id", "qwen4exp.rope.dimension_sections"})
+                self.image_pad = self.tok.token_to_id("<|image_pad|>")
+                if (self.image_pad is None or meta.get("qwen4exp.ple.image_token_id") != self.image_pad
+                        or meta.get("qwen4exp.rope.dimension_sections") != [11, 11, 10, 0]):
+                    raise ValueError("incompatible Qwen4 image token or RoPE layout")
             if args.name == "inkling-2-mini":
                 args.name = "qwen4-35b-a3b"
         else:
@@ -1040,7 +1081,6 @@ class Server:
             self.tok = Tokenizer.from_file(str(assets / "tokenizer.json"))
             self.ids = {s: self.tok.token_to_id(s) for s in (T_MODEL, T_THINK, T_TEXT, T_TOOL, T_END, T_STOP)}
         self.eos_id = self.tok.token_to_id("<|endoftext|>")
-        lib = Path(args.lib) if args.lib else HERE.parent / "build" / "libinkling.so"
         dspark_path = getattr(args, "spec_dspark", None)
         dflash2_dir = None if getattr(args, "no_spec_dflash2", False) else getattr(args, "spec_dflash2", None)
         if dspark_path and bool(getattr(args, "spec_copy", False)):
@@ -1065,6 +1105,10 @@ class Server:
         t0 = time.time()
         self.eng = Engine(lib, args.model, args.n_ctx, args.chunk, args.kv_bits, args.stash_ram_gb, dspark_path=dspark_path,
                           dflash2_dir=dflash2_dir)
+        if self.mmproj and not hasattr(self.eng.lib, "ink_prefill_image"):
+            raise RuntimeError("rebuild libinkling.so with Qwen4 image support")
+        if self.mmproj:
+            self.vision = qwen4_image.Vision(args.model, self.mmproj, lib=vision_lib)
         self.version = version_string()
         tp = os.environ.get("ARCANGEL_TP", "")
         tp_note = f", tensor parallel over devices {os.environ.get('ARCANGEL_TP_DEVS') or 'auto'} (EXPERIMENTAL)" if tp not in ("", "0", "1") else ""
@@ -1134,8 +1178,23 @@ class Server:
         """Run one chat completion; emit(kind, value) for streaming. Returns the final result dict.
         gone(): True when the client has disconnected (checked every 16 tokens; generation stops).
         preempt(): optional yield callback checked at n_gen=0 and every 8 tokens; returns (state, paused_s)."""
+        raw = qwen4_image.extract_image(body, getattr(self, "mmproj", None))
+        if raw is None:
+            return self._generate(body, emit, gone, preempt, None)
+        # No preemption or speculation until multimodal snapshots are supported.
+        started = time.time()
+        vision = self.vision.process(raw)
+        try:
+            return self._generate(body, emit, gone, None, vision, started)
+        finally:
+            self.eng.clear_image_prompt()
+
+    def _generate(self, body, emit, gone, preempt, vision, started=None):
         prompt, thinking = self._render_prompt(body)
         toks = self.tok.encode(prompt, add_special_tokens=False).ids
+        if vision is not None:
+            width, height, rows = vision
+            toks, start = qwen4_image.expand(toks, self.image_pad, width, height, self.eng.n_ctx)
         max_new = int(body.get("max_completion_tokens") or body.get("max_tokens") or self.args.max_tokens)
         max_new = max(1, min(max_new, self.eng.n_ctx - len(toks) - 1))
         temp = float(body.get("temperature", self.args.temperature))
@@ -1143,8 +1202,9 @@ class Server:
         top_k = int(body.get("top_k", 0) or 0)
         rng = np.random.default_rng(body["seed"]) if body.get("seed") is not None else np.random.default_rng()
         parser = Qwen4Parser(self.tok, thinking) if self.qwen4 else OutputParser(self.tok, self.ids)
-        t0 = time.time()
-        processed = self.eng.load_prompt(toks)
+        t0 = started if started is not None else time.time()
+        processed = (self.eng.load_prompt(toks) if vision is None else
+                     self.eng.load_image_prompt(toks, start, width, height, rows))
         t1 = time.time()
         pos = len(toks)
         stop_id = self.ids[T_STOP]
@@ -1153,6 +1213,8 @@ class Server:
         spec_dspark = bool(getattr(self.args, "spec_dspark", None)) or bool(getattr(self.eng, "has_dspark", False))
         spec_dflash2 = bool(getattr(self.eng, "has_dflash2", False))
         spec_mtp = bool(getattr(self.eng, "has_mtp", False)) and os.environ.get("ARCANGEL_MTP", "1") != "0"
+        if vision is not None:
+            spec_copy = spec_dspark = spec_dflash2 = spec_mtp = False
         draft_k = int(getattr(self.args, "spec_draft_k", 3))
         mtp_env = os.environ.get("ARCANGEL_MTP_K", "").strip().lower()
         mtp_auto = mtp_env in ("", "auto")
@@ -1656,7 +1718,10 @@ def make_handler(server, public=False):
             if path == "/health":
                 return self._json(200, {"status": "ok"} if public else {"status": "ok", "version": server.version})
             if path.rstrip("/") == "/v1/models":
-                return self._json(200, {"object": "list", "data": [server.model_info]})
+                info = server.model_info
+                if not public and getattr(server, "mmproj", None):
+                    info = dict(info, architecture=dict(info["architecture"], input_modalities=["text", "image"]))
+                return self._json(200, {"object": "list", "data": [info]})
             if path.rstrip("/") == "/stats":
                 if public:
                     st = {
@@ -1735,6 +1800,10 @@ def make_handler(server, public=False):
                     return self._json(400, {"error": {"message": "prompt must be a string"}})
                 ids = server.tok.encode(text, add_special_tokens=False).ids
                 return self._json(200, {"tokens": ids, "count": len(ids)})
+            try:
+                qwen4_image.extract_image(body, not public and getattr(server, "mmproj", None))
+            except ValueError as e:
+                return self._json(400, {"error": {"message": str(e)}})
             if public:
                 msgs = body.get("messages")
                 if not isinstance(msgs, list) or not msgs:
@@ -2200,6 +2269,8 @@ def create_http_server(args, handler_cls):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--model", required=True)
+    ap.add_argument("--mmproj", default=os.environ.get("ARCANGEL_MMPROJ"),
+                    help="Qwen4 vision projector GGUF for one local PNG/JPEG per request (ARCANGEL_MMPROJ)")
     ap.add_argument("--lib", default=None, help="libinkling.so (default: ../build/libinkling.so)")
     ap.add_argument("--assets", default=None, help="directory with tokenizer.json and chat_template.jinja (default: next to this file)")
     ap.add_argument("--n-ctx", type=int, default=32768)
@@ -2322,6 +2393,8 @@ def main():
         server.sched.acquire_shutdown()
         for sid in server.sched.take_stale_stashes():
             server.eng.drop_stash(sid)
+        if server.vision is not None:
+            server.vision.close()
         server.eng.close()
 
 

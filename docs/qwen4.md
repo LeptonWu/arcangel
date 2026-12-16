@@ -8,6 +8,268 @@ Files: `unsloth/Qwen4-35B-A3B-GGUF`, `UD-Q2_K_XL/` (2 shards: `-00001-of-00002.g
 first shard). Reference: llama.cpp `74e7f44` ("model: qwen4", ggml-org/llama.cpp#33626), `src/models/qwen4exp.cpp`,
 built CPU-only in `~/.local/src/llama.cpp-qwen4/build-cpu`.
 
+## Experimental image input
+
+The private chat endpoint accepts one base64 PNG or JPEG in a user message
+when started with `--mmproj`. The Python server loads `libqwen4_vision.so`
+through ctypes at startup, initializes the CPU projector once, and reuses
+it until shutdown. Text-only servers skip the library entirely. With vision
+enabled the projector and scratch space stay in system RAM between calls.
+The server and the image decoder share a process, so use trusted images.
+There is no per-image subprocess timeout or crash isolation.
+
+Each image produces up to 1024 visual tokens. The language engine in
+`libinkling.so` runs prefill and decode. Each request processes the whole
+prompt. It disables prefix reuse, speculative decoding and preemption for
+that request. Resend the image when a follow-up needs it. Remote image URLs,
+video, audio and multiple images are unsupported.
+
+The Qwen4 native installer builds the vision library automatically. The first
+vision build fetches the [llama.cpp submodule](../third_party/README.md)
+from GitHub at the commit recorded by ArcAngel. It links the CPU libraries
+into `libqwen4_vision.so`. OpenBLAS, AOCL and a system GGML package are optional.
+The text-only `inkling` target skips the download.
+
+For an offline worker, initialize the submodule **before** copying the
+checkout to the worker. Run the same command before a direct Docker build.
+The installer does this automatically when building a local Docker image.
+
+```sh
+git submodule update --init --depth 1 -- third_party/llama.cpp
+```
+
+For Debian 13 on x86-64 with AVX2, FMA, F16C and BMI2, install the common
+build tools below if missing. The main engine still needs the usual Intel
+oneAPI compiler and Arc runtime. Use the existing Python environment from
+the installer, or install `server/requirements.txt` in `server/.venv`.
+
+```sh
+sudo apt-get install git ca-certificates build-essential cmake ninja-build libgomp1 python3-venv
+```
+
+For an existing build directory run `cmake --build build --target inkling-vision`
+after reconfiguring CMake. To start from a clean checkout on the A580, run
+
+```sh
+source /opt/intel/oneapi/setvars.sh
+cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=icpx -DCMAKE_BUILD_TYPE=Release \
+  -DINK_AOT_TARGETS=acm_g10 -DINK_QWEN4_ONLY=ON
+cmake --build build --target inkling-vision
+```
+
+This produces `build/libinkling.so` and `build/libqwen4_vision.so`. The existing
+`inkling` target remains text-only. To build just the CPU library,
+run `tools/build_qwen4_image.sh`. Set `ARCANGEL_IMAGE_JOBS` to limit
+concurrent CPU compilation jobs (default 3). For a nonstandard build
+directory, pass `--lib /path/to/libinkling.so` to the server. It looks for
+the vision library beside the language library.
+
+Keep the two language shards and [F16 projector](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/mmproj-F16.gguf)
+in the model directory. Only the weights are external to the C++ build.
+Start the private server on the Ryzen 7 3700X with the following command.
+Adjust the model path for other installations.
+
+```sh
+models="$HOME/.local/share/arcangel/models/Qwen4-35B-A3B"
+export ARCANGEL_MODEL="$models/Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf"
+export ARCANGEL_MMPROJ="$models/mmproj-F16.gguf"
+export ARCANGEL_IMAGE_THREADS=8
+server/run.sh --port 8082
+```
+
+You can also set these variables in `~/.config/arcangel/arcangel.env`.
+The CLI option `--mmproj` overrides the environment. Omit both settings
+to disable image input. With a source-built Docker image, pass the
+projector path as seen inside the container. The private endpoint lists
+`image` in `/v1/models` only when enabled. The public endpoint always
+accepts text only.
+
+Send a local screenshot from another shell. The complete data URI must fit
+within 12 MiB and any smaller server request limit.
+
+```python
+import base64, json, pathlib, urllib.request
+
+data = base64.b64encode(pathlib.Path("screenshot.png").read_bytes()).decode()
+parts = [
+    {"type": "image_url", "image_url": {"url": "data:image/png;base64," + data}},
+    {"type": "text", "text": "What error message is visible?"},
+]
+body = {"model": "qwen4-35b-a3b", "messages": [{"role": "user", "content": parts}]}
+req = urllib.request.Request("http://127.0.0.1:8082/v1/chat/completions",
+                             json.dumps(body).encode(), {"Content-Type": "application/json"})
+print(json.load(urllib.request.urlopen(req))["choices"][0]["message"])
+```
+
+### Test the vision library directly
+
+The Python wrapper needs the Qwen4 vocabulary from the language GGUF
+and the projector. It does not start a server or load the SYCL engine.
+Pass multiple files to test reuse within the same process.
+
+```sh
+server/.venv/bin/python server/qwen4_image.py --model "$ARCANGEL_MODEL" \
+  --mmproj "$ARCANGEL_MMPROJ" --threads 8 screenshot.png photo.jpg
+```
+
+For programmatic use, run from the repository root.
+
+```python
+import os
+from pathlib import Path
+from server.qwen4_image import Vision
+
+with Vision(os.environ["ARCANGEL_MODEL"], os.environ["ARCANGEL_MMPROJ"], threads=8) as vision:
+    width, height, rows = vision.process(Path("screenshot.png").read_bytes())
+    assert rows.shape == (width * height, 2048)
+```
+
+The [C API](../tools/vision/vision.h) exposes `ink_vision_init`,
+`ink_vision_process`, `ink_vision_error` and `ink_vision_free`. Each array
+has independent storage and remains valid after another call or close.
+The wrapper serializes processing and cleanup on the same handle. Run
+the optional native reuse and malformed-image tests with
+
+```sh
+QWEN4_IMAGE_MODEL="$ARCANGEL_MODEL" QWEN4_IMAGE_PROJECTOR="$ARCANGEL_MMPROJ" \
+  server/.venv/bin/python -m unittest tests/test_qwen4_image.py
+```
+
+### HTTP verification
+
+To exercise a running server with three same-size images, run this from the
+repository root in a second shell.
+
+```sh
+QWEN4_IMAGE_ENDPOINT=http://127.0.0.1:8082/v1/chat/completions \
+  server/.venv/bin/python -m unittest tests/test_qwen4_image.py
+```
+
+The A580 shared-library HTTP tests passed for Q2
+(`2026-12-15_201738_perf-router-prefill`) and Q4
+(`2026-12-15_202009_perf-router-prefill`) with KV4 and a 65536-token
+window. Both models answered red, blue, red on three 288×192 PNGs
+with identical prompt tokens. The public endpoint advertised text only
+and rejected each image. Both servers exited cleanly through `/exit`.
+The second job also exercised the Python wrapper without the GPU engine,
+including a truncated JPEG and a change in image dimensions.
+These checks do not measure text throughput or precise object localization.
+
+To repeat on the shared A580 runner, submit each quantization separately.
+
+```sh
+./ci/a580/submit_job.sh --build 1 --targets inkling-vision --script bench/run_a580_qwen4_image.sh --script-args Q2
+./ci/a580/submit_job.sh --build 0 --script bench/run_a580_qwen4_image.sh --script-args Q4
+```
+
+### CPU image encoding on the Ryzen 7 3700X
+
+Set `ARCANGEL_IMAGE_THREADS=8` when launching the server on this host.
+The library defaults to four threads. Rebuild it with `tools/build_qwen4_image.sh`
+after updating its source. The benchmark measures initialization once per thread count and times each image separately. Run
+
+```sh
+OPENBLAS_NUM_THREADS=1 server/.venv/bin/python bench/qwen4_image_cpu.py \
+  "$ARCANGEL_MODEL" "$ARCANGEL_MMPROJ" --threads 4 8 16
+```
+
+By default the benchmark generates solid PNGs. Pass `--jpeg PATH` for the
+640×480 input to use a JPEG as in the original measurements.
+
+Historical results below used the original one-shot executable. CI job `2026-12-15_191809_perf-router-prefill` used the Q2 vocabulary and
+the F16 projector on the A580 host. Each entry is the median of three
+fresh helper processes in seconds, including startup, model loading, image
+decoding, encoding, transfer to Python and validation. The checksum check
+read the projector before timing, so these are warm filesystem results.
+Language prefill and generation are excluded.
+
+| Input | Visual tokens | 4 threads | 8 threads | 16 threads |
+|---|---:|---:|---:|---:|
+| 288×192 solid PNG | 54 | 1.178 | 0.846 | 0.976 |
+| 640×480 JPEG | 300 | 4.883 | 2.897 | 3.617 |
+| 1920×1080 solid PNG | 1008 | 21.320 | 12.136 | 15.832 |
+
+All outputs had cosine similarity 1.000000 to the first four-thread result
+for the same image at six decimal places. These inputs measure latency
+and numerical consistency.
+
+### Ryzen CPU experiments
+
+The A580 runner mirrors the checkout with `rsync -a`. Keep the initialized
+submodule inside the worktree and large scratch builds outside it. This
+checkout uses a relative symlink from `tmp` to `../perf-router-prefill-tmp`.
+Only the experimental BLAS probes need libraries staged separately in
+`bench/q2_inputs/vision/`. The normal build uses the projector under `/models`.
+
+In job `2026-12-15_193224_perf-router-prefill`, a GGML scheduler callback
+timed each operation during a separate run with the original CPU backend.
+The callback can change scheduling, so use these numbers for attribution
+only. The latency comparisons below omit the callback.
+
+| Input | Graph | Matrix multiplication | Flash Attention | Remaining graph |
+|---|---:|---:|---:|---:|
+| 300 tokens | 2.481 s | 1.850 s | 0.450 s | 0.181 s |
+| 1008 tokens | 11.648 s | 6.162 s | 4.638 s | 0.848 s |
+
+At 1008 tokens the helper also spent 0.216 s on startup and vocabulary,
+0.160 s loading the projector and 0.033 s preprocessing. Keeping the
+projector resident alone would address a small part of the 12 s total.
+
+The binding experiment used `OMP_PROC_BIND=close` and eight explicit
+OpenMP places with one logical CPU per physical core (0 through 7 here).
+The BLAS probes explicitly selected the GGML BLAS device in libmtmd,
+configured eight BLAS threads, kept Flash Attention on the CPU and
+confirmed matrix multiplication reached the BLAS backend. Linking a
+BLAS library alone does not select this path in the CPU helper.
+
+The following medians are in seconds across three runs at eight threads.
+Each job used the same F16 projector, Q2 vocabulary, 640×480 JPEG and
+1920×1080 solid PNG. Compare each variant with its own job's baseline.
+The baseline libraries used `-march=native` on the development machine.
+For the Zen 2 build, the same llama.cpp revision was rebuilt with
+`-DGGML_NATIVE=OFF -DCMAKE_C_FLAGS=-march=znver2 -DCMAKE_CXX_FLAGS=-march=znver2`.
+
+| CI job time (Pacific, 2026-12-15) | Variant | 300 tokens | 1008 tokens |
+|---|---|---:|---:|
+| 193224 | Baseline | 2.910 | 12.092 |
+| 193224 | Physical core binding | 2.881 | 11.961 |
+| 193224 | OpenBLAS 0.3.29 OpenMP | 2.776 | 10.572 |
+| 193224 | OpenBLAS with binding | 2.786 | 10.465 |
+| 193559 | Baseline | 2.895 | 12.036 |
+| 193559 | Zen 2 | 2.914 | 12.083 |
+| 193559 | Zen 2 with OpenBLAS | 2.787 | 10.675 |
+| 193559 | Zen 2 with OpenBLAS and binding | 2.788 | 10.526 |
+| 194030 | Baseline | 2.901 | 12.003 |
+| 194030 | OpenBLAS | 2.778 | 10.600 |
+| 194030 | AMD AOCL-BLIS 5.0 | 2.538 | 10.356 |
+| 194030 | AMD AOCL-BLIS with binding | 2.475 | 10.441 |
+
+Zen 2 compiler tuning alone gave no gain. Explicit core binding saved
+about 1% on the baseline. On the JPEG, OpenBLAS yielded embedding cosine
+similarity 0.999378 and maximum absolute element difference 0.225 versus
+the baseline. The same metrics for the solid PNG were 1.000000 and 0.000807.
+These are experimental helper builds. The shared library uses GGML CPU.
+
+AMD BLIS revision `34d4bbade33a4384cfaff2208c833fc33a311c5d` was built
+with `./configure --enable-cblas --enable-threading=openmp --disable-static zen2`.
+It saved 1.65 s (13.7%) on the larger image without binding. Binding
+helped the JPEG but slightly slowed the larger input. The JPEG embedding
+cosine was 0.999208 and the maximum absolute difference was 0.254.
+
+In the same job, Q2 KV4 at 65536 context with greedy decoding and
+reasoning off transcribed three synthetic 640×480 code screenshots with
+28, 17 and 13 px monospace fonts. GGML, OpenBLAS and AMD BLIS all matched
+the three expected lines exactly after trimming surrounding whitespace.
+This small check called `Server.generate` directly. It does not establish
+general OCR equivalence or exercise the HTTP transport.
+
+Local experiment files are under `build/vision-exp/` in this worktree
+and excluded from sync. To repeat the last job with the same binaries,
+copy the contents of `build/vision-exp/staged/` into the existing
+`bench/q2_inputs/vision/` and submit `bench/q2_inputs/vision/final.sh`
+through the A580 wrapper with `--build 0`. The helper probes link the
+experimental libraries independently of the production build.
+
 ## Architecture (from the GGUF and the reference)
 
 - `qwen4exp`, 41 blocks: 40 trunk layers + 1 MTP block (`nextn_predict_layers = 1`). n_embd 2048, vocab 248,320.

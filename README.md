@@ -132,6 +132,12 @@ quant with more context instead. Two of the same card can split the model betwee
 
 **by Qwen** · `./install.sh --model qwen4` · API model `qwen4-35b-a3b`
 
+The private chat API can accept a PNG or JPEG with the optional F16 vision
+projector. The first native vision build fetches the pinned llama.cpp
+submodule from GitHub. For offline or direct Docker builds, initialize it
+first with `git submodule update --init --depth 1 -- third_party/llama.cpp`.
+See [Qwen4 image setup and request example](docs/qwen4.md#experimental-image-input).
+
 A mixture of experts (256 experts, 8 per token, 3B active) with hybrid attention (Gated DeltaNet + sparse attention)
 and a built-in MTP block, which ArcAngel uses for drafting. Its experts stay in pinned system RAM with a hot-expert
 cache on the card (the experts it misses computed by the CPU), so every card runs both recipes; ~118 tok/s new code
