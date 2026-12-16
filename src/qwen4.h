@@ -128,8 +128,11 @@ public:
     std::vector<int32_t> draft(int32_t y, int pos, int k);
     // GPU sampling at temperature temp (full vocabulary; sample.h): a decode step returning a sampled token, and a
     // check of toks[1..n) as point-mass drafts returning {accepted, next token}
-    int32_t step_sample(int32_t tok, int pos, float temp, uint64_t seed, float top_p = 1.0f, int top_k = 0);
-    std::array<int, 2> verify_sample(const std::vector<int32_t> & toks, int pos0, float temp, uint64_t seed, float top_p = 1.0f, int top_k = 0);
+    int32_t step_sample(int32_t tok, int pos, float temp, uint64_t seed, float top_p = 1.0f, int top_k = 0, float presence_penalty = 0.0f);
+    std::array<int, 2> verify_sample(const std::vector<int32_t> & toks, int pos0, float temp, uint64_t seed, float top_p = 1.0f, int top_k = 0,
+                                     float presence_penalty = 0.0f);
+    void penalty_reset();
+    void penalty_add(const int32_t * toks, int n);
     int spec_max() const { return SPEC_MAX_; }
     bool has_mtp() const { return m_.hp.has_mtp; }
 
@@ -380,6 +383,10 @@ private:
     float * smp_lse_ = nullptr, * smp_tv_ = nullptr;
     int32_t * smp_ti_ = nullptr, * smp_io_ = nullptr;
     uint32_t * smp_tk_ = nullptr;
+    uint32_t * smp_seen_ = nullptr;
+    int smp_seen_words_ = 0;
+    std::vector<uint32_t> smp_seen_host_;
+    bool smp_seen_dirty_ = false;
     void ensure_sampler();
     std::unique_ptr<sycl::queue> fq_;  // CPU mode: the cache fills (copy engine)
     float * cpu_b_x_ = nullptr, * cpu_b_y_ = nullptr, * cpu_b_w_ = nullptr;

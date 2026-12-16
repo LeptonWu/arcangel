@@ -16,12 +16,13 @@
 namespace {
 
 int run_sample_test(sycl::queue & q) {
-    constexpr int V = 248320, MAX_N = 4;
+    constexpr int V = 248320, MAX_N = 4, WORDS = (V + 31) / 32;
     float * d_logits = sycl::malloc_device<float>((size_t) MAX_N * V, q);
     int32_t * d_toks = sycl::malloc_device<int32_t>(MAX_N, q);
     int32_t * d_io = sycl::malloc_device<int32_t>(4, q);
     uint32_t * d_scr = sycl::malloc_device<uint32_t>(ink::sample_topk_topp_scratch_u32(MAX_N), q);
-    if (!d_logits || !d_toks || !d_io || !d_scr) {
+    uint32_t * d_seen = sycl::malloc_device<uint32_t>(WORDS, q);
+    if (!d_logits || !d_toks || !d_io || !d_scr || !d_seen) {
         std::fprintf(stderr, "Q4_SAMPLE_TEST: device allocation failed\n");
         return 1;
     }
@@ -168,6 +169,70 @@ int run_sample_test(sycl::queue & q) {
         std::fflush(stdout);
     }
 
+    struct PenCase {
+        const char * name;
+        int n;
+        int lmode;
+        float temp;
+        float top_p;
+        int top_k;
+        float pen;
+        uint64_t seed;
+        bool use_seen;
+        bool use_ptr;
+        int32_t tok_scalar;
+        std::vector<int32_t> seen_toks;
+        std::vector<int32_t> toks;
+    };
+    const PenCase pen_cases[] = {
+        {"pen_n1_seen_and_tok", 1, 0, 0.7f, 0.80f, 20, 1.5f, 0x123456789abcdef0ull, true, false, 100, {100, 500}, {100}},
+        {"pen_n4_nonthink", 4, 0, 0.7f, 0.80f, 20, 1.5f, 0xfedcba9876543210ull, true, true, -1, {500, 1200}, {100, 501, 100, 1201}},
+        {"pen_n2_empty_seen", 2, 4, 0.7f, 0.80f, 20, 1.5f, 0x2468ace013579bdfull, false, true, -1, {}, {300, 300}},
+    };
+    for (const auto & pc : pen_cases) {
+        auto hlog = make_logits(pc.n, pc.lmode);
+        auto hlog_pen = hlog;
+        std::vector<uint32_t> hseen(WORDS, 0u);
+        if (pc.use_seen) {
+            for (int32_t sv : pc.seen_toks)
+                if (sv >= 0 && sv < V) hseen[(size_t) (sv >> 5)] |= 1u << (sv & 31);
+            q.memcpy(d_seen, hseen.data(), (size_t) WORDS * sizeof(uint32_t));
+        }
+        for (int r = 0; r < pc.n; ++r) {
+            float * row = hlog_pen.data() + (size_t) r * V;
+            std::vector<bool> sub(V, false);
+            if (pc.use_seen) {
+                for (int32_t sv : pc.seen_toks)
+                    if (sv >= 0 && sv < V && !sub[sv]) { row[sv] -= pc.pen; sub[sv] = true; }
+            }
+            for (int j = 0; j <= r; ++j) {
+                const int32_t tv = pc.use_ptr ? pc.toks[j] : pc.tok_scalar;
+                if (tv >= 0 && tv < V && !sub[tv]) { row[tv] -= pc.pen; sub[tv] = true; }
+            }
+        }
+        q.memcpy(d_logits, hlog.data(), (size_t) pc.n * V * sizeof(float));
+        q.memcpy(d_toks, pc.toks.data(), (size_t) pc.n * sizeof(int32_t)).wait();
+
+        const float inv_t = 1.0f / pc.temp;
+        auto ref = cpu_ref(hlog_pen, pc.n, pc.toks, inv_t, pc.top_p, pc.top_k, pc.seed);
+
+        ink::sample_apply_presence_penalty(q, d_logits, V, pc.n, pc.use_ptr ? d_toks : nullptr, pc.tok_scalar,
+                                           pc.use_seen ? d_seen : nullptr, pc.pen);
+        int32_t out_par[2] = {-1, -1}, out_seq[2] = {-1, -1};
+        ink::sample_topk_topp(q, d_logits, V, pc.n, d_toks, inv_t, pc.top_p, pc.top_k, pc.seed, d_io, d_scr);
+        q.memcpy(out_par, d_io, sizeof(out_par)).wait();
+        ink::sample_topk_topp(q, d_logits, V, pc.n, d_toks, inv_t, pc.top_p, pc.top_k, pc.seed, d_io, nullptr);
+        q.memcpy(out_seq, d_io, sizeof(out_seq)).wait();
+
+        if (out_par[0] != ref[0] || out_par[1] != ref[1] || out_seq[0] != ref[0] || out_seq[1] != ref[1]) {
+            std::fprintf(stderr, "Q4_SAMPLE_TEST PEN MISMATCH %s: ref=(%d,%d) seq=(%d,%d) par=(%d,%d)\n", pc.name, ref[0], ref[1],
+                         out_seq[0], out_seq[1], out_par[0], out_par[1]);
+            return 1;
+        }
+        std::printf("sample_test %-20s OK (row=%d, tok=%d)\n", pc.name, out_par[0], out_par[1]);
+        std::fflush(stdout);
+    }
+
     auto bench_mode = [&](const char * label, int lmode, int top_k, int32_t draft1) {
         auto hbench = make_logits(2, lmode);
         std::vector<int32_t> btoks{0, draft1};
@@ -195,6 +260,7 @@ int run_sample_test(sycl::queue & q) {
     sycl::free(d_toks, q);
     sycl::free(d_io, q);
     sycl::free(d_scr, q);
+    sycl::free(d_seen, q);
     return 0;
 }
 

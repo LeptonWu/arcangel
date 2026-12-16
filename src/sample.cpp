@@ -6,6 +6,7 @@
 #include "fast.h"
 #endif
 #include "kernels.h"
+#include "sample.h"
 
 #include <algorithm>
 #include <cmath>
@@ -467,6 +468,44 @@ void sample_gumbel(sycl::queue & q, const float * logits, int V, int n, const in
 void sample_topk_topp(sycl::queue & q, const float * logits, int V, int n, const int32_t * toks, float inv_t, float top_p, int top_k,
                       uint64_t seed, int32_t * io_out, uint32_t * scratch) {
     k_topk_topp(q, logits, V, n, toks, inv_t, top_p, top_k, seed, io_out, scratch);
+}
+void sample_apply_presence_penalty(sycl::queue & q, float * logits, int V, int n, const int32_t * toks, int32_t tok_scalar,
+                                   const uint32_t * seen_bits, float presence_penalty) {
+    if (presence_penalty == 0.0f || n <= 0 || V <= 0) return;
+    if (seen_bits) {
+        const int words = (V + 31) / 32;
+        q.parallel_for(sycl::range<1>((size_t) n * words), [=](sycl::id<1> idx) {
+            const int id = (int) idx[0], r = id / words, w = id % words;
+            uint32_t mask = seen_bits[w];
+            if (!mask) return;
+            float * row = logits + (size_t) r * V;
+            const int base = w << 5;
+            while (mask) {
+                const int bit = (int) sycl::ctz(mask);
+                const int v = base + bit;
+                if (v < V) row[v] -= presence_penalty;
+                mask &= mask - 1u;
+            }
+        });
+    }
+    q.parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> idx) {
+        const int r = (int) idx[0];
+        float * row = logits + (size_t) r * V;
+        for (int j = 0; j <= r; ++j) {
+            const int32_t v = toks ? toks[j] : tok_scalar;
+            if (v < 0 || v >= V) continue;
+            if (seen_bits && (seen_bits[v >> 5] & (1u << (v & 31)))) continue;
+            bool dup = false;
+            for (int k = 0; k < j; ++k) {
+                const int32_t prev = toks ? toks[k] : tok_scalar;
+                if (prev == v) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) row[v] -= presence_penalty;
+        }
+    });
 }
 float sample_rng_u(uint64_t seed, uint32_t row, uint32_t v) { return rng_u(seed, row, v); }
 

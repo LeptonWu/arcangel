@@ -4056,19 +4056,69 @@ void Engine::ensure_sampler() {
     smp_ti_ = (int32_t *) al(256 * sizeof(int32_t));
     smp_io_ = (int32_t *) al(4 * sizeof(int32_t));  // [0] row, [1] token
     smp_tk_ = (uint32_t *) al(sample_topk_topp_scratch_u32(16) * sizeof(uint32_t));
+    smp_seen_words_ = (m_.hp.n_vocab + 31) / 32;
+    smp_seen_ = (uint32_t *) al((size_t) smp_seen_words_ * sizeof(uint32_t));
+    smp_seen_host_.assign((size_t) smp_seen_words_, 0u);
+    q_.fill(smp_seen_, (uint32_t) 0, (size_t) smp_seen_words_);
+    smp_seen_dirty_ = false;
 }
 
-int32_t Engine::step_sample(int32_t tok, int pos, float temp, uint64_t seed, float top_p, int top_k) {
+void Engine::penalty_reset() {
+    if (!smp_seen_dirty_) return;
+    std::fill(smp_seen_host_.begin(), smp_seen_host_.end(), 0u);
+    if (smp_seen_) q_.fill(smp_seen_, (uint32_t) 0, (size_t) smp_seen_words_);
+    smp_seen_dirty_ = false;
+}
+
+void Engine::penalty_add(const int32_t * toks, int n) {
+    if (n <= 0 || !toks) return;
+    ensure_sampler();
+    const int V = m_.hp.n_vocab;
+    int32_t fresh[4] = {-1, -1, -1, -1};
+    int nf = 0;
+    bool bulk = false;
+    for (int i = 0; i < n; ++i) {
+        const int32_t t = toks[i];
+        if (t < 0 || t >= V) continue;
+        const uint32_t bit = 1u << (t & 31);
+        uint32_t & w = smp_seen_host_[(size_t) (t >> 5)];
+        if (w & bit) continue;
+        w |= bit;
+        if (nf < 4) fresh[nf++] = t;
+        else bulk = true;
+    }
+    if (nf == 0) return;
+    smp_seen_dirty_ = true;
+    if (bulk) {
+        q_.memcpy(smp_seen_, smp_seen_host_.data(), (size_t) smp_seen_words_ * sizeof(uint32_t)).wait();
+    } else {
+        uint32_t * sb = smp_seen_;
+        const int32_t t0 = fresh[0], t1 = fresh[1], t2 = fresh[2], t3 = fresh[3];
+        q_.single_task([=]() {
+            if (t0 >= 0) sb[t0 >> 5] |= 1u << (t0 & 31);
+            if (t1 >= 0) sb[t1 >> 5] |= 1u << (t1 & 31);
+            if (t2 >= 0) sb[t2 >> 5] |= 1u << (t2 & 31);
+            if (t3 >= 0) sb[t3 >> 5] |= 1u << (t3 & 31);
+        });
+    }
+}
+
+int32_t Engine::step_sample(int32_t tok, int pos, float temp, uint64_t seed, float top_p, int top_k, float presence_penalty) {
     static const bool fast = fused_on();
     const int V = m_.hp.n_vocab;
     const bool use_ex = top_k > 0 || (top_p > 0.0f && top_p < 1.0f);
     if (!fast || !can_fuse_ || hook) {  // the host: the same Gumbel-max sample
         if (use_ex) throw std::runtime_error("qwen4: top_k/top_p GPU sampling requires fused path");
         const auto & l = step(tok, pos);
+        const bool check_seen = presence_penalty != 0.0f && smp_seen_dirty_ && !smp_seen_host_.empty();
         float bv = -INFINITY;
         int bi = 0;
         for (int i = 0; i < V; ++i) {
-            const float v = l[i] / temp - std::log(std::max(-std::log1p(-sample_rng_u(seed, 0, (uint32_t) i)), 1e-30f));
+            float li = l[i];
+            if (presence_penalty != 0.0f && (i == tok || (check_seen && (smp_seen_host_[(size_t) (i >> 5)] & (1u << (i & 31)))))) {
+                li -= presence_penalty;
+            }
+            const float v = li / temp - std::log(std::max(-std::log1p(-sample_rng_u(seed, 0, (uint32_t) i)), 1e-30f));
             if (v > bv) bv = v, bi = i;
         }
         return bi;
@@ -4083,6 +4133,9 @@ int32_t Engine::step_sample(int32_t tok, int pos, float temp, uint64_t seed, flo
         refresh_cache(false);
         since_refresh_ = 0;
     }
+    if (presence_penalty != 0.0f) {
+        sample_apply_presence_penalty(q_, f_logits_, V, 1, nullptr, tok, smp_seen_dirty_ ? smp_seen_ : nullptr, presence_penalty);
+    }
     if (use_ex) {
         sample_topk_topp(q_, f_logits_, V, 1, nullptr, 1.0f / temp, top_p, top_k, seed, smp_io_, smp_tk_);
     } else {
@@ -4094,7 +4147,8 @@ int32_t Engine::step_sample(int32_t tok, int pos, float temp, uint64_t seed, flo
     return t;
 }
 
-std::array<int, 2> Engine::verify_sample(const std::vector<int32_t> & toks, int pos0, float temp, uint64_t seed, float top_p, int top_k) {
+std::array<int, 2> Engine::verify_sample(const std::vector<int32_t> & toks, int pos0, float temp, uint64_t seed, float top_p, int top_k,
+                                         float presence_penalty) {
     static const bool fast = fused_on() && !getenv("Q4_OLD_VERIFY");
     const int n = (int) toks.size();
     const int V = m_.hp.n_vocab;
@@ -4103,16 +4157,32 @@ std::array<int, 2> Engine::verify_sample(const std::vector<int32_t> & toks, int 
     if (!(fast && can_fuse_ && !hook && n <= FT)) {  // the host: the same rule on the copied logits
         if (use_ex) throw std::runtime_error("qwen4: top_k/top_p GPU sampling requires fused path");
         const auto & vl = verify(toks, pos0);
+        const bool check_seen = presence_penalty != 0.0f && smp_seen_dirty_ && !smp_seen_host_.empty();
+        auto penalized_logit = [&](int r, int i) {
+            float li = vl[(size_t) r * V + i];
+            if (presence_penalty != 0.0f) {
+                bool seen = check_seen && (smp_seen_host_[(size_t) (i >> 5)] & (1u << (i & 31)));
+                if (!seen) {
+                    for (int j = 0; j <= r; ++j) {
+                        if (toks[j] == i) {
+                            seen = true;
+                            break;
+                        }
+                    }
+                }
+                if (seen) li -= presence_penalty;
+            }
+            return li;
+        };
         auto lse = [&](int r) {
-            const float * l = vl.data() + (size_t) r * V;
             double m = -1e30, su = 0;
-            for (int i = 0; i < V; ++i) m = std::max(m, (double) l[i] * inv_t);
-            for (int i = 0; i < V; ++i) su += std::exp(l[i] * inv_t - m);
+            for (int i = 0; i < V; ++i) m = std::max(m, (double) penalized_logit(r, i) * inv_t);
+            for (int i = 0; i < V; ++i) su += std::exp(penalized_logit(r, i) * inv_t - m);
             return m + std::log(su);
         };
         int a = n - 1;
         for (int i = 0; i + 1 < n; ++i)
-            if (!(sample_rng_u(seed, (uint32_t) i, 0xFFFFFFFFu) < std::exp(vl[(size_t) i * V + toks[i + 1]] * inv_t - lse(i)))) {
+            if (!(sample_rng_u(seed, (uint32_t) i, 0xFFFFFFFFu) < std::exp(penalized_logit(i, toks[i + 1]) * inv_t - lse(i)))) {
                 a = i;
                 break;
             }
@@ -4121,7 +4191,7 @@ std::array<int, 2> Engine::verify_sample(const std::vector<int32_t> & toks, int 
         int bi = 0;
         for (int i = 0; i < V; ++i) {
             if (i == excl) continue;
-            const float v = vl[(size_t) a * V + i] * inv_t - std::log(std::max(-std::log1p(-sample_rng_u(seed, (uint32_t) a, (uint32_t) i)), 1e-30f));
+            const float v = penalized_logit(a, i) * inv_t - std::log(std::max(-std::log1p(-sample_rng_u(seed, (uint32_t) a, (uint32_t) i)), 1e-30f));
             if (v > bv) bv = v, bi = i;
         }
         return {a, bi};
@@ -4135,6 +4205,9 @@ std::array<int, 2> Engine::verify_sample(const std::vector<int32_t> & toks, int 
         throw;
     }
     verify_logits_ = true;
+    if (presence_penalty != 0.0f) {
+        sample_apply_presence_penalty(q_, f_logits_, V, n, f_tok_, -1, smp_seen_dirty_ ? smp_seen_ : nullptr, presence_penalty);
+    }
     if (use_ex) {
         sample_topk_topp(q_, f_logits_, V, n, f_tok_, inv_t, top_p, top_k, seed, smp_io_, smp_tk_);
     } else {
