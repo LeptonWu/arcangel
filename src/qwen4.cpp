@@ -3263,6 +3263,8 @@ void Engine::reset() {
     q_.wait();
     toks_.clear();
     catch_n_ = 0;
+    rope_delta_ = 0;
+    image_layout_ = {};
 }
 
 void Engine::emit(const std::string & name, int il, const float * p, int64_t n) {
@@ -3478,6 +3480,7 @@ void Engine::qsa(int il, const float * x, float * out, int pos) {
     mv(q_, L.wk, x, kf);
     mv(q_, L.wv, x, vf);
     const float eps = h.eps, base = h.rope_base;
+    const int rpos = pos - rope_delta_;
     const float * qn = L.q_norm.f32(), * kn = L.k_norm.f32();
     // per-head RMSNorm, then NeoX RoPE on the first RD dims (pairs i, i + RD / 2)
     auto norm_rope = [&](float * v, int heads, int stride, const float * w) {
@@ -3491,7 +3494,7 @@ void Engine::qsa(int il, const float * x, float * out, int pos) {
             p[l] = y;
             sycl::group_barrier(it.get_group());
             if (l < RD / 2) {
-                const float theta = (float) pos * sycl::pow(base, -2.0f * (float) l / (float) RD);
+                const float theta = (float) rpos * sycl::pow(base, -2.0f * (float) l / (float) RD);
                 const float c = sycl::cos(theta), sn = sycl::sin(theta);
                 const float x0 = p[l], x1 = p[l + RD / 2];
                 p[l] = x0 * c - x1 * sn;
@@ -3660,23 +3663,59 @@ void Engine::ensure_cpu_moe() {
 }
 
 const std::vector<float> & Engine::prefill_image(const std::vector<int32_t> & toks, ImageGrid grid, const float * rows) {
+    return prefill_images(toks, 0, {ImageSpan{grid.start, grid.width, grid.height, 0, 0}}, rows);
+}
+
+const std::vector<float> & Engine::prefill_images(const std::vector<int32_t> & toks, int pos0,
+                                                  const std::vector<ImageSpan> & spans, const float * rows) {
     const auto & h = m_.hp;
-    if (!rows || h.n_embd != 2048 || h.hc != 4 || h.rope_dims != 64 || grid.start < 0 ||
-        grid.width < 1 || grid.height < 1 || grid.width > 1024 / grid.height ||
-        grid.start > (int) toks.size() - grid.width * grid.height - h.idx_pool)
-        throw std::runtime_error("qwen4: invalid image span or missing text suffix");
-    // The suffix completes every pool containing an image row before normal decode.
+    if (h.n_embd != 2048 || h.hc != 4 || h.rope_dims != 64)
+        throw std::runtime_error("qwen4: unsupported architecture dimensions for image input");
+    if (spans.empty()) return prefill(toks, pos0);
+    if (!rows || (int) spans.size() > ImageLayout::MAX_IMAGES || pos0 != (int) toks_.size())
+        throw std::runtime_error("qwen4: invalid multi-image spans or prefill offset");
+    const int n = (int) toks.size();
+    const int end_pos = pos0 + n;
+    ImageLayout lay;
+    lay.base_delta = rope_delta_;
+    lay.count = (int) spans.size();
+    int delta = rope_delta_;
+    int row_off = 0;
+    int prev_end = pos0;
+    for (int k = 0; k < lay.count; ++k) {
+        ImageSpan sp = spans[k];
+        if (sp.start < prev_end || sp.width < 1 || sp.height < 1 || sp.width > 1024 / sp.height)
+            throw std::runtime_error("qwen4: invalid image grid or unsorted image spans");
+        const int count = sp.width * sp.height;
+        if (sp.start + count > end_pos)
+            throw std::runtime_error("qwen4: image span exceeds prompt tokens");
+        sp.delta_before = delta;
+        sp.row_offset = row_off;
+        lay.spans[k] = sp;
+        delta += sp.delta();
+        row_off += count;
+        prev_end = sp.start + count;
+    }
+    if (prev_end > end_pos - h.idx_pool)
+        throw std::runtime_error("qwen4: missing text suffix after last image");
+    // Ensure exception safety if prefill throws before rope_delta_ advances.
     struct ClearImage {
         Engine * e;
-        ~ClearImage() { e->image_grid_ = {}; e->image_rows_ = nullptr; }
+        ~ClearImage() {
+            e->image_rows_ = nullptr;
+            e->image_layout_ = ImageLayout{e->rope_delta_, 0};
+        }
     } clear{this};
-    image_grid_ = grid;
+    image_layout_ = lay;
     image_rows_ = rows;
-    return prefill(toks, 0);
+    const std::vector<float> & out = prefill(toks, pos0);
+    rope_delta_ = delta;
+    return out;
 }
 
 const std::vector<float> & Engine::prefill(const std::vector<int32_t> & toks, int pos0, bool all) {
     if (pos0 != (int) toks_.size()) throw std::runtime_error("qwen4 engine: prefill must continue at the end of the sequence");
+    if (!image_rows_) image_layout_ = ImageLayout{rope_delta_, 0};
     const int n = (int) toks.size();
     if (n == 0) throw std::runtime_error("qwen4 engine: empty prefill");
     if (pos0 + n > n_ctx_) throw std::runtime_error("qwen4 engine: context is full");
@@ -3751,7 +3790,7 @@ const std::vector<float> & Engine::prefill(const std::vector<int32_t> & toks, in
         }
         forward_b(toks.data() + i, T, pos0 + i, all && i + T == n, seed_short);
         // the MTP block reads every prompt position (its KV): rows (x_p, h_{p-1})
-        if (!image_rows_ && m_.hp.has_mtp && !all && !getenv("Q4_NO_MTP")) {
+        if (m_.hp.has_mtp && !all && !getenv("Q4_NO_MTP")) {
             const size_t HD = (size_t) m_.hp.hc * m_.hp.n_embd;
             for (int r0 = 0; r0 < T; r0 += MR_) {
                 const int R = std::min(MR_, T - r0);
@@ -3823,18 +3862,20 @@ void Engine::forward_b(const int32_t * toks, int T, int pos0, bool all, bool see
     if (image_rows_) {
         // Keep the image pad IDs in toks_ for PLE. Replace only the visual
         // residuals, using existing prompt scratch before the first layer.
-        const auto grid = image_grid_;
-        const int first = std::max(pos0, grid.start);
-        const int end = std::min(pos0 + T, grid.start + grid.width * grid.height);
-        if (end > first) {
-            float * tmp = b_a_;
-            float * dst = b_res_ + (size_t) (first - pos0) * HD;
-            size_t count = (size_t) (end - first) * D;
-            q_.memcpy(tmp, image_rows_ + (size_t) (first - grid.start) * D, count * sizeof(float)).wait_and_throw();
-            q_.parallel_for(sycl::range<1>(count), [=](sycl::id<1> id) {
-                const size_t i = id[0];
-                for (int j = 0; j < 4; ++j) dst[(i / D) * HD + j * D + i % D] = tmp[i];
-            });
+        for (int k = 0; k < image_layout_.count; ++k) {
+            const ImageSpan & sp = image_layout_.spans[k];
+            const int first = std::max(pos0, sp.start);
+            const int end = std::min(pos0 + T, sp.start + sp.width * sp.height);
+            if (end > first) {
+                float * tmp = b_a_;
+                float * dst = b_res_ + (size_t) (first - pos0) * HD;
+                size_t count = (size_t) (end - first) * D;
+                q_.memcpy(tmp, image_rows_ + (size_t) (sp.row_offset + (first - sp.start)) * D, count * sizeof(float)).wait_and_throw();
+                q_.parallel_for(sycl::range<1>(count), [=](sycl::id<1> id) {
+                    const size_t i = id[0];
+                    for (int j = 0; j < 4; ++j) dst[(i / D) * HD + j * D + i % D] = tmp[i];
+                });
+            }
         }
     }
     tick(0);
@@ -3937,6 +3978,18 @@ void Engine::mtp_b(int R, int pos0, const int32_t * toks, const float * hin, int
         const int r = (int) c[0] / (D / 32), e0 = ((int) c[0] % (D / 32)) * 32;
         q::decode32(q::IQ4_NL, ep + (size_t) dt[r] * erb + (e0 / 32) * 18, 0, e + (size_t) r * D + e0);
     });
+    if (image_rows_) {
+        for (int k = 0; k < image_layout_.count; ++k) {
+            const ImageSpan & sp = image_layout_.spans[k];
+            const int first = std::max(pos0, sp.start);
+            const int end = std::min(pos0 + R, sp.start + sp.width * sp.height);
+            if (end > first) {
+                q_.memcpy(e + (size_t) (first - pos0) * D,
+                          image_rows_ + (size_t) (sp.row_offset + (first - sp.start)) * D,
+                          (size_t) (end - first) * D * sizeof(float)).wait_and_throw();
+            }
+        }
+    }
     rms(q_, e, L.enorm.f32(), 0, e, D, R, h.eps);
     float * hn = b_xn_;
     rms(q_, hin, L.hnorm.f32(), D, hn, D, R * hc, h.eps, hc);
@@ -4593,6 +4646,7 @@ void Engine::save(int id) {
     }
     q_.wait();
     sn.toks = toks_;
+    sn.rope_delta = rope_delta_;
     // A new prompt may replace a much longer one. Only reopen slots once
     // all snapshots that rely on device KV fit below the new limit.
     if (!last_T_ && kv_written_ > (int) toks_.size()) {
@@ -4699,6 +4753,8 @@ int Engine::restore(int id) {
     q_.wait();
     toks_ = sn.toks;
     catch_n_ = sn.catch_n;
+    rope_delta_ = sn.rope_delta;
+    image_layout_ = ImageLayout{rope_delta_, 0};
     last_T_ = 0;
     return (int) toks_.size();
 }
@@ -5484,7 +5540,7 @@ void fmvf_one(sycl::queue & q, const Wt & w, float * y, int ldy, int cols, int T
 
 void Engine::index_step(int il, int T, int pos0, const float * x, bool update, const int32_t * posp, bool keys_only) {
     const ScopedNt3 nt3_guard(cpu_ != nullptr);
-    const ImageGrid grid = image_grid_;
+    const ImageLayout layout = image_layout_;
     const Hp & h = m_.hp;
     const Layer & L = m_.layers[il];
     const int ID = h.idx_dim, NI = h.idx_heads, P = h.idx_pool, RD = h.rope_dims, topb = h.idx_top_k / P;
@@ -5514,7 +5570,7 @@ void Engine::index_step(int il, int T, int pos0, const float * x, bool update, c
             o[l] = v / sycl::sqrt(ss / (float) ID + eps) * kn[l];
             sycl::group_barrier(it.get_group());
             if (l < RD / 2) {
-                const float th = (float) grid.position(b * P, l) * sycl::pow(base, -2.0f * (float) l / (float) RD);
+                const float th = (float) layout.position(b * P, l) * sycl::pow(base, -2.0f * (float) l / (float) RD);
                 const float c = sycl::cos(th), sn = sycl::sin(th), x0 = o[l], x1 = o[l + RD / 2];
                 o[l] = x0 * c - x1 * sn;
                 o[l + RD / 2] = x0 * sn + x1 * c;
@@ -5561,7 +5617,8 @@ void Engine::index_step(int il, int T, int pos0, const float * x, bool update, c
         o[l] = y;
         sycl::group_barrier(it.get_group());
         if (l < RD / 2) {
-            const float th = (float) grid.position(p0 + t, l) * sycl::pow(base, -2.0f * (float) l / (float) RD);
+            const int rpos = posp ? (p0 + t - posp[1]) : layout.position(pos0 + t, l);
+            const float th = (float) rpos * sycl::pow(base, -2.0f * (float) l / (float) RD);
             const float c = sycl::cos(th), sn = sycl::sin(th), x0 = o[l], x1 = o[l + RD / 2];
             o[l] = x0 * c - x1 * sn;
             o[l + RD / 2] = x0 * sn + x1 * c;
@@ -5898,7 +5955,7 @@ void Engine::index_step(int il, int T, int pos0, const float * x, bool update, c
 }
 
 void Engine::qsa_b(int il, int T, int pos0, const float * x, float * out) {
-    const ImageGrid grid = image_grid_;
+    const ImageLayout layout = image_layout_;
     const Hp & h = m_.hp;
     const Layer & L = m_.layers[il];
     const int NH = h.n_head, NKV = h.n_head_kv, HDm = h.head_dim, RD = h.rope_dims;
@@ -5924,7 +5981,7 @@ void Engine::qsa_b(int il, int T, int pos0, const float * x, float * out) {
             p[l] = y;
             sycl::group_barrier(it.get_group());
             if (l < RD / 2) {
-                const float theta = (float) grid.position(pos0 + t, l) * sycl::pow(base, -2.0f * (float) l / (float) RD);
+                const float theta = (float) layout.position(pos0 + t, l) * sycl::pow(base, -2.0f * (float) l / (float) RD);
                 const float c = sycl::cos(theta), sn = sycl::sin(theta);
                 const float x0 = p[l], x1 = p[l + RD / 2];
                 p[l] = x0 * c - x1 * sn;
@@ -7644,7 +7701,7 @@ void k_qrope(sycl::queue & q, int T, const int * posd, float * qf, const float *
         if (l < rd) {
             const float yp = ap * inv * w[pl];
             const int i = l < rd / 2 ? l : l - rd / 2;
-            const float th = (float) pos * sycl::pow(base, -2.0f * (float) i / (float) rd);
+            const float th = (float) (pos - posd[1]) * sycl::pow(base, -2.0f * (float) i / (float) rd);
             const float c = sycl::cos(th), sn = sycl::sin(th);
             y = l < rd / 2 ? y * c - yp * sn : yp * sn + y * c;
         }
@@ -7679,7 +7736,7 @@ void k_pool(sycl::queue & q, int T, const int * posd, const float * kring, int k
         sycl::group_barrier(it.get_group());
         if (l < rd) {
             const int i = l < rd / 2 ? l : l - rd / 2;
-            const float th = (float) (b * P) * sycl::pow(base, -2.0f * (float) i / (float) rd);
+            const float th = (float) (b * P - posd[1]) * sycl::pow(base, -2.0f * (float) i / (float) rd);
             const float c = sycl::cos(th), sn = sycl::sin(th);
             o[l] = l < rd / 2 ? y * c - yp * sn : yp * sn + y * c;
         }
@@ -9607,10 +9664,10 @@ void Engine::fused_alloc() {
     f_emb_host_ = sycl::malloc_host<float>(FT * D, q_);
     allocs_.push_back(f_emb_host_);
     f_tok_ = devi(FT);
-    f_pos_ = devi(1);
+    f_pos_ = devi(2);
     f_am_ = devi(FT);
     f_tok_host_ = hosti(FT);
-    f_pos_host_ = hosti(1);
+    f_pos_host_ = hosti(2);
     f_am_host_ = hosti(FT);
     fused_ = true;
 }
@@ -9685,6 +9742,7 @@ void Engine::fforward(int T, int pos0, bool copy_logits) {
     // tokens, position; the n-gram rows (host, from the mapped table)
     for (int t = 0; t < T; ++t) f_tok_host_[t] = toks_[(size_t) pos0 + t];
     f_pos_host_[0] = pos0;
+    f_pos_host_[1] = rope_delta_;
     const int topb = h.idx_top_k / h.idx_pool;
     static const bool dense = getenv("Q4_DENSE") != nullptr;
     const bool sel = (pos0 + T) / h.idx_pool > topb && !dense;
@@ -10142,7 +10200,7 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
         std::fwrite(v.data(), sizeof(float), n, df);
     };
     q_.memcpy(f_tok_, f_tok_host_, (size_t) T * sizeof(int32_t));
-    q_.memcpy(f_pos_, f_pos_host_, sizeof(int32_t));
+    q_.memcpy(f_pos_, f_pos_host_, 2 * sizeof(int32_t));
     MK("upload");
     // embedding -> the 4 streams
     {
@@ -10576,6 +10634,7 @@ bool Engine::mtp_fused_run(int R, int pos0, const int32_t * toks, const float * 
     if (!chain) {
         for (int t = 0; t < R; ++t) f_tok_host_[t] = toks[t];
         f_pos_host_[0] = pos0;
+        f_pos_host_[1] = rope_delta_;
         if (hin != m_hin_) kcopy(q_, m_hin_, hin, (size_t) R * HD * sizeof(float));
     }
 
@@ -10583,7 +10642,7 @@ bool Engine::mtp_fused_run(int R, int pos0, const int32_t * toks, const float * 
     auto run_body = [&](bool use_posp) {
         if (!chain) {
             q_.memcpy(f_tok_, f_tok_host_, (size_t) R * sizeof(int32_t));
-            q_.memcpy(f_pos_, f_pos_host_, sizeof(int32_t));
+            q_.memcpy(f_pos_, f_pos_host_, 2 * sizeof(int32_t));
         }
         {
             const bool eh_fmv = R == 1 && is_fmv_ktype(L.eh_proj.ktype) &&

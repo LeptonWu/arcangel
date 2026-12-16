@@ -352,6 +352,25 @@ int ink_prefill_image(void * hp, const int32_t * toks, int n, int start, int wid
     });
 }
 
+int ink_prefill_images(void * hp, const int32_t * toks, int n, int pos0,
+                       const int32_t * starts, const int32_t * widths, const int32_t * heights, int n_images,
+                       const float * rows, float * logits) {
+    return guarded([&] {
+        auto * h = (Handle *) hp;
+        if (!h->q4 || !toks || n <= 0 || n_images < 0) throw std::runtime_error("image prefill requires Qwen4");
+        std::vector<ink::qwen4::ImageSpan> spans;
+        if (n_images > 0) {
+            if (!starts || !widths || !heights) throw std::runtime_error("missing image span arrays");
+            spans.reserve((size_t) n_images);
+            for (int i = 0; i < n_images; ++i)
+                spans.push_back(ink::qwen4::ImageSpan{starts[i], widths[i], heights[i], 0, 0});
+        }
+        const auto & l = h->q4->prefill_images(std::vector<int32_t>(toks, toks + n), pos0, spans, rows);
+        if (logits) std::memcpy(logits, l.data(), (size_t) h->q4->hp().n_vocab * sizeof(float));
+        return 0;
+    });
+}
+
 int ink_prefill(void * hp, const int32_t * toks, int n, int pos0, float * logits) {
     return guarded([&] {
         auto * h = (Handle *) hp;
