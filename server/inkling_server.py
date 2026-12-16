@@ -112,6 +112,10 @@ class Engine:
         if hasattr(L, "ink_prefill_image"):
             L.ink_prefill_image.argtypes = [ctypes.c_void_p, i32p, ctypes.c_int, ctypes.c_int,
                                             ctypes.c_int, ctypes.c_int, f32p, f32p]
+        self.has_multi_image = hasattr(L, "ink_prefill_images")
+        if self.has_multi_image:
+            L.ink_prefill_images.argtypes = [ctypes.c_void_p, i32p, ctypes.c_int, ctypes.c_int,
+                                             i32p, i32p, i32p, ctypes.c_int, f32p, f32p]
         L.ink_step.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.c_int, f32p]
         L.ink_step_argmax.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.c_int]
         L.ink_step_argmax.restype = ctypes.c_int
@@ -210,6 +214,7 @@ class Engine:
                 self.has_dflash2 = True
                 self._d2tok = (ctypes.c_int32 * 7)()
         self.tokens = []  # what the engine has processed, in order
+        self.image_spans = []  # [(start, width, height, sha256), ...] in self.tokens
         # host RAM per stashed prompt token: 8 full-attention slots x K and V x 8 heads x 128 dims (+1 slot if dspark),
         # plus the f16 scale per 32 values (the sliding-window slots add a fixed ~10-20 MB per stash)
         n_full_stash = 8 + (1 if self.has_dspark else 0)
@@ -354,64 +359,107 @@ class Engine:
             i += 1
         return i
 
+    @staticmethod
+    def lcp_mm(toks_a, spans_a, toks_b, spans_b):
+        """Longest common prefix matching both token IDs and multimodal image spans."""
+        n = Engine.lcp(toks_a, toks_b)
+        sa = spans_a or ()
+        sb = spans_b or ()
+        i = 0
+        while i < len(sa) and i < len(sb):
+            a_s, a_w, a_h, a_sha = sa[i]
+            b_s, b_w, b_h, b_sha = sb[i]
+            if a_s >= n and b_s >= n:
+                break
+            if (a_s, a_w, a_h, a_sha) != (b_s, b_w, b_h, b_sha):
+                return min(n, a_s, b_s)
+            if a_s + a_w * a_h > n:
+                return min(n, a_s)
+            i += 1
+        if i < len(sa) and sa[i][0] < n:
+            return min(n, sa[i][0])
+        if i < len(sb) and sb[i][0] < n:
+            return min(n, sb[i][0])
+        return n
+
     def _stash_active(self):
         if self.stash is None:
             self.stash, self.next_id = [], 10
         if self.prompt_len < self.STASH_MIN:
             return
         ptoks = self.tokens[:self.prompt_len]
-        if any(p == ptoks for _, p in self.stash):
+        pspans = [sp for sp in getattr(self, "image_spans", ()) if sp[0] + sp[1] * sp[2] <= self.prompt_len]
+        if any(item[1] == ptoks and (item[2] if len(item) > 2 else []) == pspans for item in self.stash):
             return
         sid = self.next_id
         self.next_id += 1
         self.check(self.lib.ink_stash(self.h, self.SNAP_PROMPT, sid))
-        self.stash.append((sid, ptoks))
+        self.stash.append((sid, ptoks, pspans))
         self._trim_stash()
 
     def _trim_stash(self, keep=0):
         """Keep at most STASH_MAX stashes and within the host RAM budget (oldest go first); never drops the
         newest `keep` entries."""
         while len(self.stash) > keep and (len(self.stash) > self.STASH_MAX or
-                              sum(len(p) for _, p in self.stash) * self.stash_bpt > self.stash_budget):
-            old, _ = self.stash.pop(0)
+                              sum(len(item[1]) for item in self.stash) * self.stash_bpt > self.stash_budget):
+            old = self.stash.pop(0)[0]
             self.lib.ink_drop(self.h, old)
 
     def load_image_prompt(self, toks, start, width, height, rows):
-        # Identical pad IDs may represent entirely different images. Never
-        # restore or save a text prefix for an image conversation.
+        # Legacy single-image path when libinkling.so lacks ink_prefill_images.
         self._stash_active()
         self.clear_image_prompt()
         arr = (ctypes.c_int32 * len(toks))(*toks)
         data = rows.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
         self.check(self.lib.ink_prefill_image(self.h, arr, len(toks), start, width, height, data, self.lp))
         self.tokens = list(toks)
+        self.image_spans = []
         return len(toks)
+
+    def prefill_images(self, toks, pos0, images):
+        """Prefill `toks` starting at `pos0` containing image spans `[(start, w, h, sha, rows), ...]`."""
+        arr = (ctypes.c_int32 * len(toks))(*toks)
+        n_img = len(images)
+        starts = (ctypes.c_int32 * n_img)(*(s for s, _, _, _, _ in images))
+        widths = (ctypes.c_int32 * n_img)(*(w for _, w, _, _, _ in images))
+        heights = (ctypes.c_int32 * n_img)(*(h for _, _, h, _, _ in images))
+        stacked = (np.ascontiguousarray(images[0][4], dtype=np.float32) if n_img == 1
+                   else np.ascontiguousarray(np.concatenate([rows for _, _, _, _, rows in images], axis=0), dtype=np.float32))
+        data = stacked.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+        self.check(self.lib.ink_prefill_images(self.h, arr, len(toks), pos0, starts, widths, heights, n_img, data, self.lp))
 
     def clear_image_prompt(self):
         self.check(self.lib.ink_restore(self.h, self.SNAP_ZERO))
         self.lib.ink_drop(self.h, self.SNAP_PROMPT)
-        self.tokens, self.prompt_len = [], 0
+        self.tokens, self.image_spans, self.prompt_len = [], [], 0
 
-    def load_prompt(self, toks):
-        """Bring the engine to the state after `toks`, reusing what it holds. Returns tokens processed."""
+    def load_prompt(self, toks, images=None):
+        """Bring the engine to the state after `toks` (and optional `images`), reusing KV when safe."""
         if len(toks) >= self.n_ctx:
             raise ValueError(f"prompt of {len(toks)} tokens does not fit the {self.n_ctx}-token context")
-        lcp = self.lcp(self.tokens, toks)
+        want_spans = [(s, w, h, sha) for s, w, h, sha, _ in (images or ())]
+        have_spans = getattr(self, "image_spans", [])
+        lcp = self.lcp_mm(self.tokens, have_spans, toks, want_spans)
         best, best_l = None, 0
-        for i, (sid, ptoks) in enumerate(self.stash or []):
-            l = self.lcp(ptoks, toks)
+        for i, item in enumerate(self.stash or []):
+            ptoks = item[1]
+            pspans = item[2] if len(item) > 2 else ()
+            l = self.lcp_mm(ptoks, pspans, toks, want_spans)
             if l > best_l:
                 best, best_l = i, l
         if best is not None and best_l > lcp and best_l >= self.STASH_MIN:
             # an earlier conversation fits better: stash the live one, bring that one back
-            sid, ptoks = self.stash.pop(best)  # take it out first so stashing cannot evict it
+            picked = self.stash.pop(best)  # take it out first so stashing cannot evict it
+            sid, ptoks = picked[0], picked[1]
+            pspans = list(picked[2]) if len(picked) > 2 else []
             self._stash_active()
-            self.stash.append((sid, ptoks))  # most recently used last
+            self.stash.append((sid, ptoks, pspans))  # most recently used last
             self._trim_stash(keep=1)  # it is restored next
             pos = self.check(self.lib.ink_restore(self.h, sid))
             self.check(self.lib.ink_save(self.h, self.SNAP_PROMPT, pos))
-            self.tokens, self.prompt_len = list(ptoks), pos
-            lcp = self.lcp(self.tokens, toks)
+            self.tokens, self.image_spans, self.prompt_len = list(ptoks), pspans, pos
+            have_spans = self.image_spans
+            lcp = self.lcp_mm(self.tokens, have_spans, toks, want_spans)
             print(f"cache: switched to a stashed conversation ({pos} tokens)", flush=True)
         elif lcp < self.STASH_MIN and self.prompt_len >= self.STASH_MIN:
             self._stash_active()  # about to overwrite a long conversation
@@ -422,13 +470,20 @@ class Engine:
             # diverged (or nothing new): roll back to the prompt snapshot if it lies inside the shared prefix
             # (strictly before the prompt end, so there is at least one token to process), else start over
             pos = self.lib.ink_restore(self.h, self.SNAP_PROMPT)  # -1: no snapshot yet
-            if 0 < pos <= lcp and pos < len(toks):
+            valid_spans = all(sp[0] + sp[1] * sp[2] <= pos for sp in have_spans if sp[0] < pos)
+            if 0 < pos <= lcp and pos < len(toks) and valid_spans:
                 start = pos
             else:
                 self.check(self.lib.ink_restore(self.h, self.SNAP_ZERO))
+                self.image_spans = []
                 start = 0
-        self.prefill(toks[start:], start)
+        suffix_images = [img for img in (images or ()) if img[0] >= start]
+        if suffix_images:
+            self.prefill_images(toks[start:], start, suffix_images)
+        else:
+            self.prefill(toks[start:], start)
         self.tokens = list(toks)
+        self.image_spans = list(want_spans)
         self.prompt_len = len(toks)
         self.check(self.lib.ink_save(self.h, self.SNAP_PROMPT, len(toks)))
         return len(toks) - start
@@ -441,21 +496,26 @@ class Engine:
         return 24 * 1024 * 1024 + int(pos * self.stash_bpt)
 
     def stash_live(self, slot_id=SUSPEND_ID):
-        """Snapshot the active conversation + KV state to host RAM under `slot_id` and return its token list."""
+        """Snapshot the active conversation + KV state to host RAM under `slot_id` and return its token/image state."""
         pos = len(self.tokens)
         self.check(self.lib.ink_save(self.h, self.SUSPEND_TMP, pos))
         self.check(self.lib.ink_stash(self.h, self.SUSPEND_TMP, slot_id))
         self.lib.ink_drop(self.h, self.SUSPEND_TMP)
-        return list(self.tokens)
+        return (list(self.tokens), list(getattr(self, "image_spans", ())))
 
-    def restore_stash(self, slot_id, saved_tokens):
+    def restore_stash(self, slot_id, saved_state):
         """Restore a stashed conversation from `slot_id`, dropping `slot_id` and stale `SNAP_PROMPT`."""
+        if isinstance(saved_state, tuple):
+            saved_tokens, saved_spans = saved_state
+        else:
+            saved_tokens, saved_spans = saved_state, []
         pos = self.check(self.lib.ink_restore(self.h, slot_id))
         if pos != len(saved_tokens):
             raise RuntimeError(f"stash restore position mismatch: {pos} != {len(saved_tokens)}")
         self.lib.ink_drop(self.h, slot_id)
         self.lib.ink_drop(self.h, self.SNAP_PROMPT)
         self.tokens = list(saved_tokens)
+        self.image_spans = list(saved_spans)
         self.prompt_len = 0
 
     def drop_stash(self, slot_id):
@@ -1190,6 +1250,7 @@ class Server:
         lib = Path(args.lib) if args.lib else HERE.parent / "build" / "libinkling.so"
         self.mmproj = getattr(args, "mmproj", None)
         self.vision = None
+        self.vision_cache = None
         if self.mmproj:
             vision_lib = lib.absolute().with_name("libqwen4_vision.so")
             if not self.qwen4:
@@ -1249,6 +1310,7 @@ class Server:
             raise RuntimeError("rebuild libinkling.so with Qwen4 image support")
         if self.mmproj:
             self.vision = qwen4_image.Vision(args.model, self.mmproj, lib=vision_lib)
+            self.vision_cache = qwen4_image.VisionCache()
         self.version = version_string()
         tp = os.environ.get("ARCANGEL_TP", "")
         tp_note = f", tensor parallel over devices {os.environ.get('ARCANGEL_TP_DEVS') or 'auto'} (EXPERIMENTAL)" if tp not in ("", "0", "1") else ""
@@ -1305,22 +1367,39 @@ class Server:
     def render(self, body):
         return self._render_prompt(body)[0]
 
+    def encode_image_with_status(self, raw):
+        cache = getattr(self, "vision_cache", None)
+        if cache is not None:
+            return cache.get_or_encode(raw, self.vision.process)
+        return self.vision.process(raw), False
+
     def generate(self, body, emit, gone=None, preempt=None):
         """Run one chat completion; emit(kind, value) for streaming. Returns the final result dict.
         gone(): True when the client has disconnected (checked every 16 tokens; generation stops).
         preempt(): optional yield callback checked at n_gen=0 and every 8 tokens; returns (state, paused_s)."""
-        raw = qwen4_image.extract_image(body, getattr(self, "mmproj", None))
-        if raw is None:
+        raws = qwen4_image.extract_images(body, getattr(self, "mmproj", None))
+        if not raws:
             return self._generate(body, emit, gone, preempt, None)
-        # No preemption or speculation until multimodal snapshots are supported.
+        has_multi = getattr(self.eng, "has_multi_image", False)
+        if len(raws) > 1 and not has_multi:
+            raise RuntimeError("rebuild libinkling.so with multi-image support")
         started = time.time()
-        vision = self.vision.process(raw)
+        visions = []
+        for raw in raws:
+            (w, h, rows), _cached = self.encode_image_with_status(raw)
+            visions.append((hashlib.sha256(raw).digest(), w, h, rows))
+        if not has_multi:
+            try:
+                return self._generate(body, emit, gone, None, visions[0], started)
+            finally:
+                self.eng.clear_image_prompt()
         try:
-            return self._generate(body, emit, gone, None, vision, started)
-        finally:
+            return self._generate(body, emit, gone, preempt, visions, started)
+        except Exception:
             self.eng.clear_image_prompt()
+            raise
 
-    def _generate(self, body, emit, gone, preempt, vision, started=None):
+    def _generate(self, body, emit, gone, preempt, visions, started=None):
         rendered = self._render_prompt(body)
         if len(rendered) == 4:
             prompt, thinking, effort, effort_def = rendered
@@ -1328,9 +1407,16 @@ class Server:
             prompt, thinking = rendered
             effort, effort_def = None, False
         toks = self.tok.encode(prompt, add_special_tokens=False).ids
-        if vision is not None:
-            width, height, rows = vision
-            toks, start = qwen4_image.expand(toks, self.image_pad, width, height, self.eng.n_ctx)
+        images = None
+        if visions is not None:
+            if isinstance(visions, tuple):
+                _, width, height, rows = visions
+                toks, start = qwen4_image.expand(toks, self.image_pad, width, height, self.eng.n_ctx)
+            else:
+                toks, spans = qwen4_image.expand_images(
+                    toks, self.image_pad, [(w, h) for _, w, h, _ in visions], self.eng.n_ctx
+                )
+                images = [(s, w, h, sha, rows) for (s, w, h), (sha, _, _, rows) in zip(spans, visions)]
         max_new = int(body.get("max_completion_tokens") or body.get("max_tokens") or self.args.max_tokens)
         max_new = max(1, min(max_new, self.eng.n_ctx - len(toks) - 1))
         temp, top_p, top_k, presence_penalty, sampling_log = resolve_sampling(
@@ -1341,8 +1427,12 @@ class Server:
         print(sampling_log, flush=True)
         parser = Qwen4Parser(self.tok, thinking) if self.qwen4 else OutputParser(self.tok, self.ids)
         t0 = started if started is not None else time.time()
-        processed = (self.eng.load_prompt(toks) if vision is None else
-                     self.eng.load_image_prompt(toks, start, width, height, rows))
+        if visions is not None and isinstance(visions, tuple):
+            processed = self.eng.load_image_prompt(toks, start, width, height, rows)
+        elif images:
+            processed = self.eng.load_prompt(toks, images=images)
+        else:
+            processed = self.eng.load_prompt(toks)
         t1 = time.time()
         pos = len(toks)
         stop_id = self.ids[T_STOP]
@@ -1351,8 +1441,10 @@ class Server:
         spec_dspark = bool(getattr(self.args, "spec_dspark", None)) or bool(getattr(self.eng, "has_dspark", False))
         spec_dflash2 = bool(getattr(self.eng, "has_dflash2", False))
         spec_mtp = bool(getattr(self.eng, "has_mtp", False)) and os.environ.get("ARCANGEL_MTP", "1") != "0"
-        if vision is not None:
+        if visions is not None and isinstance(visions, tuple):
             spec_copy = spec_dspark = spec_dflash2 = spec_mtp = False
+        elif images:
+            spec_dspark = spec_dflash2 = False
         draft_k = int(getattr(self.args, "spec_draft_k", 3))
         mtp_env = os.environ.get("ARCANGEL_MTP_K", "").strip().lower()
         mtp_auto = mtp_env in ("", "auto")
@@ -1885,10 +1977,11 @@ def make_handler(server, public=False):
                     max_tot = int(getattr(server.args, "public_max_total_chars", 65536))
                     max_tok = int(getattr(server.args, "public_max_tokens", 16384))
                     ws_flag = "1" if server.web_search_available(public=public, pub_guard=pub_guard) else "0"
+                    img_flag = "1" if getattr(server, "mmproj", None) else "0"
                     tag = (
                         f'<body data-max-input-chars="{max_in}" '
                         f'data-max-total-chars="{max_tot}" data-max-tokens="{max_tok}" '
-                        f'data-web-search="{ws_flag}">'
+                        f'data-web-search="{ws_flag}" data-image-input="{img_flag}">'
                     ).encode()
                     data = data.replace(b"<body>", tag, 1)
                     self.send_response(200)
@@ -1918,7 +2011,7 @@ def make_handler(server, public=False):
                 return self._json(200, {"status": "ok"} if public else {"status": "ok", "version": server.version})
             if path.rstrip("/") == "/v1/models":
                 info = server.model_info
-                if not public and getattr(server, "mmproj", None):
+                if getattr(server, "mmproj", None):
                     info = dict(info, architecture=dict(info["architecture"], input_modalities=["text", "image"]))
                 return self._json(200, {"object": "list", "data": [info]})
             if path.rstrip("/") == "/stats":
@@ -1939,6 +2032,23 @@ def make_handler(server, public=False):
                           **server.sched.stats())
                 return self._json(200, st)
             self._json(404, {"error": {"message": "not found"}})
+
+        def _check_public_non_image_bytes(self, clen, raw_imgs, max_body):
+            img_b64_bytes = sum((((len(r) + 2) // 3) * 4 + 23) for r in raw_imgs)
+            non_img_bytes = max(0, clen - img_b64_bytes)
+            if non_img_bytes > max_body:
+                self._json(413, {"error": {"message": f"request body too large (limit {max_body} bytes)"}}, close=True)
+                return False
+            ok_bw, retry_bw = pub_guard.allow_body_bytes(non_img_bytes)
+            if not ok_bw:
+                self._json(
+                    429,
+                    {"error": {"message": f"input bandwidth limit exceeded: please wait {retry_bw}s"}},
+                    close=True,
+                    headers={"Retry-After": str(retry_bw)},
+                )
+                return False
+            return True
 
         def do_POST(self):
             path = self.path.split("?", 1)[0].rstrip("/")
@@ -1961,7 +2071,7 @@ def make_handler(server, public=False):
                 return
             if path in ("/tokenize", "/v1/tokenize") and public:
                 return self._json(403, {"error": {"message": "forbidden: /tokenize is disabled on public socket"}}, close=True)
-            if path not in ("/v1/chat/completions", "/tokenize", "/v1/tokenize"):
+            if path not in ("/v1/chat/completions", "/v1/vision/preencode", "/tokenize", "/v1/tokenize"):
                 return self._json(404, {"error": {"message": "not found"}})
             try:
                 clen = int(self.headers.get("Content-Length", 0))
@@ -1969,18 +2079,22 @@ def make_handler(server, public=False):
                 return self._json(400, {"error": {"message": "invalid Content-Length"}}, close=True)
             if clen < 0:
                 return self._json(400, {"error": {"message": "invalid Content-Length"}}, close=True)
+            has_mmproj = bool(getattr(server, "mmproj", None))
+            max_body = int(getattr(server.args, "public_max_body_bytes", 524288)) if public else 0
             if public:
-                max_body = int(getattr(server.args, "public_max_body_bytes", 524288))
-                if clen > max_body:
-                    return self._json(413, {"error": {"message": f"request body too large (limit {max_body} bytes)"}}, close=True)
-                ok_bw, retry_bw = pub_guard.allow_body_bytes(clen)
-                if not ok_bw:
-                    return self._json(
-                        429,
-                        {"error": {"message": f"input bandwidth limit exceeded: please wait {retry_bw}s"}},
-                        close=True,
-                        headers={"Retry-After": str(retry_bw)},
-                    )
+                img_cap = qwen4_image.MAX_IMAGES_PER_REQUEST * 12 * 1024 * 1024 if has_mmproj else 0
+                read_limit = max_body + img_cap
+                if clen > read_limit:
+                    return self._json(413, {"error": {"message": f"request body too large (limit {read_limit} bytes)"}}, close=True)
+                if not has_mmproj:
+                    ok_bw, retry_bw = pub_guard.allow_body_bytes(clen)
+                    if not ok_bw:
+                        return self._json(
+                            429,
+                            {"error": {"message": f"input bandwidth limit exceeded: please wait {retry_bw}s"}},
+                            close=True,
+                            headers={"Retry-After": str(retry_bw)},
+                        )
             try:
                 raw_body = self.rfile.read(clen) if clen > 0 else b"{}"
             except (socket.timeout, TimeoutError):
@@ -1991,6 +2105,34 @@ def make_handler(server, public=False):
                 return self._json(400, {"error": {"message": f"bad JSON: {e}"}})
             if not isinstance(body, dict):
                 return self._json(400, {"error": {"message": "request body must be a JSON object"}})
+            if path == "/v1/vision/preencode":
+                if not has_mmproj:
+                    return self._json(400, {"error": {"message": "image input requires Qwen4 with --mmproj"}})
+                field = body.get("image_url")
+                url = field.get("url") if isinstance(field, dict) else (field if isinstance(field, str) else body.get("url"))
+                try:
+                    raw_img = qwen4_image.decode_image_data_uri(url)
+                except ValueError as e:
+                    return self._json(400, {"error": {"message": str(e)}})
+                if public:
+                    if not self._check_public_non_image_bytes(clen, [raw_img], max_body):
+                        return
+                    ok_in, retry_in, reason = pub_guard.allow_chat_input(1)
+                    if not ok_in:
+                        return self._json(
+                            429,
+                            {"error": {"message": f"rate limit exceeded ({reason}): please wait {retry_in}s before sending another message"}},
+                            close=True,
+                            headers={"Retry-After": str(retry_in)},
+                        )
+                t0 = time.monotonic()
+                try:
+                    (w, h, _rows), cached = server.encode_image_with_status(raw_img)
+                except Exception as e:
+                    return self._json(500, {"error": {"message": str(e)}})
+                dt = time.monotonic() - t0
+                print(f"vision: pre-encode {'hit' if cached else 'done'} {w}x{h} ({w * h} tok) in {dt:.2f}s", flush=True)
+                return self._json(200, {"cached": cached, "grid": [int(w), int(h)], "tokens": int(w * h), "encode_s": round(dt, 3)})
             if path != "/v1/chat/completions":
                 # plain text to token ids with the model's tokenizer (no chat template), for clients that count
                 # tokens themselves: {"prompt": text} or {"content": text} -> {"tokens": [...], "count": n}
@@ -2000,9 +2142,12 @@ def make_handler(server, public=False):
                 ids = server.tok.encode(text, add_special_tokens=False).ids
                 return self._json(200, {"tokens": ids, "count": len(ids)})
             try:
-                qwen4_image.extract_image(body, not public and getattr(server, "mmproj", None))
+                raw_imgs = qwen4_image.extract_images(body, has_mmproj)
             except ValueError as e:
                 return self._json(400, {"error": {"message": str(e)}})
+            if public and has_mmproj:
+                if not self._check_public_non_image_bytes(clen, raw_imgs, max_body):
+                    return
             if public:
                 msgs = body.get("messages")
                 if not isinstance(msgs, list) or not msgs:

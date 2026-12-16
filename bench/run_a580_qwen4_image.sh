@@ -74,14 +74,16 @@ for _ in range(240):
 else:
     raise TimeoutError('waiting for Qwen4 server')
 assert private['data'][0]['architecture']['input_modalities'] == ['text', 'image']
-assert public['data'][0]['architecture']['input_modalities'] == ['text']
+assert public['data'][0]['architecture']['input_modalities'] == ['text', 'image']
 for color, pixel in [('red', b'\xff\0\0'), ('blue', b'\0\0\xff'), ('red', b'\xff\0\0')]:
     data = base64.b64encode(solid_png(288, 192, pixel)).decode()
     parts = [dict(type='image_url', image_url=dict(url='data:image/png;base64,' + data)),
              dict(type='text', text='What color is the image? Reply with a single color word.')]
     body = dict(model='qwen4-35b-a3b', messages=[dict(role='user', content=parts)],
                 temperature=0, reasoning_effort='off', max_tokens=10)
-    request(True, body, 400)
+    if pixel == b'\xff\0\0':
+        pub_answer = request(True, body)['choices'][0]['message']['content']
+        assert pub_answer.lower().strip(' .\n') == color
     answer = request(body=body)['choices'][0]['message']['content']
     print(color, repr(answer))
     assert answer.lower().strip(' .\n') == color

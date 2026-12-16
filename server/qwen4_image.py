@@ -1,17 +1,40 @@
-"""Single local PNG/JPEG for Qwen4, encoded by the optional CPU vision library."""
+"""Local PNG/JPEG support for Qwen4, encoded by the optional CPU vision library."""
 import base64
 import binascii
+from collections import OrderedDict
 import ctypes
+import hashlib
 import os
 from pathlib import Path
 import threading
+import time
 import weakref
 
 import numpy as np
 
+MAX_IMAGES_PER_REQUEST = 16
 
-def extract_image(body, enabled):
-    image = None
+
+def decode_image_data_uri(url):
+    """Validate and decode a PNG/JPEG base64 data URI up to 12 MiB."""
+    if not isinstance(url, str) or len(url) > 12 * 1024 * 1024:
+        raise ValueError("expected a PNG or JPEG image_url data URI up to 12 MiB")
+    header, _, payload = url.partition(",")
+    signatures = {"data:image/png;base64": b"\x89PNG\r\n\x1a\n", "data:image/jpeg;base64": b"\xff\xd8\xff"}
+    if header not in signatures:
+        raise ValueError("use a base64 PNG or JPEG data URI, remote URLs are unsupported")
+    try:
+        image = base64.b64decode(payload, validate=True)
+    except (ValueError, binascii.Error) as e:
+        raise ValueError("invalid base64 image") from e
+    if not image.startswith(signatures[header]):
+        raise ValueError("image signature does not match the data URI")
+    return image
+
+
+def extract_images(body, enabled, max_images=MAX_IMAGES_PER_REQUEST):
+    """Extract and validate up to `max_images` user images from chat request body."""
+    images = []
     for msg in body.get("messages") or []:
         if not isinstance(msg, dict) or not isinstance(msg.get("content"), list):
             continue
@@ -24,24 +47,75 @@ def extract_image(body, enabled):
             if kind not in ("image_url", "image"):
                 continue
             if not enabled:
-                raise ValueError("image input requires the private Qwen4 endpoint with --mmproj")
-            if image is not None or msg.get("role") != "user":
-                raise ValueError("only one user image per request is supported")
+                raise ValueError("image input requires Qwen4 with --mmproj")
+            if msg.get("role") != "user":
+                raise ValueError("only user images are supported")
+            if len(images) >= max_images:
+                raise ValueError(f"at most {max_images} user images per request are supported")
             field = part.get("image_url")
             url = field.get("url") if isinstance(field, dict) else None
-            if not isinstance(url, str) or len(url) > 12 * 1024 * 1024:
-                raise ValueError("expected a PNG or JPEG image_url data URI up to 12 MiB")
-            header, _, payload = url.partition(",")
-            signatures = {"data:image/png;base64": b"\x89PNG\r\n\x1a\n", "data:image/jpeg;base64": b"\xff\xd8\xff"}
-            if header not in signatures:
-                raise ValueError("use a base64 PNG or JPEG data URI, remote URLs are unsupported")
-            try:
-                image = base64.b64decode(payload, validate=True)
-            except (ValueError, binascii.Error) as e:
-                raise ValueError("invalid base64 image") from e
-            if not image.startswith(signatures[header]):
-                raise ValueError("image signature does not match the data URI")
-    return image
+            images.append(decode_image_data_uri(url))
+    return images
+
+
+def extract_image(body, enabled):
+    images = extract_images(body, enabled, max_images=1)
+    return images[0] if images else None
+
+
+class VisionCache:
+    """Thread-safe LRU/TTL cache + in-flight coalescing for encoded vision embeddings."""
+
+    def __init__(self, max_entries=24, ttl_s=1800.0):
+        self.max_entries = max(1, int(max_entries))
+        self.ttl_s = max(1.0, float(ttl_s))
+        self._lock = threading.Lock()
+        self._cache = OrderedDict()  # sha256 -> (expires_at, (width, height, rows))
+        self._inflight = {}  # sha256 -> [Event, result, exc]
+
+    def get_or_encode(self, raw, encode_fn):
+        key = hashlib.sha256(raw).digest()
+        now = time.monotonic()
+        inflight = None
+        owner = False
+        with self._lock:
+            expired = [k for k, (exp, _) in self._cache.items() if exp <= now]
+            for k in expired:
+                del self._cache[k]
+            hit = self._cache.get(key)
+            if hit is not None:
+                self._cache.move_to_end(key)
+                return hit[1], True
+            inflight = self._inflight.get(key)
+            if inflight is None:
+                inflight = [threading.Event(), None, None]
+                self._inflight[key] = inflight
+                owner = True
+
+        if not owner:
+            inflight[0].wait()
+            if inflight[2] is not None:
+                raise inflight[2]
+            return inflight[1], True
+
+        try:
+            result = encode_fn(raw)
+        except Exception as exc:
+            with self._lock:
+                inflight[2] = exc
+                self._inflight.pop(key, None)
+                inflight[0].set()
+            raise
+
+        with self._lock:
+            self._cache[key] = (time.monotonic() + self.ttl_s, result)
+            self._cache.move_to_end(key)
+            while len(self._cache) > self.max_entries:
+                self._cache.popitem(last=False)
+            inflight[1] = result
+            self._inflight.pop(key, None)
+            inflight[0].set()
+        return result, False
 
 
 class Vision:
@@ -101,14 +175,32 @@ class Vision:
         self.close()
 
 
-def expand(toks, pad, width, height, capacity):
-    if pad is None or toks.count(pad) != 1:
-        raise ValueError("expected exactly one image placeholder in the rendered Qwen4 prompt")
-    start = toks.index(pad)
-    count = width * height
-    if len(toks) - 1 + count >= capacity:
+def expand_images(toks, pad, grids, capacity):
+    """Replace each image placeholder token with `w * h` pad copies and return `(toks, spans)`."""
+    if not grids:
+        return list(toks), []
+    if pad is None or toks.count(pad) != len(grids):
+        raise ValueError("expected one image placeholder per image in the rendered Qwen4 prompt")
+    extra = sum(w * h - 1 for w, h in grids)
+    if len(toks) + extra >= capacity:
         raise ValueError("image and text exceed the context window")
-    return toks[:start] + [pad] * count + toks[start + 1:], start
+    out = []
+    spans = []
+    idx = 0
+    for tok in toks:
+        if tok == pad:
+            w, h = grids[idx]
+            idx += 1
+            spans.append((len(out), w, h))
+            out.extend([pad] * (w * h))
+        else:
+            out.append(tok)
+    return out, spans
+
+
+def expand(toks, pad, width, height, capacity):
+    out, spans = expand_images(toks, pad, [(width, height)], capacity)
+    return out, spans[0][0]
 
 
 if __name__ == "__main__":

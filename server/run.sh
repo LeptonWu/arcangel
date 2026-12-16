@@ -59,14 +59,88 @@ for v in ARCANGEL_TP ARCANGEL_TP_DEVS ARCANGEL_TP_P2P; do [ -n "${!v}" ] && expo
 # wait after a 500us poll (safe no-op on i915/WDDM; configurable via ARCANGEL_DISABLE_BUSY_LOOP=1 or
 # --disable-busy-loop).
 disable_busy_loop=${ARCANGEL_DISABLE_BUSY_LOOP:-0}
+vision=${ARCANGEL_VISION:-0}
+has_mmproj_arg=0
 pass_args=()
-for arg in "$@"; do
-  if [ "$arg" = "--disable-busy-loop" ]; then
-    disable_busy_loop=1
-  else
-    pass_args+=("$arg")
-  fi
+while [ $# -gt 0 ]; do
+  arg=$1
+  case $arg in
+    --disable-busy-loop)
+      disable_busy_loop=1
+      shift
+      ;;
+    --vision)
+      vision=1
+      shift
+      ;;
+    --model)
+      pass_args+=("$1")
+      if [ $# -ge 2 ]; then
+        model=$2
+        pass_args+=("$2")
+        shift 2
+      else
+        shift
+      fi
+      ;;
+    --model=*)
+      model=${arg#--model=}
+      pass_args+=("$arg")
+      shift
+      ;;
+    --mmproj)
+      has_mmproj_arg=1
+      pass_args+=("$1")
+      if [ $# -ge 2 ]; then
+        pass_args+=("$2")
+        shift 2
+      else
+        shift
+      fi
+      ;;
+    --mmproj=*)
+      has_mmproj_arg=1
+      pass_args+=("$arg")
+      shift
+      ;;
+    *)
+      pass_args+=("$arg")
+      shift
+      ;;
+  esac
 done
+case $vision in
+  1|true|yes|on)
+    if [ "$has_mmproj_arg" -eq 0 ] && [ -z "${ARCANGEL_MMPROJ:-}" ]; then
+      vision_lib="$here/../build/libqwen4_vision.so"
+      if [ ! -f "$vision_lib" ]; then
+        echo "run.sh: missing $vision_lib (build the inkling-vision target)" >&2
+        exit 1
+      fi
+      model_dir=$(dirname "$model")
+      mmproj=""
+      if [ -f "$model_dir/mmproj-F16.gguf" ]; then
+        mmproj="$model_dir/mmproj-F16.gguf"
+      elif [ -f "$model_dir/mmproj-BF16.gguf" ]; then
+        mmproj="$model_dir/mmproj-BF16.gguf"
+      else
+        shopt -s nullglob
+        mmproj_candidates=("$model_dir"/mmproj*.gguf)
+        shopt -u nullglob
+        if [ ${#mmproj_candidates[@]} -eq 1 ]; then
+          mmproj="${mmproj_candidates[0]}"
+        elif [ ${#mmproj_candidates[@]} -gt 1 ]; then
+          echo "run.sh: multiple mmproj*.gguf files in $model_dir; pass --mmproj explicitly" >&2
+          exit 1
+        else
+          echo "run.sh: no mmproj*.gguf found in $model_dir" >&2
+          exit 1
+        fi
+      fi
+      args+=(--mmproj "$mmproj")
+    fi
+    ;;
+esac
 case $disable_busy_loop in
   1|true|yes|on)
     export NEOReadDebugKeys="${NEOReadDebugKeys:-1}"
