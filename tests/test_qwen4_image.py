@@ -647,3 +647,29 @@ class ImageTests(unittest.TestCase):
         self.assertEqual(p3, len(t3) - len(t2))
         self.assertEqual(len(prefill_img_calls), img_a_calls_before + 1)
         self.assertEqual(prefill_img_calls[-1], (len(t2), len(t3) - len(t2), [(18, 2, 2)]))
+
+    def test_chat_html_image_wiring(self):
+        html = (Path(__file__).resolve().parents[1] / "server" / "chat.html").read_text("utf-8")
+        for marker in (
+            "dataset.imageInput",
+            'id="btn-image"',
+            'id="cfg-image-file"',
+            'id="img-preview"',
+            'id="img-preview-status"',
+            'id="img-lightbox"',
+            '"image_url"',
+            "/v1/vision/preencode",
+            "startImagePreencode",
+            "estimateImageEncodeSec",
+            "img-chip-bar",
+            "pendingImages",
+            "MAX_CHAT_IMAGES",
+            "const MAX_CHAT_IMAGES = 16;",
+            "Processing...",
+            "Processing image...",
+            "stripVolatileForStorage",
+            "sanitizeImageMeta",
+            'addEventListener("paste"',
+            'addEventListener("drop"',
+        ):
+            self.assertIn(marker, html)
