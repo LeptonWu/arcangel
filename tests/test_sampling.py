@@ -414,5 +414,19 @@ class TestServerSamplingRouting(unittest.TestCase):
         self.assertEqual(eng.penalty_events, [])
 
 
+class TestChatHtmlPresets(unittest.TestCase):
+    def test_chat_html_sampling_presets(self):
+        html = (REPO / "server" / "chat.html").read_text(encoding="utf-8")
+        self.assertIn('<option value="high" selected>Think: High</option>', html)
+        self.assertIn('<option value="low">Think: Low</option>', html)
+        self.assertIn("const DEFAULT_RANDOMNESS_THINK = 0.50;", html)
+        self.assertIn("const DEFAULT_RANDOMNESS_NOTHINK = 0.35;", html)
+        self.assertIn("body.top_p = thinking ? 0.95 : 0.80;", html)
+        self.assertIn("body.top_k = 20;", html)
+        self.assertIn("body.presence_penalty = thinking ? 0.0 : 1.5;", html)
+        self.assertIn("if (nowThinking !== prevThinking) {\n          cfgEls.randomness.value = String(defaultRandomnessFor());", html)
+        self.assertNotIn("prevDef", html)
+
+
 if __name__ == "__main__":
     unittest.main()

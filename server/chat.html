@@ -521,18 +521,18 @@
     <textarea id="prompt" rows="1" maxlength="8192" placeholder="Ask anything... (Enter to send, Shift+Enter for newline)"></textarea>
     <select id="cfg-reasoning" class="thinking-select" title="Thinking effort">
       <option value="off">Think: Off</option>
-      <option value="low" selected>Think: Low</option>
-      <option value="high">Think: High</option>
+      <option value="low">Think: Low</option>
+      <option value="high" selected>Think: High</option>
     </select>
     <div class="rand-wrap" id="rand-wrap">
-      <button type="button" id="btn-rand" class="composer-btn" title="Adjust response randomness">Rand 0.35</button>
+      <button type="button" id="btn-rand" class="composer-btn" title="Adjust response randomness">Rand 0.50</button>
       <div id="rand-pop">
         <div class="rand-hdr">
           <span>Randomness</span>
-          <strong id="rand-val">0.35</strong>
+          <strong id="rand-val">0.50</strong>
         </div>
-        <input id="cfg-randomness" type="range" min="0" max="1" step="0.05" value="0.35">
-        <div class="rand-scale"><span>0 (exact)</span><span>0.35</span><span>1 (creative)</span></div>
+        <input id="cfg-randomness" type="range" min="0" max="1" step="0.05" value="0.50">
+        <div class="rand-scale"><span>0 (exact)</span><span id="rand-def-tick">0.50</span><span>1 (creative)</span></div>
         <div class="rand-foot">
           <button type="button" id="btn-rand-reset">Reset default</button>
         </div>
@@ -573,6 +573,7 @@
   const btnRand = $("btn-rand");
   const randPopEl = $("rand-pop");
   const randValEl = $("rand-val");
+  const randDefTickEl = $("rand-def-tick");
   const btnRandReset = $("btn-rand-reset");
   const statusEl = $("status-text");
   const charCountEl = $("char-count");
@@ -608,7 +609,8 @@
   const SIDEBAR_KEY = "arcangel_chat_sidebar_v1";
   const MAX_SESSIONS = 60;
   const EMPTY_CHAT_HTML = '<div class="empty" id="empty-state"><h2>ArcAngel Local Chat</h2><div>OpenAI-compatible SSE streaming with live thinking, token speed, and context tracking.</div></div>';
-  const DEFAULT_RANDOMNESS = 0.35;
+  const DEFAULT_RANDOMNESS_THINK = 0.50;
+  const DEFAULT_RANDOMNESS_NOTHINK = 0.35;
   let messages = [];
 
   function applyTheme(theme) {
@@ -718,17 +720,27 @@
     randomness: $("cfg-randomness"),
     system: $("cfg-system"),
   };
+  const isThinkingMode = (r = cfgEls.reasoning.value) => r !== "off";
+  const defaultRandomnessFor = (r = cfgEls.reasoning.value) => (isThinkingMode(r) ? DEFAULT_RANDOMNESS_THINK : DEFAULT_RANDOMNESS_NOTHINK);
 
   function loadCfg() {
     try {
       const saved = JSON.parse(localStorage.getItem(CFG_KEY) || "{}");
       if (saved.reasoning === "off" || saved.reasoning === "low" || saved.reasoning === "high") {
-        cfgEls.reasoning.value = saved.reasoning;
+        const legacyLow = saved.reasoningCustom === undefined && saved.reasoning === "low";
+        cfgEls.reasoning.value = legacyLow ? "high" : saved.reasoning;
       }
+      const defRand = defaultRandomnessFor(cfgEls.reasoning.value);
       if (saved.randomness !== undefined && Number.isFinite(Number(saved.randomness))) {
-        cfgEls.randomness.value = String(Math.min(1, Math.max(0, Number(saved.randomness))));
+        const legacyUntouched =
+          saved.randomnessCustom === undefined &&
+          isThinkingMode(cfgEls.reasoning.value) &&
+          Math.abs(Number(saved.randomness) - 0.35) < 1e-6;
+        cfgEls.randomness.value = String(legacyUntouched ? defRand : Math.min(1, Math.max(0, Number(saved.randomness))));
       } else if (saved.temp !== undefined && Number.isFinite(Number(saved.temp))) {
         cfgEls.randomness.value = String(Number(Math.min(1, Math.max(0, Number(saved.temp) / 2)).toFixed(2)));
+      } else {
+        cfgEls.randomness.value = String(defRand);
       }
       if (saved.system !== undefined) cfgEls.system.value = saved.system;
       if (typeof saved.webSearch === "boolean") webSearchEnabled = saved.webSearch;
@@ -739,10 +751,27 @@
     const data = {};
     for (const [k, el] of Object.entries(cfgEls)) data[k] = el.value;
     data.webSearch = Boolean(webSearchEnabled);
+    data.reasoningCustom = cfgEls.reasoning.value !== "high";
+    data.randomnessCustom = Math.abs(Number(cfgEls.randomness.value) - defaultRandomnessFor()) > 1e-6;
     try { localStorage.setItem(CFG_KEY, JSON.stringify(data)); } catch {}
   }
-  for (const el of Object.values(cfgEls)) el.addEventListener("change", saveCfg);
   loadCfg();
+  let prevThinking = isThinkingMode();
+  for (const [k, el] of Object.entries(cfgEls)) {
+    if (k === "reasoning") {
+      el.addEventListener("change", () => {
+        const nowThinking = isThinkingMode();
+        if (nowThinking !== prevThinking) {
+          cfgEls.randomness.value = String(defaultRandomnessFor());
+          prevThinking = nowThinking;
+          updateRandUI();
+        }
+        saveCfg();
+      });
+    } else {
+      el.addEventListener("change", saveCfg);
+    }
+  }
 
   function updateSysUI() {
     const val = cfgEls.system.value.trim();
@@ -756,12 +785,14 @@
   }
 
   function updateRandUI() {
+    const defVal = defaultRandomnessFor();
     const raw = Number(cfgEls.randomness.value);
-    const val = Number.isFinite(raw) ? Math.min(1, Math.max(0, raw)) : DEFAULT_RANDOMNESS;
+    const val = Number.isFinite(raw) ? Math.min(1, Math.max(0, raw)) : defVal;
     const label = val.toFixed(2);
     randValEl.textContent = label;
     btnRand.textContent = `Rand ${label}`;
-    btnRand.classList.toggle("active", Math.abs(val - DEFAULT_RANDOMNESS) > 1e-6);
+    if (randDefTickEl) randDefTickEl.textContent = defVal.toFixed(2);
+    btnRand.classList.toggle("active", Math.abs(val - defVal) > 1e-6);
   }
 
   function updateSearchUI() {
@@ -2297,8 +2328,10 @@
     if (sys) reqMsgs.push({ role: "system", content: sys });
     for (const m of messages) reqMsgs.push({ role: m.role, content: formatMessageForApi(m) });
 
+    const thinking = isThinkingMode();
+    const defRand = defaultRandomnessFor();
     const randRaw = Number(cfgEls.randomness.value);
-    const randomness = Number.isFinite(randRaw) ? Math.min(1, Math.max(0, randRaw)) : 0.35;
+    const randomness = Number.isFinite(randRaw) ? Math.min(1, Math.max(0, randRaw)) : defRand;
     const temp = Number((randomness * 2).toFixed(4));
     const body = {
       model: modelName,
@@ -2309,8 +2342,9 @@
       reasoning_effort: cfgEls.reasoning.value,
     };
     if (temp > 0) {
-      body.top_p = 0.95;
+      body.top_p = thinking ? 0.95 : 0.80;
       body.top_k = 20;
+      body.presence_penalty = thinking ? 0.0 : 1.5;
     }
     if (MAX_TOKENS_CAP > 0) {
       body.max_tokens = MAX_TOKENS_CAP;
@@ -2666,7 +2700,7 @@
     saveCfg();
   });
   btnRandReset.addEventListener("click", () => {
-    cfgEls.randomness.value = String(DEFAULT_RANDOMNESS);
+    cfgEls.randomness.value = String(defaultRandomnessFor());
     updateRandUI();
     saveCfg();
   });
