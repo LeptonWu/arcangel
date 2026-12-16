@@ -131,8 +131,27 @@ class Engine:
         if hasattr(L, "ink_step_sample_ex"):
             L.ink_step_sample_ex.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.c_int, ctypes.c_float, ctypes.c_float, ctypes.c_int, ctypes.c_uint64]
             L.ink_verify_sample_ex.argtypes = [ctypes.c_void_p, i32p, ctypes.c_int, ctypes.c_int, ctypes.c_float, ctypes.c_float, ctypes.c_int, ctypes.c_uint64, i32p]
+        if hasattr(L, "ink_penalty_reset"):
+            L.ink_penalty_reset.argtypes = [ctypes.c_void_p]
+        if hasattr(L, "ink_penalty_add"):
+            L.ink_penalty_add.argtypes = [ctypes.c_void_p, i32p, ctypes.c_int]
+        if hasattr(L, "ink_step_sample_pen"):
+            L.ink_step_sample_pen.argtypes = [
+                ctypes.c_void_p, ctypes.c_int32, ctypes.c_int, ctypes.c_float,
+                ctypes.c_float, ctypes.c_int, ctypes.c_float, ctypes.c_uint64,
+            ]
+            L.ink_verify_sample_pen.argtypes = [
+                ctypes.c_void_p, i32p, ctypes.c_int, ctypes.c_int, ctypes.c_float,
+                ctypes.c_float, ctypes.c_int, ctypes.c_float, ctypes.c_uint64, i32p,
+            ]
         self.gpu_sample = hasattr(L, "ink_step_sample") and os.environ.get("ARCANGEL_GPU_SAMPLE", "1") != "0"
         self.gpu_sample_ex = hasattr(L, "ink_step_sample_ex") and os.environ.get("ARCANGEL_GPU_SAMPLE", "1") != "0"
+        self.gpu_sample_pen = (
+            self.gpu_sample_ex
+            and hasattr(L, "ink_step_sample_pen")
+            and hasattr(L, "ink_penalty_reset")
+            and hasattr(L, "ink_penalty_add")
+        )
         if hasattr(L, "ink_dflash2_open"):
             L.ink_dflash2_open.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
             L.ink_dflash2_inject.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
@@ -266,6 +285,27 @@ class Engine:
         arr = (ctypes.c_int32 * len(toks))(*toks)
         nxt = ctypes.c_int32(0)
         a = self.check(self.lib.ink_verify_sample_ex(self.h, arr, len(toks), pos0, temp, top_p, top_k, seed, ctypes.byref(nxt)))
+        return a, int(nxt.value)
+
+    def penalty_reset(self):
+        self.check(self.lib.ink_penalty_reset(self.h))
+
+    def penalty_add(self, toks):
+        if not toks:
+            return
+        arr = (ctypes.c_int32 * len(toks))(*toks)
+        self.check(self.lib.ink_penalty_add(self.h, arr, len(toks)))
+
+    def step_sample_pen(self, tok, pos, temp, top_p, top_k, presence_penalty, seed):
+        return self.check(self.lib.ink_step_sample_pen(self.h, tok, pos, temp, top_p, top_k, presence_penalty, seed))
+
+    def verify_sample_pen(self, toks, pos0, temp, top_p, top_k, presence_penalty, seed):
+        """Check toks[1:] as drafts with top-p/top-k and presence_penalty GPU sampling: (accepted count, next token)."""
+        arr = (ctypes.c_int32 * len(toks))(*toks)
+        nxt = ctypes.c_int32(0)
+        a = self.check(self.lib.ink_verify_sample_pen(
+            self.h, arr, len(toks), pos0, temp, top_p, top_k, presence_penalty, seed, ctypes.byref(nxt),
+        ))
         return a, int(nxt.value)
 
     def dflash2_draft(self, last_tok, pos, max_k):
@@ -596,7 +636,23 @@ def normalise_messages(messages):
 # --------------------------------------------------------------------------------------------------
 # sampling and output parsing
 
-def filtered_probs(logits, temperature, top_p, top_k):
+def _apply_presence_penalty(logits, presence_penalty, seen=None, extra=()):
+    if not presence_penalty:
+        return logits
+    ids = {int(tid) for tid in (seen or ())}
+    if extra:
+        ids.update(int(tid) for tid in extra)
+    n_vocab = logits.size
+    ids = [tid for tid in ids if 0 <= tid < n_vocab]
+    if not ids:
+        return logits
+    out = logits.copy()
+    out[ids] -= float(presence_penalty)
+    return out
+
+
+def filtered_probs(logits, temperature, top_p, top_k, presence_penalty=0.0, seen=None, extra=()):
+    logits = _apply_presence_penalty(logits, presence_penalty, seen=seen, extra=extra)
     k = top_k if top_k and top_k > 0 else 4096
     k = min(k, logits.size)
     idx = np.argpartition(logits, -k)[-k:]
@@ -611,10 +667,11 @@ def filtered_probs(logits, temperature, top_p, top_k):
     return idx, p
 
 
-def sample(logits, temperature, top_p, top_k, rng):
+def sample(logits, temperature, top_p, top_k, rng, presence_penalty=0.0, seen=None, extra=()):
     if temperature <= 0:
+        logits = _apply_presence_penalty(logits, presence_penalty, seen=seen, extra=extra)
         return int(np.argmax(logits))
-    idx, p = filtered_probs(logits, temperature, top_p, top_k)
+    idx, p = filtered_probs(logits, temperature, top_p, top_k, presence_penalty=presence_penalty, seen=seen, extra=extra)
     return int(rng.choice(idx, p=p))
 
 
@@ -625,12 +682,18 @@ def verify_accept_greedy(draft, pred):
     return len(draft), int(pred[len(draft)])
 
 
-def verify_accept_probabilistic(draft, vlogits, temperature, top_p, top_k, rng):
+def verify_accept_probabilistic(draft, vlogits, temperature, top_p, top_k, rng,
+                                presence_penalty=0.0, seen=None, first_tok=None):
+    prefix = [] if first_tok is None else [first_tok]
     for a, d in enumerate(draft):
-        idx, p = filtered_probs(vlogits[a], temperature, top_p, top_k)
+        idx, p = filtered_probs(
+            vlogits[a], temperature, top_p, top_k,
+            presence_penalty=presence_penalty, seen=seen, extra=prefix,
+        )
         matches = np.nonzero(idx == d)[0]
         pd = float(p[matches[0]]) if matches.size else 0.0
         if pd >= 1.0 or (pd > 0.0 and rng.random() < pd):
+            prefix.append(d)
             continue
         if matches.size:
             p = p.copy()
@@ -638,19 +701,28 @@ def verify_accept_probabilistic(draft, vlogits, temperature, top_p, top_k, rng):
             s = float(p.sum())
             p = p / s if s > 0.0 else np.ones_like(p) / p.size
         return a, int(rng.choice(idx, p=p))
-    return len(draft), sample(vlogits[len(draft)], temperature, top_p, top_k, rng)
+    return len(draft), sample(
+        vlogits[len(draft)], temperature, top_p, top_k, rng,
+        presence_penalty=presence_penalty, seen=seen, extra=prefix,
+    )
 
 
-def verify_accept_spec_probabilistic(draft, draft_q, vlogits, temperature, top_p, top_k, rng):
+def verify_accept_spec_probabilistic(draft, draft_q, vlogits, temperature, top_p, top_k, rng,
+                                     presence_penalty=0.0, seen=None, first_tok=None):
     """Lossless speculative rejection sampling given draft distribution q per slot (idx, probs)."""
+    prefix = [] if first_tok is None else [first_tok]
     for a, d in enumerate(draft):
-        idx_p, p = filtered_probs(vlogits[a], temperature, top_p, top_k)
+        idx_p, p = filtered_probs(
+            vlogits[a], temperature, top_p, top_k,
+            presence_penalty=presence_penalty, seen=seen, extra=prefix,
+        )
         idx_q, q = draft_q[a]
         mp = np.nonzero(idx_p == d)[0]
         p_d = float(p[mp[0]]) if mp.size else 0.0
         mq = np.nonzero(idx_q == d)[0]
         q_d = float(q[mq[0]]) if mq.size else 0.0
         if q_d > 0.0 and rng.random() < min(1.0, p_d / q_d):
+            prefix.append(d)
             continue
         q_map = dict(zip(idx_q.tolist(), q.tolist()))
         q_on_p = np.array([q_map.get(int(tid), 0.0) for tid in idx_p], dtype=np.float64)
@@ -659,7 +731,10 @@ def verify_accept_spec_probabilistic(draft, draft_q, vlogits, temperature, top_p
         if s > 0.0:
             return a, int(rng.choice(idx_p, p=res / s))
         return a, int(rng.choice(idx_p, p=p))
-    return len(draft), sample(vlogits[len(draft)], temperature, top_p, top_k, rng)
+    return len(draft), sample(
+        vlogits[len(draft)], temperature, top_p, top_k, rng,
+        presence_penalty=presence_penalty, seen=seen, extra=prefix,
+    )
 
 
 class PromptLookupDrafter:
@@ -1200,6 +1275,7 @@ class Server:
         temp = float(body.get("temperature", self.args.temperature))
         top_p = float(body.get("top_p", 1.0))
         top_k = int(body.get("top_k", 0) or 0)
+        presence_penalty = float(body.get("presence_penalty") or 0.0)
         rng = np.random.default_rng(body["seed"]) if body.get("seed") is not None else np.random.default_rng()
         parser = Qwen4Parser(self.tok, thinking) if self.qwen4 else OutputParser(self.tok, self.ids)
         t0 = started if started is not None else time.time()
@@ -1236,9 +1312,35 @@ class Server:
         n_gen, finish = 0, "length"
         gen = []
         next_tok = sample(self.eng.logits, temp, top_p, top_k, rng)
-        # sampling on the GPU (temperature only, or exact top_k/top_p on Qwen4): only token ids cross to the host
-        gpu = temp > 0 and not (0 < top_p < 1) and top_k <= 0 and getattr(self.eng, "gpu_sample", False) and not spec_dspark
-        gpu_ex = self.qwen4 and temp > 0 and getattr(self.eng, "gpu_sample_ex", False) and not spec_dspark and top_k <= 512 and (0 < top_p < 1 or top_k > 0)
+        # sampling on the GPU (temperature only, exact top_k/top_p, or presence_penalty on Qwen4): only token ids cross to the host
+        gpu_pen = (
+            self.qwen4
+            and temp > 0
+            and presence_penalty != 0.0
+            and getattr(self.eng, "gpu_sample_pen", False)
+            and not spec_dspark
+            and top_k <= 512
+        )
+        gpu = (
+            temp > 0
+            and presence_penalty == 0.0
+            and not (0 < top_p < 1)
+            and top_k <= 0
+            and getattr(self.eng, "gpu_sample", False)
+            and not spec_dspark
+        )
+        gpu_ex = (
+            self.qwen4
+            and temp > 0
+            and presence_penalty == 0.0
+            and getattr(self.eng, "gpu_sample_ex", False)
+            and not spec_dspark
+            and top_k <= 512
+            and (0 < top_p < 1 or top_k > 0)
+        )
+        seen_set = set()
+        if gpu_pen:
+            self.eng.penalty_reset()
         _prof = {"copy": 0.0, "mtp": 0.0, "verify": 0.0, "step": 0.0, "commit": 0.0}
         loop_guard = not bool(getattr(self.args, "no_loop_guard", False))
         phase_start = 0
@@ -1255,6 +1357,10 @@ class Server:
                 if p_state == "cancelled":
                     finish = "cancelled"
                     break
+                if p_state == "resumed" and gpu_pen:
+                    self.eng.penalty_reset()
+                    if seen_set:
+                        self.eng.penalty_add(sorted(seen_set))
             t = next_tok
             n_gen += 1
             gen.append(t)
@@ -1317,26 +1423,46 @@ class Server:
                             draft_q.append((idx_q, q_p))
             if not draft:
                 _p_step = time.perf_counter()
-                if temp <= 0:
+                if temp <= 0 and presence_penalty == 0.0:
                     next_tok = self.eng.step_argmax(t, pos)
+                elif gpu_pen:
+                    next_tok = self.eng.step_sample_pen(t, pos, temp, top_p, top_k, presence_penalty, int(rng.integers(1 << 63)))
                 elif gpu_ex:
                     next_tok = self.eng.step_sample_ex(t, pos, temp, top_p, top_k, int(rng.integers(1 << 63)))
                 elif gpu:
                     next_tok = self.eng.step_sample(t, pos, temp, int(rng.integers(1 << 63)))
                 else:
                     self.eng.step(t, pos)
-                    next_tok = sample(self.eng.logits, temp, top_p, top_k, rng)
+                    next_tok = sample(self.eng.logits, temp, top_p, top_k, rng,
+                                      presence_penalty=presence_penalty, seen=seen_set, extra=(t,))
                 _prof["step"] += time.perf_counter() - _p_step
+                if presence_penalty != 0.0:
+                    seen_set.add(t)
+                    if gpu_pen:
+                        self.eng.penalty_add([t])
                 self.eng.drafter_inject(1, pos)
                 self.eng.tokens.append(t)
                 pos += 1
             else:
                 batch = [t] + draft
-                if temp <= 0:
+                if temp <= 0 and presence_penalty == 0.0:
                     _p2 = time.perf_counter()
                     pred = self.eng.verify_argmax(batch, pos)
                     _prof["verify"] += time.perf_counter() - _p2
                     a, next_tok = verify_accept_greedy(draft, pred)
+                elif temp <= 0:
+                    _p2 = time.perf_counter()
+                    vlogits = self.eng.verify(batch, pos)
+                    _prof["verify"] += time.perf_counter() - _p2
+                    pred = [
+                        int(np.argmax(_apply_presence_penalty(vlogits[r], presence_penalty, seen=seen_set, extra=batch[:r + 1])))
+                        for r in range(len(batch))
+                    ]
+                    a, next_tok = verify_accept_greedy(draft, pred)
+                elif gpu_pen:
+                    _p2 = time.perf_counter()
+                    a, next_tok = self.eng.verify_sample_pen(batch, pos, temp, top_p, top_k, presence_penalty, int(rng.integers(1 << 63)))
+                    _prof["verify"] += time.perf_counter() - _p2
                 elif gpu_ex:
                     _p2 = time.perf_counter()
                     a, next_tok = self.eng.verify_sample_ex(batch, pos, temp, top_p, top_k, int(rng.integers(1 << 63)))
@@ -1348,9 +1474,15 @@ class Server:
                 else:
                     vlogits = self.eng.verify(batch, pos)
                     if spec_dspark:
-                        a, next_tok = verify_accept_spec_probabilistic(draft, draft_q, vlogits, temp, top_p, top_k, rng)
+                        a, next_tok = verify_accept_spec_probabilistic(
+                            draft, draft_q, vlogits, temp, top_p, top_k, rng,
+                            presence_penalty=presence_penalty, seen=seen_set, first_tok=t,
+                        )
                     else:
-                        a, next_tok = verify_accept_probabilistic(draft, vlogits, temp, top_p, top_k, rng)
+                        a, next_tok = verify_accept_probabilistic(
+                            draft, vlogits, temp, top_p, top_k, rng,
+                            presence_penalty=presence_penalty, seen=seen_set, first_tok=t,
+                        )
                 spec_steps += 1
                 spec_drafted += len(draft)
                 spec_accepted += a
@@ -1393,6 +1525,11 @@ class Server:
                 self.eng.commit(a + 1)
                 self.eng.drafter_inject(a + 1, pos)
                 _prof["commit"] += time.perf_counter() - _p3
+                if presence_penalty != 0.0:
+                    committed = batch[:a + 1]
+                    seen_set.update(committed)
+                    if gpu_pen:
+                        self.eng.penalty_add(committed)
                 self.eng.tokens.extend(batch[:a + 1])
                 pos += a + 1
                 for dt in draft[:a]:
