@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """OpenAI-compatible server for ArcAngel, the engine in libinkling.so (Inkling 2 Mini, Qwen4-35B-A3B).
 
-    inkling_server.py --model MODEL.gguf [--n-ctx 32768] [--port 8082 | --unix-socket PATH] [--reasoning-effort low]
+    inkling_server.py --model MODEL.gguf [--n-ctx 32768] [--port 8082 | --unix-socket PATH] [--reasoning-effort off]
 
 Endpoints: GET / (web chat UI), GET /health, GET /v1/models, POST /v1/chat/completions (streaming and not, reasoning in
 `reasoning_content`, OpenAI tool calls), POST /exit (localhost-only clean shutdown). One request at a time; the engine keeps the last conversation, so a
@@ -636,6 +636,71 @@ def normalise_messages(messages):
 # --------------------------------------------------------------------------------------------------
 # sampling and output parsing
 
+def resolve_reasoning_effort(body, default_effort="off", qwen4=True):
+    """Resolve client reasoning_effort / enable_thinking with Qwen4 normalization."""
+    kw = dict(body.get("chat_template_kwargs") or {})
+    raw_effort = body.get("reasoning_effort") or kw.get("reasoning_effort")
+    enable_thinking = kw.get("enable_thinking")
+    if enable_thinking is None:
+        enable_thinking = body.get("enable_thinking")
+    effort_def = (raw_effort is None or raw_effort == "") and (enable_thinking is None)
+    effort = raw_effort if raw_effort else default_effort
+    if qwen4:
+        if isinstance(effort, str):
+            effort = effort.strip().lower()
+        if effort not in ("xhigh", "high", "low", "off"):
+            effort = "high" if effort == "medium" else "off"
+        if enable_thinking is False:
+            effort = "off"
+        elif enable_thinking is True and effort == "off":
+            effort = "high"
+        thinking = effort != "off"
+    else:
+        thinking = True
+    return effort, thinking, effort_def
+
+
+def resolve_sampling(body, thinking, cli_temperature=None, effort=None, effort_def=False):
+    """Resolve mode-aware sampling defaults, greedy guard, and concise request log line."""
+    if thinking:
+        def_temp, def_top_p, def_top_k, def_pres = 1.0, 0.95, 20, 0.0
+    else:
+        def_temp, def_top_p, def_top_k, def_pres = 0.7, 0.80, 20, 1.5
+    if cli_temperature is not None:
+        def_temp = float(cli_temperature)
+
+    temp_def = body.get("temperature") is None
+    top_p_def = body.get("top_p") is None
+    top_k_def = body.get("top_k") is None
+    pres_def = body.get("presence_penalty") is None
+
+    temp = def_temp if temp_def else float(body["temperature"])
+    top_p = def_top_p if top_p_def else float(body["top_p"])
+    top_k = def_top_k if top_k_def else int(body["top_k"])
+    presence_penalty = def_pres if pres_def else float(body["presence_penalty"])
+    if pres_def and temp <= 0:
+        presence_penalty = 0.0
+
+    ignored = {
+        k: body[k]
+        for k in ("min_p", "repetition_penalty", "repeat_penalty", "frequency_penalty")
+        if body.get(k) is not None
+    }
+    think_str = f"thinking={effort}{'(def)' if effort_def else ''}" if effort is not None else f"thinking={'on' if thinking else 'off'}"
+    parts = [
+        f"temp={temp:g}{'(def)' if temp_def else ''}",
+        f"top_p={top_p:g}{'(def)' if top_p_def else ''}",
+        f"top_k={top_k}{'(def)' if top_k_def else ''}",
+        f"pres={presence_penalty:g}{'(def)' if pres_def else ''}",
+        think_str,
+    ]
+    if body.get("seed") is not None:
+        parts.append(f"seed={body['seed']}")
+    if ignored:
+        parts.append(f"ignored={ignored}")
+    return temp, top_p, top_k, presence_penalty, "sampling: " + ", ".join(parts)
+
+
 def _apply_presence_penalty(logits, presence_penalty, seen=None, extra=()):
     if not presence_penalty:
         return logits
@@ -1229,22 +1294,13 @@ class Server:
         return tavily.is_available()
 
     def _render_prompt(self, body):
-        kw = dict(body.get("chat_template_kwargs") or {})
-        effort = body.get("reasoning_effort") or kw.get("reasoning_effort") or self.args.reasoning_effort
+        effort, thinking, effort_def = resolve_reasoning_effort(body, self.args.reasoning_effort, qwen4=self.qwen4)
         tools = body.get("tools") or None
         if body.get("tool_choice") == "none":
             tools = None
-        if self.qwen4:
-            if effort not in ("xhigh", "high", "low", "off"):
-                effort = {"none": "off", "minimal": "off", "medium": "high"}.get(effort, "low")
-            if kw.get("enable_thinking") is False:
-                effort = "off"
-            prompt = self.tmpl.render(messages=normalise_messages(body.get("messages", [])), tools=tools,
-                                      reasoning_effort=effort, add_generation_prompt=True)
-            return prompt, (effort != "off")
         prompt = self.tmpl.render(messages=normalise_messages(body.get("messages", [])), tools=tools,
                                   reasoning_effort=effort, add_generation_prompt=True)
-        return prompt, True
+        return prompt, thinking, effort, effort_def
 
     def render(self, body):
         return self._render_prompt(body)[0]
@@ -1265,18 +1321,24 @@ class Server:
             self.eng.clear_image_prompt()
 
     def _generate(self, body, emit, gone, preempt, vision, started=None):
-        prompt, thinking = self._render_prompt(body)
+        rendered = self._render_prompt(body)
+        if len(rendered) == 4:
+            prompt, thinking, effort, effort_def = rendered
+        else:
+            prompt, thinking = rendered
+            effort, effort_def = None, False
         toks = self.tok.encode(prompt, add_special_tokens=False).ids
         if vision is not None:
             width, height, rows = vision
             toks, start = qwen4_image.expand(toks, self.image_pad, width, height, self.eng.n_ctx)
         max_new = int(body.get("max_completion_tokens") or body.get("max_tokens") or self.args.max_tokens)
         max_new = max(1, min(max_new, self.eng.n_ctx - len(toks) - 1))
-        temp = float(body.get("temperature", self.args.temperature))
-        top_p = float(body.get("top_p", 1.0))
-        top_k = int(body.get("top_k", 0) or 0)
-        presence_penalty = float(body.get("presence_penalty") or 0.0)
+        temp, top_p, top_k, presence_penalty, sampling_log = resolve_sampling(
+            body, thinking, getattr(self.args, "temperature", None),
+            effort=effort, effort_def=effort_def,
+        )
         rng = np.random.default_rng(body["seed"]) if body.get("seed") is not None else np.random.default_rng()
+        print(sampling_log, flush=True)
         parser = Qwen4Parser(self.tok, thinking) if self.qwen4 else OutputParser(self.tok, self.ids)
         t0 = started if started is not None else time.time()
         processed = (self.eng.load_prompt(toks) if vision is None else
@@ -2467,8 +2529,9 @@ def main():
         help="optional JSON config file for client-filtered system prompt injection (default: <model>.prompt_filter.json or prompt_filter.json in model dir; set 'off' to disable)",
     )
     ap.add_argument("--name", default="inkling-2-mini")
-    ap.add_argument("--reasoning-effort", default="low")
-    ap.add_argument("--temperature", type=float, default=1.0)
+    ap.add_argument("--reasoning-effort", default="off")
+    ap.add_argument("--temperature", type=float, default=None,
+                    help="override default temperature (default: 1.0 in think mode, 0.7 in non-think mode)")
     ap.add_argument("--max-tokens", type=int, default=32768)
     ap.add_argument(
         "--no-loop-guard",
