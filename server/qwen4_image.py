@@ -73,6 +73,20 @@ class VisionCache:
         self._cache = OrderedDict()  # sha256 -> (expires_at, (width, height, rows))
         self._inflight = {}  # sha256 -> [Event, result, exc]
 
+    def peek(self, raw):
+        """Return cached (width, height, rows) if fresh, without creating inflight state."""
+        key = hashlib.sha256(raw).digest()
+        now = time.monotonic()
+        with self._lock:
+            expired = [k for k, (exp, _) in self._cache.items() if exp <= now]
+            for k in expired:
+                del self._cache[k]
+            hit = self._cache.get(key)
+            if hit is not None:
+                self._cache.move_to_end(key)
+                return hit[1]
+        return None
+
     def get_or_encode(self, raw, encode_fn):
         key = hashlib.sha256(raw).digest()
         now = time.monotonic()
@@ -167,6 +181,36 @@ class Vision:
     def close(self):
         with self._lock:
             self._free()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+class GpuVision:
+    """Reusable GPU encoder backed by libinkling.so (`ink_qwen4_vision_*`)."""
+
+    uses_gpu = True
+
+    def __init__(self, encode_fn):
+        self._encode_fn = encode_fn
+
+    def process(self, image):
+        """Return (grid width, grid height, float32 rows) from encoded PNG/JPEG bytes."""
+        if not isinstance(image, bytes) or not image.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff")):
+            raise ValueError("expected PNG or JPEG bytes")
+        width, height, rows = self._encode_fn(image)
+        count = int(width) * int(height)
+        if not 0 < count <= len(rows):
+            raise ValueError("invalid image embedding shape")
+        if not np.isfinite(rows[:count]).all():
+            raise ValueError("non-finite visual embeddings")
+        return int(width), int(height), rows[:count]
+
+    def close(self):
+        pass
 
     def __enter__(self):
         return self

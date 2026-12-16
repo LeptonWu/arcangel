@@ -116,6 +116,17 @@ class Engine:
         if self.has_multi_image:
             L.ink_prefill_images.argtypes = [ctypes.c_void_p, i32p, ctypes.c_int, ctypes.c_int,
                                              i32p, i32p, i32p, ctypes.c_int, f32p, f32p]
+        self.has_gpu_vision = hasattr(L, "ink_qwen4_vision_load") and hasattr(L, "ink_qwen4_vision_encode")
+        if self.has_gpu_vision:
+            u32p = ctypes.POINTER(ctypes.c_uint32)
+            L.ink_qwen4_vision_load.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+            L.ink_qwen4_vision_load.restype = ctypes.c_int
+            L.ink_qwen4_vision_encode.argtypes = [
+                ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t,
+                np.ctypeslib.ndpointer(dtype=np.float32, ndim=2, flags=("C_CONTIGUOUS", "WRITEABLE")),
+                ctypes.c_size_t, u32p, u32p,
+            ]
+            L.ink_qwen4_vision_encode.restype = ctypes.c_int
         L.ink_step.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.c_int, f32p]
         L.ink_step_argmax.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.c_int]
         L.ink_step_argmax.restype = ctypes.c_int
@@ -432,6 +443,21 @@ class Engine:
         self.check(self.lib.ink_restore(self.h, self.SNAP_ZERO))
         self.lib.ink_drop(self.h, self.SNAP_PROMPT)
         self.tokens, self.image_spans, self.prompt_len = [], [], 0
+
+    def load_vision(self, mmproj):
+        if not getattr(self, "has_gpu_vision", False):
+            raise RuntimeError("libinkling.so was built without GPU vision support")
+        self.check(self.lib.ink_qwen4_vision_load(self.h, os.fsencode(mmproj)))
+
+    def encode_image(self, image):
+        rows = np.empty((1024, 2048), dtype=np.float32)
+        width, height = ctypes.c_uint32(), ctypes.c_uint32()
+        self.check(self.lib.ink_qwen4_vision_encode(
+            self.h, image, len(image), rows, rows.size, ctypes.byref(width), ctypes.byref(height)))
+        count = int(width.value) * int(height.value)
+        if not 0 < count <= len(rows):
+            raise ValueError("invalid image embedding shape")
+        return int(width.value), int(height.value), rows[:count]
 
     def load_prompt(self, toks, images=None):
         """Bring the engine to the state after `toks` (and optional `images`), reusing KV when safe."""
@@ -1252,11 +1278,8 @@ class Server:
         self.vision = None
         self.vision_cache = None
         if self.mmproj:
-            vision_lib = lib.absolute().with_name("libqwen4_vision.so")
             if not self.qwen4:
                 raise ValueError("--mmproj requires a Qwen4 model")
-            if not vision_lib.is_file():
-                raise ValueError(f"missing {vision_lib}, build the inkling-vision target")
             meta = gguf_meta(self.mmproj, {"general.name", "clip.vision.projection_dim",
                                          "clip.projector_type", "clip.vision.is_deepstack_layers"})
             if (meta.get("general.name") != "Qwen4-35B-A3B" or meta.get("clip.vision.projection_dim") != 2048
@@ -1309,7 +1332,17 @@ class Server:
         if self.mmproj and not hasattr(self.eng.lib, "ink_prefill_image"):
             raise RuntimeError("rebuild libinkling.so with Qwen4 image support")
         if self.mmproj:
-            self.vision = qwen4_image.Vision(args.model, self.mmproj, lib=vision_lib)
+            use_cpu_vision = os.environ.get("ARCANGEL_VISION_CPU", "") == "1"
+            if not use_cpu_vision and getattr(self.eng, "has_gpu_vision", False):
+                self.eng.load_vision(self.mmproj)
+                self.vision = qwen4_image.GpuVision(self.eng.encode_image)
+                print("vision: GPU encoder active", flush=True)
+            else:
+                vision_lib = lib.absolute().with_name("libqwen4_vision.so")
+                if not vision_lib.is_file():
+                    raise ValueError(f"missing {vision_lib}, build the inkling-vision target")
+                self.vision = qwen4_image.Vision(args.model, self.mmproj, lib=vision_lib)
+                print("vision: CPU encoder active", flush=True)
             self.vision_cache = qwen4_image.VisionCache()
         self.version = version_string()
         tp = os.environ.get("ARCANGEL_TP", "")
@@ -1385,9 +1418,14 @@ class Server:
             raise RuntimeError("rebuild libinkling.so with multi-image support")
         started = time.time()
         visions = []
+        v_parts = []
         for raw in raws:
-            (w, h, rows), _cached = self.encode_image_with_status(raw)
+            vt0 = time.monotonic()
+            (w, h, rows), cached = self.encode_image_with_status(raw)
+            vdt = time.monotonic() - vt0
             visions.append((hashlib.sha256(raw).digest(), w, h, rows))
+            v_parts.append(f"{w}x{h} ({w * h} tok, {'cached' if cached else f'{vdt:.2f}s'})")
+        print(f"vision: {len(visions)} image(s) [{', '.join(v_parts)}]", flush=True)
         if not has_multi:
             try:
                 return self._generate(body, emit, gone, None, visions[0], started)
@@ -2126,10 +2164,22 @@ def make_handler(server, public=False):
                             headers={"Retry-After": str(retry_in)},
                         )
                 t0 = time.monotonic()
-                try:
-                    (w, h, _rows), cached = server.encode_image_with_status(raw_img)
-                except Exception as e:
-                    return self._json(500, {"error": {"message": str(e)}})
+                cache = getattr(server, "vision_cache", None)
+                hit = cache.peek(raw_img) if cache is not None else None
+                if hit is not None:
+                    (w, h, _rows), cached = hit, True
+                else:
+                    use_gpu_sched = bool(getattr(getattr(server, "vision", None), "uses_gpu", False))
+                    ticket = server.sched.acquire("high", self.gone) if use_gpu_sched else None
+                    if use_gpu_sched and ticket is None:
+                        return
+                    try:
+                        (w, h, _rows), cached = server.encode_image_with_status(raw_img)
+                    except Exception as e:
+                        return self._json(500, {"error": {"message": str(e)}})
+                    finally:
+                        if ticket is not None:
+                            server.sched.release(ticket)
                 dt = time.monotonic() - t0
                 print(f"vision: pre-encode {'hit' if cached else 'done'} {w}x{h} ({w * h} tok) in {dt:.2f}s", flush=True)
                 return self._json(200, {"cached": cached, "grid": [int(w), int(h)], "tokens": int(w * h), "encode_s": round(dt, 3)})

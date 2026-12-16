@@ -8,6 +8,7 @@ import struct
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.request
 import zlib
@@ -673,3 +674,197 @@ class ImageTests(unittest.TestCase):
             'addEventListener("drop"',
         ):
             self.assertIn(marker, html)
+
+    def test_vision_cache_peek_and_gpu_vision_wrapper(self):
+        cache = vision.VisionCache(max_entries=2, ttl_s=0.05)
+        self.assertIsNone(cache.peek(b"\x01miss"))
+        self.assertEqual(cache._inflight, {})
+
+        rows = np.ones((4, 2048), dtype=np.float32)
+        gv = vision.GpuVision(lambda raw: (2, 2, rows))
+        self.assertTrue(gv.uses_gpu)
+        with self.assertRaises(ValueError):
+            gv.process(b"not-an-image")
+        w, h, out = gv.process(solid_png(64, 64, b"\x01\x02\x03"))
+        self.assertEqual((w, h), (2, 2))
+        self.assertEqual(out.shape, (4, 2048))
+
+        _, hit1 = cache.get_or_encode(b"\x02png", lambda _r: (w, h, out))
+        self.assertFalse(hit1)
+        peeked = cache.peek(b"\x02png")
+        self.assertIsNotNone(peeked)
+        self.assertEqual(peeked[:2], (2, 2))
+        with patch.object(vision.time, "monotonic", return_value=time.monotonic() + 5.0):
+            self.assertIsNone(cache.peek(b"\x02png"))
+
+    def test_gpu_preencode_uses_scheduler_only_on_miss(self):
+        class _UnixHTTPConn(http.client.HTTPConnection):
+            def __init__(self, sock_path):
+                super().__init__("localhost", timeout=5.0)
+                self._sock_path = str(sock_path)
+
+            def connect(self):
+                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                s.settimeout(self.timeout)
+                s.connect(self._sock_path)
+                self.sock = s
+
+        calls = []
+        sched = srv.PriorityTurn()
+        orig_acquire = sched.acquire
+        orig_release = sched.release
+        acq_count = 0
+        rel_count = 0
+
+        def spy_acquire(prio, gone_fn, **kw):
+            nonlocal acq_count
+            acq_count += 1
+            return orig_acquire(prio, gone_fn, **kw)
+
+        def spy_release(ticket):
+            nonlocal rel_count
+            rel_count += 1
+            return orig_release(ticket)
+
+        sched.acquire = spy_acquire
+        sched.release = spy_release
+
+        def fake_encode(raw):
+            calls.append(len(raw))
+            return (9, 6, np.zeros((54, 2048), dtype=np.float32))
+
+        args = SimpleNamespace(
+            name="qwen4-35b-a3b",
+            public_max_body_bytes=4096,
+            public_max_input_chars=8192,
+            public_max_total_chars=65536,
+            public_max_tokens=8192,
+            public_max_queue=3,
+            public_get_burst=120,
+            public_get_per_min=180.0,
+            public_req_burst=10,
+            public_req_per_min=20.0,
+            public_input_chars_burst=24576,
+            public_input_chars_per_min=18000.0,
+            public_body_bytes_burst=4096,
+            public_body_bytes_per_min=393216.0,
+            public_priority="auto",
+            public_search_per_min=0.0,
+            public_search_burst=0,
+            no_public_search=True,
+        )
+        server = SimpleNamespace(
+            args=args,
+            mmproj="mmproj.gguf",
+            vision=vision.GpuVision(fake_encode),
+            vision_cache=vision.VisionCache(),
+            sched=sched,
+            model_info={
+                "id": "qwen4-35b-a3b",
+                "object": "model",
+                "architecture": {"input_modalities": ["text"], "output_modalities": ["text"]},
+            },
+            web_search_available=lambda **_kw: False,
+        )
+        server.encode_image_with_status = srv.Server.encode_image_with_status.__get__(server, srv.Server)
+
+        with tempfile.TemporaryDirectory() as td:
+            sock_path = Path(td) / "gpu.sock"
+            httpd, _, _ = srv.create_unix_http_server(str(sock_path), srv.make_handler(server, public=False))
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            try:
+                uri = "data:image/png;base64," + base64.b64encode(solid_png(288, 192, b"\xff\0\0")).decode()
+
+                # Miss acquires and releases GPU scheduler.
+                c = _UnixHTTPConn(sock_path)
+                c.request("POST", "/v1/vision/preencode", json.dumps({"image_url": uri}), {"Content-Type": "application/json"})
+                r1 = c.getresponse()
+                d1 = json.loads(r1.read())
+                c.close()
+                self.assertEqual(r1.status, 200)
+                self.assertFalse(d1["cached"])
+                self.assertEqual((acq_count, rel_count, len(calls)), (1, 1, 1))
+
+                # Cache hit via peek() skips GPU scheduler completely.
+                c = _UnixHTTPConn(sock_path)
+                c.request("POST", "/v1/vision/preencode", json.dumps({"image_url": uri}), {"Content-Type": "application/json"})
+                r2 = c.getresponse()
+                d2 = json.loads(r2.read())
+                c.close()
+                self.assertEqual(r2.status, 200)
+                self.assertTrue(d2["cached"])
+                self.assertEqual((acq_count, rel_count, len(calls)), (1, 1, 1))
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+
+    def test_server_prefers_gpu_vision_and_cpu_fallback(self):
+        tok_mock = Mock()
+        tok_mock.token_to_id.side_effect = lambda s: {"<|im_end|>": 1, "<|image_pad|>": 248056, "<|endoftext|>": 2}.get(s)
+
+        def fake_gguf_meta(path, keys):
+            if str(path).endswith("mmproj.gguf"):
+                return {
+                    "general.name": "Qwen4-35B-A3B",
+                    "clip.vision.projection_dim": 2048,
+                    "clip.projector_type": "qwen3vl_merger",
+                    "clip.vision.is_deepstack_layers": [False],
+                }
+            return {
+                "qwen4exp.ple.image_token_id": 248056,
+                "qwen4exp.rope.dimension_sections": [11, 11, 10, 0],
+            }
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            lib_path = tdp / "libinkling.so"
+            lib_path.write_bytes(b"")
+            mm_path = tdp / "mmproj.gguf"
+            mm_path.write_bytes(b"")
+            vis_lib = tdp / "libqwen4_vision.so"
+
+            eng = Mock()
+            eng.has_gpu_vision = True
+            eng.lib = SimpleNamespace(ink_prefill_image=True)
+            eng.chunk = 1024
+            eng.n_ctx = 8192
+            eng.n_vocab = 248320
+
+            args = SimpleNamespace(
+                model=str(tdp / "model.gguf"),
+                lib=str(lib_path),
+                mmproj=str(mm_path),
+                assets=str(tdp),
+                name="qwen4-35b-a3b",
+                n_ctx=8192,
+                chunk=1024,
+                kv_bits=4,
+                stash_ram_gb=1,
+                spec_dspark=None,
+                spec_dflash2=None,
+                no_spec_dflash2=True,
+                spec_copy=False,
+                tavily_key_file=None,
+            )
+
+            with patch.object(srv, "gguf_arch", return_value="qwen4exp"), \
+                 patch.object(srv, "gguf_meta", side_effect=fake_gguf_meta), \
+                 patch.object(srv, "load_template_qwen4", return_value=Mock()), \
+                 patch.object(srv.Tokenizer, "from_file", return_value=tok_mock), \
+                 patch.object(srv, "Engine", return_value=eng):
+                # Default: GPU vision selected without requiring libqwen4_vision.so.
+                with patch.dict(os.environ, {}, clear=False):
+                    os.environ.pop("ARCANGEL_VISION_CPU", None)
+                    s_gpu = srv.Server(args)
+                eng.load_vision.assert_called_once_with(str(mm_path))
+                self.assertIsInstance(s_gpu.vision, vision.GpuVision)
+                self.assertTrue(s_gpu.vision.uses_gpu)
+
+                # ARCANGEL_VISION_CPU=1 falls back to CPU libqwen4_vision.so.
+                vis_lib.write_bytes(b"")
+                cpu_inst = Mock()
+                with patch.dict(os.environ, {"ARCANGEL_VISION_CPU": "1"}), \
+                     patch.object(vision, "Vision", return_value=cpu_inst) as v_cls:
+                    s_cpu = srv.Server(args)
+                v_cls.assert_called_once_with(args.model, str(mm_path), lib=vis_lib)
+                self.assertIs(s_cpu.vision, cpu_inst)
