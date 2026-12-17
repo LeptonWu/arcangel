@@ -1504,7 +1504,10 @@ class Server:
                     if not previous and cache_key not in self._video_plans:
                         for candidate, (stamps, _, tokens) in reversed(self._video_plans.items()):
                             digest, prior = candidate
-                            if (digest == key[0] and prior[0] == plan[0] and prior[1] >= plan[1]
+                            # Reuse when the prior room was at least as large, or provably non-binding
+                            # (every group could take the full 1024+16 ceiling with room to spare).
+                            room_ok = prior[1] >= plan[1] or (len(stamps) + 1) * (1024 + 16) <= prior[1]
+                            if (digest == key[0] and prior[0] == plan[0] and room_ok
                                     and tokens + 16 * len(stamps) <= plan[1]):
                                 cache_key, plan = candidate, prior
                                 break

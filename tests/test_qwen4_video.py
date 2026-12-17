@@ -236,10 +236,10 @@ class VideoTests(unittest.TestCase):
                             server._generate.assert_not_called()
                             server.tok.encode.return_value.ids = list(range(200))
                             body = dict(request(uri), session_id="test", _public_session=public)
-                            if public:
-                                body["max_tokens"] = 16384
+                            body["max_tokens"] = 32
                             body["messages"][0]["content"].insert(0, image)
                             self.assertEqual(server.generate(body, None)["timing"]["visual_tokens"], 72)
+                            self.assertEqual(decode.call_count, 1)
                             for part, info in zip(body["messages"][0]["content"], first["attachments"]):
                                 part[part["type"]] = {"ref": info["ref"]}
                             self.assertEqual(server.generate(body, None)["timing"]["visual_tokens"], 72)
