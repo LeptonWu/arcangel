@@ -10,19 +10,11 @@ built CPU-only in `~/.local/src/llama.cpp-qwen4/build-cpu`.
 
 ## Experimental image input
 
-The private chat endpoint accepts one base64 PNG or JPEG in a user message
-when started with `--mmproj`. The Python server loads `libqwen4_vision.so`
-through ctypes at startup, initializes the CPU projector once, and reuses
-it until shutdown. Text-only servers skip the library entirely. With vision
-enabled the projector and scratch space stay in system RAM between calls.
-The server and the image decoder share a process, so use trusted images.
-There is no per-image subprocess timeout or crash isolation.
-
-Each image produces up to 1024 visual tokens. The language engine in
-`libinkling.so` runs prefill and decode. Each request processes the whole
-prompt. It disables prefix reuse, speculative decoding and preemption for
-that request. Resend the image when a follow-up needs it. Remote image URLs,
-video, audio and multiple images are unsupported.
+Start with `--mmproj` to accept up to 16 user PNG/JPEG images. The server
+uses the GPU vision encoder when available. Set `ARCANGEL_VISION_CPU=1`
+to use the optional CPU library. Each image produces up to 1024 visual
+tokens. Resend media for follow-ups that need it. Use trusted files only.
+The image decoder runs in the server process. Remote URLs are unsupported.
 
 The Qwen4 native installer builds the vision library automatically. The first
 vision build fetches the [llama.cpp submodule](../third_party/README.md)
@@ -81,8 +73,7 @@ You can also set these variables in `~/.config/arcangel/arcangel.env`.
 The CLI option `--mmproj` overrides the environment. Omit both settings
 to disable image input. With a source-built Docker image, pass the
 projector path as seen inside the container. The private endpoint lists
-`image` in `/v1/models` only when enabled. The public endpoint always
-accepts text only.
+`image` in `/v1/models` only when enabled.
 
 Send a local screenshot from another shell. The complete data URI must fit
 within 12 MiB and any smaller server request limit.
@@ -100,6 +91,254 @@ req = urllib.request.Request("http://127.0.0.1:8082/v1/chat/completions",
                              json.dumps(body).encode(), {"Content-Type": "application/json"})
 print(json.load(urllib.request.urlopen(req))["choices"][0]["message"])
 ```
+
+### Experimental MP4 input
+
+Install the FFmpeg development packages and build the optional decoder
+with the system C++ compiler. On Debian or Ubuntu, from the repository root, run
+
+```sh
+sudo apt install pkg-config libavformat-dev libavcodec-dev libavutil-dev libswscale-dev
+cmake -S tools/video -B build/video -DCMAKE_BUILD_TYPE=Release -DCMAKE_LIBRARY_OUTPUT_DIRECTORY="$PWD/build"
+cmake --build build/video
+```
+
+In an existing SYCL build, `cmake --build build --target inkling-vision qwen4-video`
+builds both encoders and the decoder. The server loads `libqwen4_video.so`
+beside `libinkling.so`. The Docker serving image supports
+`--build-arg WITH_FFMPEG=1`. Use the same F16 projector as for images.
+
+The [C interface](../tools/video/video.h) reads MP4 bytes directly from
+memory through a seekable AVIO context. Python calls `ink_video_decode_budget`
+via ctypes. No executable, temporary file or pipe is needed for serving.
+The frame callback receives a borrowed RGB24 buffer, and Python copies
+each sample before returning. Streaming responses include SSE comments
+such as `: video frames=3` so the web UI can show the sample count.
+Disconnects trigger cooperative cancellation during demuxing and decoding.
+There is no hard wall-clock timeout or process isolation. A running codec
+call may finish before cancellation takes effect.
+
+Rebuild both the decoder and the model library for the 96K budget and
+expanded multimodal layout. With the projector and both libraries loaded,
+public and private endpoints advertise `video` in `/v1/models`. Both accept
+the same inline user attachments. Existing public text, queue and rate
+limits still apply. Audio is ignored. Remote URLs are unsupported.
+Keep FFmpeg patched, particularly when exposing the in-process decoder to
+untrusted uploads.
+
+- All images and videos in the submitted history must total **less than
+  64 MiB** before base64 encoding. This applies to a single MP4, mixed
+  media and image-only requests on both endpoints.
+- Requests containing video allow up to 15 attachments. PNG, JPEG and
+  MP4 parts can be interleaved. Each clip can run up to one hour and
+  has its own timeline.
+- The chat UI accepts uploads, drops and clipboard files. It resends the
+  newest attachments that fit and marks omitted media in the text.
+
+```python
+import base64, json, urllib.request
+from pathlib import Path
+
+clip = base64.b64encode(Path("clip.mp4").read_bytes()).decode("ascii")
+parts = [
+    {"type": "video_url", "video_url": {"url": "data:video/mp4;base64," + clip}},
+    {"type": "text", "text": "Describe what changed, in chronological order."},
+]
+body = {"session_id": "example-chat-1", "messages": [{"role": "user", "content": parts}], "max_tokens": 256}
+req = urllib.request.Request("http://127.0.0.1:8082/v1/chat/completions",
+                             data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+with urllib.request.urlopen(req) as response:
+    print(json.load(response)["choices"][0]["message"])
+```
+
+### Video pre-encoding
+
+Selecting an MP4 starts an upload to `POST /v1/vision/preencode` before
+the user sends a message. The UI batches pending images and clips to
+plan their shared budget. Changing the selection cancels the previous
+batch. The server samples frames and caches their visual embeddings
+under the same scheduler used by chat. A draft does not reserve session
+tokens or run language model prefill.
+
+For one clip, send `{"video_url": "data:video/mp4;base64,..."}`. For a
+mixed selection, send `{"session_id": "...", "attachments": [...]}` with
+the same media parts and attachment IDs used by chat, without text.
+The response includes aggregate `tokens`, `cached`, `encode_s` and ordered
+per-attachment `tokens`, `groups` and `cached` fields. The existing
+single-image endpoint still accepts `image_url`.
+
+With a stable `session_id`, the response also includes an opaque `ref`
+for each entry in `attachments`, or at the top level for single-image
+pre-encoding. Send `{"type":"video_url","video_url":{"ref":"…"}}` or
+`{"type":"image_url","image_url":{"ref":"…"}}` with the same attachment
+ID in subsequent requests. Each reference belongs to one session on one
+endpoint. The server checks the original byte count and digest even
+when no file data is sent. It retains at most 4096 references to cached
+features, with no original MP4 or image bytes in the reference table.
+
+The web UI waits for in-flight uploads before sending. On expiration,
+eviction, or a changed plan, it retries once with inline media. Clients
+should handle HTTP 409 or a `media_cache_miss` error in the SSE stream.
+Streaming clients may request `return_media_refs: true` to receive updated
+references by attachment ID in a `media_refs` event after inline recovery.
+The server keeps 64 recent sampling plans. Embeddings share a 768 MiB
+limit. References and embeddings each expire after 30 minutes.
+
+A worker thread runs FFmpeg while the scheduler thread encodes pairs
+in order. The queue holds at most two pending pairs. The decoder waits
+for the third sample or EOF to disambiguate two-sample clips. The UI
+estimates progress from file size, duration, dimensions and the visual
+budget. Progress stays below 100% until the response arrives.
+
+In Q2 run `221317_qwen4-video`, a synthetic 12-second 1080p30 H.264 clip
+took 4.38 seconds to pre-encode compared with 5.12 seconds in an earlier
+serial run. Both produced 12,096 visual tokens. The initial JSON request
+was 9,661,464 bytes, the chat request 372 bytes and the follow-up 524 bytes.
+These times exclude upload and language model prefill.
+
+### Visual token accounting
+
+The session limit is **98,304 visual tokens**. One video can use the
+entire amount. Text, timestamps and generated tokens use model context
+separately. When no visual tokens remain, follow-up text and previously
+submitted attachments are allowed. Start a new session for new media.
+The model context must also fit the template, history, and reply. Use
+`--n-ctx 131072` or larger to allow the full visual budget with text.
+The server default context of 32768 limits sampling accordingly.
+
+The UI sends a stable `session_id` and an `attachment_id` per file. API
+clients should use an opaque random session ID per chat and reuse each
+attachment ID on retries and history replay. Identical files attached
+again should receive fresh IDs. Without attachment IDs, matching uses
+the data URI digest and occurrence number. Without a session ID only the
+submitted history is counted. The server keeps token counts, digests and
+sampling parameters in memory for the 256 most recently updated sessions.
+Restarting or evicting a session loses its ledger. Omitted attachments
+still consume quota while recorded, but must be resubmitted for the model
+to see them. This accounting is independent of the embedding cache.
+
+Read `timings.image_tokens`, `video_tokens`, `visual_tokens` and
+`visual_token_limit` in a completion or the last streaming chunk with
+`stream_options.include_usage`. The server logs both counts and the total.
+The video group count refers to the current prompt.
+
+Use `--video-token-budget` to lower the per-video maximum or send
+`video_token_budget` between 256 and that maximum (default 98304).
+Earlier clips keep their sampling plans. New stills are accounted for
+before the remaining budget is divided among new clips in the same turn.
+Each grid costs width × height in tokens. Short clips use at most 2 FPS
+and up to 1024 tokens per grid. Longer clips trade spatial detail for more
+sample times, up to 768 groups or 1536 samples. The decoder seeks via
+keyframes for gaps over two seconds. Sparse sampling can miss brief events.
+
+The source limit is 16,777,216 pixels per frame subject to codec alignment.
+Scaled frames use multiples of 32 pixels, 96–2048 per side, up to 1,048,576
+pixels total. Decoding limits per MP4 are 64 streams, 131072 packet reads
+and 65536 decoded frames. Clips longer than 16 seconds require duration
+metadata. Poor indexes or long gaps between keyframes may exhaust the
+decode limits.
+
+Two consecutive RGB frames use the two temporal patch weights to produce
+one embedding grid. An odd tail repeats the last frame. For exactly two
+samples the server pairs each frame with itself, giving the endpoints
+distinct timestamps at 0.0 and 0.5 seconds. Each group has its actual
+sample-time midpoint and a `<|video_pad|>` span.
+
+Run `python -m unittest discover -s tests -p 'test_qwen4_video.py'` in the
+server environment. Set `QWEN4_IMAGE_MODEL` and `QWEN4_IMAGE_PROJECTOR` to
+enable CPU and tokenizer checks. With the full model and both libraries
+built, add `QWEN4_VIDEO_GPU=1` for the GPU vs CPU embedding comparison.
+
+### A580 video verification
+
+From the main checkout, submit the video worktree when the runner is idle.
+The script uses temporary Unix sockets for its own server and requires
+the `ffmpeg` executable only to generate test inputs. It runs CPU/GPU
+comparisons before starting HTTP and checks the streaming progress events.
+
+```sh
+ci/a580/submit_job.sh --worktree qwen4-video --non-blocking --build 1 --targets "inkling-vision qwen4-video" --script bench/run_a580_qwen4_video.sh --script-args Q2 --timeout 900 --wait-timeout 1200
+ci/a580/submit_job.sh --worktree qwen4-video --non-blocking --build 0 --script bench/run_a580_qwen4_video.sh --script-args Q4 --timeout 900 --wait-timeout 1200
+```
+
+Use `--script-args "Q2 full"` to exercise a 96-second 1024×1024 clip
+at 2 FPS with a 131072-token context and KV4. The test checks exactly
+98304 visual tokens, a cached text follow-up and rejection of both a new
+image and a new clip. Use `"Q4 full"` for the same check on Q4.
+In Q2 run `213940_qwen4-video`, the model received 99,298 prompt tokens,
+including 98,304 visual tokens from 192 samples. First content took
+114.26 seconds, including 79.53 seconds of prefill. The text follow-up
+reused all 96 grids, processed 22 new tokens and took 0.35 seconds.
+Peak sampled resident VRAM was 7831 MiB. Q4 run `214326_qwen4-video`
+used the same input and took 292.16 seconds to first content with 257.17
+seconds of prefill. Its follow-up processed 25 new tokens in 0.40 seconds
+to first content. Peak sampled resident VRAM was 7744 MiB. Both models
+correctly identified red followed by blue and rejected new attachments
+in the full session.
+
+Use `"Q2 capacity"` or `"Q4 capacity"` to repeat
+the following 32K per-video measurements with a 65536-token context.
+
+The A580 returned red followed by blue in all cases. Times are seconds
+to first streamed content over a local Unix socket with the model loaded.
+The moving test pattern changes background color halfway through. The
+1080p file uses B-frames and an MP4 free box. The historical measurements
+used a 128 MiB upload. The current test pads it to 64 MiB minus one byte
+to comply with the shared upload limit.
+
+| Source | Samples | Scaled pixels | Visual tokens | Q2 (212911) | Q4 (184911) |
+| --- | ---: | --- | ---: | ---: | ---: |
+| 1 hour, UHD, 0.2 FPS | 512 | 480×256 | 30720 | 56.65 | 76.96 |
+| 32 s, 1024×1024, 2 FPS | 64 | 1024×1024 | 32768 | 36.63 | 57.49 |
+| Same clip with 4096 budget | 24 | 576×576 | 3888 | 4.73 | 7.10 |
+| 120 s, 1080p, 30 FPS | 124 | 992×544 | 32674 | 40.63 | 61.73 |
+
+The Q2 follow-up for the last clip processed only 22 new tokens and took
+1.05 seconds to first content. Peak sampled resident VRAM was 7923 MiB
+on Q2 and 7982 MiB on Q4 in these runs. These synthetic inputs exercise
+separate limits and do not establish real-world motion accuracy.
+
+With the F16 projector, Q2 and Q4 gave the same embedding comparisons
+against mtmd. A and B are solid red and blue. The pattern combines a
+gradient and its vertical reflection.
+
+| Input | Grid | Cosine | Max absolute error |
+| --- | --- | ---: | ---: |
+| A+A | 6×4 | 0.9999991 | 0.000861 |
+| A+B | 6×4 | 0.9999997 | 0.000349 |
+| B+A | 6×4 | 0.9999902 | 0.002781 |
+| Pattern | 10×6 | 0.9999986 | 0.002153 |
+| Still PNG | 6×4 | 0.9999985 | 0.001397 |
+
+With KV4, a 65536-token window and greedy decoding, both models answered
+red → blue, blue → red, then red → blue on 192×128 MP4s with identical
+110-token prompts. The server reused both cached embeddings on reversal
+and repeat, and processed all 110 prompt tokens again. Both models also
+passed the three-sample odd tail, both two-sample orders, PNG and text
+checks. Both six-frame orders passed with a color change inside the
+middle pair. Only that pair needed encoding. Q2 run `213639_qwen4-video`
+and Q4 run `214210_qwen4-video` also passed the public mixed-input test.
+Both returned red for the still and blue for the last frame, with 24
+image and 48 video tokens. Invalid
+MP4 data returned HTTP 400 on both sockets in non-streaming mode.
+
+| Model and job on 2026-12-16 | Cold pair encodes | Cold prefill | First content (cold / reverse / repeat) | Sampled peak VRAM |
+| --- | --- | --- | --- | --- |
+| Q2 `182627_qwen4-video` | 290 + 90 ms | 796 ms | 1183 / 510 / 489 ms | 7864 MiB |
+| Q4 `182823_qwen4-video` | 290 + 80 ms | 1223 ms | 1605 / 526 / 564 ms | 7943 MiB |
+
+These are single runs after server startup. First content includes upload,
+FFmpeg, encoding and prefill. The server reports model prefill separately
+in `timings.prefill_s`. The benchmark samples resident local memory from
+DRM fdinfo every 100 ms. Both encoders borrowed 166.6 MiB of engine
+scratch and streamed 849.2 MiB of pinned host weights.
+
+The prompt format matters. With timestamps rounded to tenths, Q4 named
+only the first color on a cold start, even with MTP disabled. Exact
+quarter-second midpoints passed this check. Q4 also misidentified the
+last color when the entire clip occupied one merged grid, motivating
+the two-sample exception above. These synthetic checks do not establish
+accuracy for motion within a group or for natural scenes.
 
 ### Test the vision library directly
 
