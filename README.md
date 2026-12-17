@@ -23,14 +23,15 @@
   <a href="https://enpora.ai"><img alt="by Enpora" src="https://img.shields.io/badge/by-Enpora-e2d9cb?labelColor=08080c"></a>
 </p>
 
-## Arc A580 Fork Highlights (`v1.2.1-a580.3`)
+## Arc A580 Fork Highlights (`v1.2.1-a580.5`)
 
 This fork extends [itstxl/arcangel](https://github.com/itstxl/arcangel) for **Intel Arc Alchemist (`Xe-HPG` / 8 GB Arc A580)** running **Qwen4-35B-A3B** on Linux (`xe` driver):
 
 - **A580 Q2 performance (`65k` ctx, 4-bit KV, `UD-Q2_K_XL`):** `1,028.7 t/s` weighted prefill (`1,193.3 t/s` at 22k context), `75.2 t/s` weighted harness decode (`88.5 t/s` copy-heavy refactor, `72.98 t/s` on MMLU-Pro shard 295), with extended context validated up to `256k–384k` (`--n-ctx 262144` / `393216`, 4-bit KV). Full progression and `llama.cpp` comparison: **[a580.md](a580.md)**.
 - **A580 Q4 on 32 GB RAM (`UD-Q4_K_XL`, `code/edit/needle`):** Hybrid pinned + pageable host experts past `xe`'s 50% RAM TTM cap (`609.0 t/s` weighted prefill, `55.2 t/s` weighted decode, `66.4 t/s` refactor).
+- **Multimodal GPU Vision & MP4 Video:** Native SYCL/XMX GPU vision encoder (`mmproj-F16.gguf`, with optional `libqwen4_vision.so` CPU fallback) plus in-process FFmpeg MP4 decoding (`libqwen4_video.so`, `qwen4-video` target). Supports mixed PNG/JPEG images and MP4 clips in the same session (up to 16 still images or 15 mixed attachments, `< 64 MiB` raw media, clips up to 1 hour, adaptive temporal/spatial budgeting up to `96K` visual tokens per session, M-RoPE KV cache reuse), background `/v1/vision/preencode` pipelining, and session-scoped reusable media references (`ref`) on both private and public endpoints ([image setup](docs/qwen4.md#experimental-image-input), [MP4 input](docs/qwen4.md#experimental-mp4-input)).
 - **Alchemist engine optimizations:** SIMD8 XMX prefill, uneven per-layer hot-expert VRAM cache, pinned host token embeddings + compact buffer reuse (`+7` hot-expert slots/layer), unused KV-row cache loans + adaptive prefill seeding, shared rollback/prefill workspace, radix sparse index selection past 64K depth, chained fused MTP speculative drafting, and automatic `xe` vs `i915` L0 handling.
-- **Built-in offline Web Chat UI & server features:** Offline chat UI on `GET /` (KaTeX math, sandboxed HTML/SVG preview, multi-session history, auto/manual context compaction, mobile/PWA layout), optional Tavily web search, restricted `--public-unix-socket`, repetition-loop guard, and optional client-filtered system prompt injection.
+- **Built-in offline Web Chat UI & server features:** Offline chat UI on `GET /` (KaTeX math, sandboxed HTML/SVG preview, image & MP4 video attachments with background pre-encoding progress and reusable media refs, multi-session history, auto/manual context compaction, mobile/PWA layout), optional Tavily web search, restricted `--public-unix-socket`, repetition-loop guard, and optional client-filtered system prompt injection.
 
 **Quick A580 build (Qwen4 only, oneAPI 2026.2 + `ocloc`):**
 ```sh
@@ -38,7 +39,9 @@ git clone https://github.com/LeptonWu/arcangel && cd arcangel
 source /opt/intel/oneapi/setvars.sh
 cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=icpx -DCMAKE_BUILD_TYPE=Release \
   -DINK_AOT_TARGETS=acm_g10 -DINK_QWEN4_ONLY=ON -DINK_CORE_SHARED=ON -DINK_AOT_JOBS=4
-cmake --build build --target inkling
+# Requires libavformat-dev libavcodec-dev libavutil-dev libswscale-dev for qwen4-video;
+# use target inkling-vision instead of inkling if you also need the optional CPU vision fallback library.
+cmake --build build --target inkling qwen4-video
 ```
 
 ---
@@ -132,11 +135,15 @@ quant with more context instead. Two of the same card can split the model betwee
 
 **by Qwen** · `./install.sh --model qwen4` · API model `qwen4-35b-a3b`
 
-The private chat API can accept a PNG or JPEG with the optional F16 vision
-projector. The first native vision build fetches the pinned llama.cpp
-submodule from GitHub. For offline or direct Docker builds, initialize it
-first with `git submodule update --init --depth 1 -- third_party/llama.cpp`.
-See [Qwen4 image setup and request example](docs/qwen4.md#experimental-image-input).
+The private and public chat APIs accept mixed PNG/JPEG images and MP4 video
+clips (up to 16 images or 15 mixed attachments, `< 64 MiB` total raw media,
+clips up to 1 hour, `96K` visual token budget per session) using the GPU vision
+encoder (with optional CPU fallback via `inkling-vision`, which fetches the
+pinned `llama.cpp` submodule from GitHub; initialize offline with
+`git submodule update --init --depth 1 -- third_party/llama.cpp`) and
+`libqwen4_video.so` (`qwen4-video`). See
+[Qwen4 image](docs/qwen4.md#experimental-image-input) and
+[MP4 video](docs/qwen4.md#experimental-mp4-input) documentation.
 
 A mixture of experts (256 experts, 8 per token, 3B active) with hybrid attention (Gated DeltaNet + sparse attention)
 and a built-in MTP block, which ArcAngel uses for drafting. Its experts stay in pinned system RAM with a hot-expert
