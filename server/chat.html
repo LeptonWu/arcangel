@@ -691,7 +691,13 @@
   const MAX_TOKENS_CAP = Number(document.body.dataset.maxTokens || 0);
   const WEB_SEARCH_AVAILABLE = document.body.dataset.webSearch === "1";
   const IMAGE_INPUT_AVAILABLE = document.body.dataset.imageInput === "1";
+  const VIDEO_INPUT_AVAILABLE = document.body.dataset.videoInput === "1";
+  if (VIDEO_INPUT_AVAILABLE) {
+    imgFileEl.accept += ",video/mp4";
+    btnImage.title = "Attach images and MP4s (under 64 MiB combined, up to 15 files with video)";
+  }
   const MAX_CHAT_IMAGES = 16;
+  const MAX_MEDIA_BYTES = 64 * 1024 * 1024;
   const MAX_IMAGE_URI_BYTES = 12 * 1024 * 1024;
   const TARGET_IMAGE_URI_BYTES = Math.floor(11.5 * 1024 * 1024);
   const COMPACT_INSTRUCTION = "[Context compaction] Summarize our conversation above concisely (under 1500 characters) in plain text so we can continue without losing important context. Preserve key facts, user goals, constraints, decisions, names, and important code or design details. Output only the summary.";
@@ -922,6 +928,44 @@
     return Math.max(0.5, 0.45 + 0.0068 * tok + 0.0000046 * tok * tok);
   }
 
+  function estimateBatchSec(items) {
+    // Approximate upload time and A580 grid costs. Decoding overlaps encoding.
+    const clips = items.filter(im => im.video);
+    let budget = Math.max(0, 98304 - (sessionLastTiming?.visual_tokens || 0));
+    let seconds = 0.2;
+    for (const im of items) {
+      if (!im.mediaRef) seconds += im.bytes / (6 * 1024 * 1024);
+      if (!im.video) {
+        budget -= Math.min(1024, Math.ceil(im.width / 32) * Math.ceil(im.height / 32));
+        if (!im.mediaRef) seconds += 0.3;
+      }
+    }
+    for (const [i, im] of clips.entries()) {
+      const share = Math.max(18, budget / (clips.length - i));
+      const area = (im.width || 1280) * (im.height || 720);
+      const cost = Math.min(1024, Math.max(9, area / 1024));
+      const duration = im.duration || Math.max(2, im.bytes / 500000);
+      const wanted = Math.ceil(duration);
+      const full = Math.max(1, Math.floor(share / Math.max(128, cost)));
+      const groups = Math.min(768, Math.max(2, Math.floor(share / 128)),
+        wanted <= full ? wanted : Math.ceil(Math.sqrt(wanted * full)));
+      const tokens = Math.min(share, groups * cost);
+      budget -= tokens;
+      if (!im.mediaRef) {
+        const visionSec = 0.08 * groups + 0.00026 * tokens;
+        const decodeSec = 0.075 * Math.min(duration, groups * 2) * area / (1920 * 1080);
+        seconds += Math.max(visionSec, decodeSec);
+      }
+    }
+    return Math.max(0.5, seconds);
+  }
+
+  function encodingLabel(im, elapsed, pct) {
+    if (!im.video) return `Processing... ${elapsed.toFixed(1)}s`;
+    return pct >= 95 ? `Waiting for server · ${elapsed.toFixed(1)}s` :
+      `Video · ~${pct}% · ${elapsed.toFixed(1)}s`;
+  }
+
   function calcImageProgress(elapsedSec, estSec) {
     if (elapsedSec <= 0) return 5;
     if (elapsedSec <= estSec) return Math.round(5 + 83 * (elapsedSec / estSec));
@@ -936,12 +980,12 @@
       const im = pendingImages[idx];
       if (!im || im.preencodeState !== "encoding") continue;
       const elapsedSec = Math.max(0, (now - (im.preencodeStart || now)) / 1000);
-      const pct = calcImageProgress(elapsedSec, im.preencodeEstSec || 3);
+      const pct = Math.max(im.preencodePct || 0, calcImageProgress(elapsedSec, im.preencodeEstSec || 3));
       im.preencodePct = pct;
       const fill = chip.querySelector(".img-chip-fill");
       const stEl = chip.querySelector(".img-chip-status");
       if (fill) fill.style.width = `${pct}%`;
-      if (stEl) stEl.textContent = `Processing... ${elapsedSec.toFixed(1)}s`;
+      if (stEl) stEl.textContent = encodingLabel(im, elapsedSec, pct);
     }
   }
 
@@ -968,12 +1012,26 @@
         const chip = document.createElement("div");
         chip.className = "img-chip";
         chip.dataset.imgIdx = String(idx);
-        const thumb = document.createElement("img");
+        const thumb = document.createElement(im.video ? "video" : "img");
         thumb.className = "img-chip-thumb";
         thumb.src = im.dataUrl;
         thumb.alt = im.name || "Attached image";
-        thumb.title = "Click to view full image";
-        thumb.addEventListener("click", () => openLightbox(im.dataUrl));
+        if (im.video) {
+          thumb.muted = true;
+          thumb.preload = "metadata";
+          thumb.title = "MP4 clip";
+          thumb.addEventListener("loadedmetadata", () => {
+            if (!pendingImages.includes(im) || !Number.isFinite(thumb.duration)) return;
+            im.duration = thumb.duration;
+            im.width = thumb.videoWidth;
+            im.height = thumb.videoHeight;
+            const estimate = estimateBatchSec(pendingImages);
+            for (const item of pendingImages) item.preencodeEstSec = estimate;
+          }, { once: true });
+        } else {
+          thumb.title = "Click to view full image";
+          thumb.addEventListener("click", () => openLightbox(im.dataUrl));
+        }
 
         const body = document.createElement("div");
         body.className = "img-chip-body";
@@ -991,9 +1049,9 @@
         let pct = 0;
         if (st === "encoding") {
           const elapsedSec = Math.max(0, (now - (im.preencodeStart || now)) / 1000);
-          pct = calcImageProgress(elapsedSec, im.preencodeEstSec || 3);
+          pct = Math.max(im.preencodePct || 0, calcImageProgress(elapsedSec, im.preencodeEstSec || 3));
           im.preencodePct = pct;
-          stEl.textContent = `Processing... ${elapsedSec.toFixed(1)}s`;
+          stEl.textContent = encodingLabel(im, elapsedSec, pct);
         } else if (st === "ready") {
           pct = 100;
           stEl.textContent = im.preencodeInfo ? `✓ Ready (${im.preencodeInfo})` : "✓ Ready";
@@ -1013,14 +1071,14 @@
         const rm = document.createElement("button");
         rm.type = "button";
         rm.className = "img-chip-x";
-        rm.title = "Remove image";
+        rm.title = "Remove attachment";
         rm.textContent = "×";
         rm.disabled = busy;
         rm.addEventListener("click", () => { if (!busy) removePendingImage(idx); });
         chip.append(thumb, body, rm);
         imgPreviewListEl.appendChild(chip);
       });
-      imgPreviewStatusEl.textContent = pendingImages.length > 1 ? `${pendingImages.length}/${MAX_CHAT_IMAGES} images` : "";
+      imgPreviewStatusEl.textContent = pendingImages.length > 1 ? `${pendingImages.length} attachments` : "";
     } else {
       imgPreviewStatusEl.textContent = "";
     }
@@ -1033,10 +1091,12 @@
       removed._aborter.abort();
       removed._aborter = null;
     }
+    scheduleVideoPreencode();
     updateImageUI();
   }
 
   function clearPendingImage({ keepPreencode = false } = {}) {
+    clearTimeout(videoBatchTimer);
     if (!keepPreencode) {
       for (const im of pendingImages) {
         if (im && im._aborter) {
@@ -1050,44 +1110,87 @@
     updateImageUI();
   }
 
-  async function startImagePreencode(target) {
+  function mediaPart(im, inline = false) {
+    const type = im.video ? "video_url" : "image_url";
+    return { type, attachment_id: im.attachmentId, [type]: !inline && im.mediaRef ? { ref: im.mediaRef } : { url: im.dataUrl } };
+  }
+
+  let videoBatchTimer;
+  function scheduleVideoPreencode() {
+    clearTimeout(videoBatchTimer);
+    if (!pendingImages.some(im => im.video)) {
+      for (const im of pendingImages) {
+        if (im._aborter?.signal.aborted || !im.preencodeState) startImagePreencode(im);
+      }
+      return;
+    }
+    // A changed mix needs a new budget. Coalesce files selected together.
+    for (const im of pendingImages) {
+      im._aborter?.abort();
+      im.preencodeState = "";
+    }
+    videoBatchTimer = setTimeout(() => {
+      const batch = pendingImages.slice();
+      if (batch.length) startImagePreencode(batch[0], batch);
+    }, 250);
+  }
+
+  function startImagePreencode(target, batch = null) {
+    const pending = uploadMedia(target, batch);
+    for (const im of batch || [target]) im.preencodePromise = pending;
+    return pending;
+  }
+
+  async function uploadMedia(target, batch) {
     if (!IMAGE_INPUT_AVAILABLE || !target || !target.dataUrl) return;
-    if (target._aborter) target._aborter.abort();
+    const items = batch || [target];
+    const estimate = batch ? estimateBatchSec(batch) : estimateImageEncodeSec(target.width, target.height);
     const ac = new AbortController();
-    target._aborter = ac;
-    target.preencodeState = "encoding";
-    target.preencodeStart = performance.now();
-    target.preencodeEstSec = estimateImageEncodeSec(target.width, target.height);
-    target.preencodePct = 5;
-    target.preencodeInfo = "";
-    if (pendingImages.includes(target)) updateImageUI();
+    for (const im of items) {
+      im._aborter?.abort();
+      im._aborter = ac;
+      im.preencodeState = "encoding";
+      im.preencodeStart = performance.now();
+      im.preencodeEstSec = estimate;
+      im.preencodePct = 5;
+      im.preencodeInfo = "";
+    }
+    updateImageUI();
     try {
-      const resp = await fetch("/v1/vision/preencode", {
+      const upload = inline => fetch("/v1/vision/preencode", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ image_url: target.dataUrl }),
+        body: JSON.stringify(batch
+          ? { attachments: batch.map(im => mediaPart(im, inline)), session_id: activeSessionId }
+          : { image_url: target.dataUrl, session_id: activeSessionId }),
         signal: ac.signal,
       });
-      if (!resp.ok) {
-        const msg = await formatHttpError(resp);
-        throw new Error(msg);
-      }
+      let resp = await upload(false);
+      if (resp.status === 409 && batch) resp = await upload(true);
+      if (!resp.ok) throw new Error(await formatHttpError(resp));
       const data = await resp.json();
-      target.preencodeState = "ready";
-      target.preencodePct = 100;
-      const tok = Number(data.tokens || 0);
+      if (ac.signal.aborted) return;
       const sec = Number(data.encode_s || 0).toFixed(1);
-      target.preencodeInfo = data.cached
-        ? (tok ? `${tok} tok · cached` : "cached")
-        : (tok ? `${tok} tok · ${sec}s` : `${sec}s`);
-      if (pendingImages.includes(target)) updateImageUI();
+      items.forEach((im, index) => {
+        const info = batch ? data.attachments[index] : data;
+        im.mediaRef = info.ref;
+        im.preencodeState = "ready";
+        im.preencodePct = 100;
+        const groups = im.video ? ` · ${info.groups} groups` : "";
+        im.preencodeInfo = `${info.tokens} tok${groups} · ${info.cached ? "cached" : sec + "s"}`;
+      });
     } catch (e) {
-      if (e && e.name === "AbortError") return;
-      target.preencodeState = "error";
-      target.preencodeInfo = "Will retry on send";
-      if (pendingImages.includes(target)) updateImageUI();
+      if (ac.signal.aborted) return;
+      for (const im of items) {
+        im.mediaRef = null;
+        im.preencodeState = "error";
+        im.preencodeInfo = "Will retry on send";
+      }
     } finally {
-      if (target._aborter === ac) target._aborter = null;
+      for (const im of items) {
+        if (im._aborter === ac) im._aborter = null;
+      }
+      if (items.some(im => pendingImages.includes(im))) updateImageUI();
     }
   }
 
@@ -1131,10 +1234,42 @@
     });
   }
 
+  function mediaFits(items) {
+    const maxFiles = items.some(im => im.video) ? 15 : MAX_CHAT_IMAGES;
+    return items.length <= maxFiles && items.reduce((sum, im) =>
+      sum + (im.bytes ?? estimateDataUrlBytes(im.dataUrl)), 0) < MAX_MEDIA_BYTES;
+  }
+
+  function attachMedia(entry) {
+    if (busy) return false;
+    if (!mediaFits([...pendingImages, entry])) {
+      throw new Error("Keep all attachments under 64 MiB combined and use at most 15 files with video");
+    }
+    if (sessionLastTiming?.visual_tokens >= 98304) throw new Error("96K visual token limit reached. Start a new chat for more attachments.");
+    entry.attachmentId = genSessionId();
+    pendingImages.push(entry);
+    if (pendingImages.some(im => im.video)) scheduleVideoPreencode();
+    updateImageUI();
+    return true;
+  }
+
   async function loadImageFile(file) {
     if (!IMAGE_INPUT_AVAILABLE || busy || !file) return;
     if (pendingImages.length >= MAX_CHAT_IMAGES) {
       statusEl.textContent = `At most ${MAX_CHAT_IMAGES} images per message`;
+      return;
+    }
+    if (VIDEO_INPUT_AVAILABLE && file.type === "video/mp4") {
+      try {
+        if (!mediaFits([...pendingImages, { video: true, bytes: file.size }]))
+          throw new Error("Keep all attachments under 64 MiB combined and use at most 15 files with video");
+        const dataUrl = await readFileAsDataUrl(file);
+        if (!attachMedia({ video: true, dataUrl, name: file.name, bytes: file.size })) return;
+        statusEl.textContent = "Video attached (adaptive sampling, audio ignored)";
+        promptEl.focus();
+      } catch (e) {
+        statusEl.textContent = e.message || "Could not load video";
+      }
       return;
     }
     const isImgType = (file.type && file.type.startsWith("image/")) || /\.(png|jpe?g|webp|gif|bmp)$/i.test(file.name || "");
@@ -1210,10 +1345,9 @@
         height,
         bytes: estimateDataUrlBytes(dataUrl),
       };
-      pendingImages.push(entry);
-      updateImageUI();
-      statusEl.textContent = pendingImages.length > 1 ? `${pendingImages.length} images attached` : "Image attached";
-      startImagePreencode(entry);
+      if (!attachMedia(entry)) return;
+      statusEl.textContent = pendingImages.length > 1 ? `${pendingImages.length} files attached` : "Image attached";
+      if (!pendingImages.some(im => im.video)) startImagePreencode(entry);
       promptEl.focus();
     } catch (e) {
       statusEl.textContent = (e && e.message) ? e.message : "Could not load image";
@@ -1757,12 +1891,16 @@
       const box = liveImgs.length > 1 ? document.createElement("div") : bub;
       if (liveImgs.length > 1) box.className = "msg-imgs";
       for (const im of liveImgs) {
-        const el = document.createElement("img");
+        const el = document.createElement(im.video ? "video" : "img");
         el.className = "msg-img";
         el.src = im.dataUrl;
         el.alt = im.name || "Attached image";
-        el.title = "Click to view full image";
-        el.addEventListener("click", () => openLightbox(im.dataUrl));
+        if (im.video) {
+          el.controls = true;
+        } else {
+          el.title = "Click to view full image";
+          el.addEventListener("click", () => openLightbox(im.dataUrl));
+        }
         box.appendChild(el);
       }
       if (liveImgs.length > 1) bub.appendChild(box);
@@ -2065,6 +2203,8 @@
     const out = {
       name: typeof img.name === "string" && img.name ? img.name.slice(0, 120) : "image",
     };
+    if (img.video) out.video = true;
+    if (img.attachmentId) out.attachmentId = img.attachmentId;
     if (Number.isFinite(img.width) && img.width > 0) out.width = Math.round(img.width);
     if (Number.isFinite(img.height) && img.height > 0) out.height = Math.round(img.height);
     if (Number.isFinite(img.bytes) && img.bytes >= 0) out.bytes = Math.round(img.bytes);
@@ -2835,13 +2975,18 @@
     const sys = buildSystemContent();
     if (sys) reqMsgs.push({ role: "system", content: sys });
     const includedImgs = new Set();
+    const mediaBindings = [];
     if (IMAGE_INPUT_AVAILABLE) {
-      for (let i = messages.length - 1; i >= 0 && includedImgs.size < MAX_CHAT_IMAGES; i--) {
+      // Carry the newest attachments that fit, then render in their original order.
+      mediaHistory: for (let i = messages.length - 1; i >= 0 && includedImgs.size < MAX_CHAT_IMAGES; i--) {
         const m = messages[i];
         if (!m || m.role !== "user") continue;
         const imgs = getMsgImages(m);
         for (let j = imgs.length - 1; j >= 0 && includedImgs.size < MAX_CHAT_IMAGES; j--) {
-          if (imgs[j] && imgs[j].dataUrl) includedImgs.add(imgs[j]);
+          if (!imgs[j] || !imgs[j].dataUrl) continue;
+          if (imgs[j].video && !VIDEO_INPUT_AVAILABLE) continue;
+          if (!mediaFits([...includedImgs, imgs[j]])) break mediaHistory;
+          includedImgs.add(imgs[j]);
         }
       }
     }
@@ -2854,9 +2999,11 @@
         const fallbackTags = [];
         for (const im of imgs) {
           if (includedImgs.has(im)) {
-            parts.push({ type: "image_url", image_url: { url: im.dataUrl } });
+            const part = mediaPart(im);
+            mediaBindings.push([part, im]);
+            parts.push(part);
           } else if (im) {
-            fallbackTags.push(im.name ? `[Attached image: ${im.name}]` : "[Attached image]");
+            fallbackTags.push(im.video ? "[Earlier video omitted]" : im.name ? `[Attached image: ${im.name}]` : "[Attached image]");
           }
         }
         const combinedTxt = [fallbackTags.join("\n"), txt].filter(Boolean).join("\n");
@@ -2879,6 +3026,8 @@
     const body = {
       model: modelName,
       messages: reqMsgs,
+      session_id: activeSessionId,
+      return_media_refs: true,
       stream: true,
       stream_options: { include_usage: true },
       temperature: temp,
@@ -2889,7 +3038,8 @@
       body.top_k = 20;
       body.presence_penalty = thinking ? 0.0 : 1.5;
     }
-    if (MAX_TOKENS_CAP > 0) {
+    const hasVideo = Array.from(includedImgs).some(im => im.video);
+    if (MAX_TOKENS_CAP > 0 && !hasVideo) {
       body.max_tokens = MAX_TOKENS_CAP;
     }
     if (WEB_SEARCH_AVAILABLE && webSearchEnabled) {
@@ -2899,10 +3049,11 @@
     const hasActiveImage = includedImgs.size > 0;
     const activeImgReady = hasActiveImage && Array.from(includedImgs).every((im) => im.preencodeState === "ready");
     const showEncoding = hasActiveImage && !activeImgReady;
-    statusEl.textContent = showEncoding ? "Processing image..." : "Generating...";
+    const processingLabel = hasVideo ? "Processing video..." : "Processing image...";
+    statusEl.textContent = showEncoding ? processingLabel : "Generating...";
     const view = addAssistantMsg();
     if (showEncoding) {
-      view.mdEl.innerHTML = '<span style="color:var(--muted)">Processing image...</span>';
+      view.mdEl.innerHTML = `<span style="color:var(--muted)">${processingLabel}</span>`;
     }
 
     let thinkText = "";
@@ -2956,15 +3107,39 @@
     };
 
     try {
-      const resp = await fetch("/v1/chat/completions", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "X-Priority": "high" },
-        body: JSON.stringify(body),
-        signal: aborter.signal,
-      });
-      if (!resp.ok) throw new Error(await formatHttpError(resp));
-
-      const reader = resp.body.getReader();
+      const signal = aborter.signal;
+      const cancelUploads = () => includedImgs.forEach(im => im._aborter?.abort());
+      signal.addEventListener("abort", cancelUploads, { once: true });
+      const progressTimer = setInterval(() => {
+        const clip = Array.from(includedImgs).find(im => im.video && im.preencodeState === "encoding");
+        if (!clip) return;
+        const elapsed = (performance.now() - clip.preencodeStart) / 1000;
+        const pct = Math.max(clip.preencodePct, calcImageProgress(elapsed, clip.preencodeEstSec));
+        statusEl.textContent = encodingLabel(clip, elapsed, pct);
+      }, 200);
+      try {
+        await Promise.all(Array.from(includedImgs, im => im.preencodePromise));
+      } finally {
+        clearInterval(progressTimer);
+        signal.removeEventListener("abort", cancelUploads);
+      }
+      let retried = false;
+      async function openStream(inline) {
+        for (const [part, im] of mediaBindings) Object.assign(part, mediaPart(im, inline));
+        const resp = await fetch("/v1/chat/completions", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Priority": "high" },
+          body: JSON.stringify(body),
+          signal,
+        });
+        if (resp.status === 409 && !inline && mediaBindings.length) {
+          retried = true;
+          return openStream(true);
+        }
+        if (!resp.ok) throw new Error(await formatHttpError(resp));
+        return resp.body.getReader();
+      }
+      let reader = await openStream(false);
       const dec = new TextDecoder();
       let buf = "";
 
@@ -2976,6 +3151,11 @@
         while ((nl = buf.indexOf("\n")) !== -1) {
           const line = buf.slice(0, nl).trim();
           buf = buf.slice(nl + 1);
+          if (line.startsWith(": video frames=")) {
+            const count = Number(line.split("=")[1]);
+            statusEl.textContent = `Processing video… ${count} frames sampled`;
+            continue;
+          }
           if (line.startsWith(": queued")) {
             const m = line.match(/pos=(\d+)/);
             const label = m ? `Waiting in queue (#${m[1]}) — please hold on...` : "Waiting in queue — please hold on...";
@@ -2997,7 +3177,28 @@
           const payload = line.slice(5).trim();
           if (payload === "[DONE]") continue;
           const ev = JSON.parse(payload);
-          if (ev.error) throw new Error(ev.error.message || JSON.stringify(ev.error));
+          if (ev.media_refs) {
+            for (const [, im] of mediaBindings) {
+              const ref = ev.media_refs[im.attachmentId];
+              if (ref) im.mediaRef = ref;
+            }
+            continue;
+          }
+          if (ev.error) {
+            if (ev.error.code === "media_cache_miss" && !retried && !contentText && !thinkText && !searchEvents.length) {
+              retried = true;
+              await reader.cancel();
+              reader = await openStream(true);
+              buf = "";
+              break;
+            }
+            // A rejected upload must not block subsequent text-only follow-ups.
+            const last = messages.length - 1;
+            if (ev.error.code === "invalid_media" && messages[last]?.role === "user") {
+              messages[last] = stripVolatileFromMessage(messages[last]);
+            }
+            throw new Error(ev.error.message || JSON.stringify(ev.error));
+          }
           if (ev.web_search) {
             activeSearchQuery = "";
             searchEvents = sanitizeSearches([...searchEvents, ev.web_search]);
@@ -3019,9 +3220,9 @@
             if (c) contentText += c;
             scheduleFlush();
           } else if (showEncoding && statusEl.textContent.startsWith("Waiting in queue")) {
-            statusEl.textContent = "Processing image...";
+            statusEl.textContent = processingLabel;
             if (!thinkText && !contentText) {
-              view.mdEl.innerHTML = '<span style="color:var(--muted)">Processing image...</span>';
+              view.mdEl.innerHTML = `<span style="color:var(--muted)">${processingLabel}</span>`;
             }
           } else if (!showEncoding && statusEl.textContent !== "Generating...") {
             statusEl.textContent = "Generating...";
@@ -3049,6 +3250,7 @@
         const l = streamTimings;
         const cached = Math.max(0, (l.prompt_tokens || 0) - (l.prompt_processed || 0));
         parts.push(`prompt ${l.prompt_processed} new` + (cached ? ` / ${cached} cached` : "") + ` (${Number(l.prompt_s || 0).toFixed(2)}s)`);
+        if (l.visual_tokens) parts.push(`visual ${l.visual_tokens}/${l.visual_token_limit} tok (images ${l.image_tokens}, video ${l.video_tokens})`);
         parts.push(`out ${l.completion_tokens} tok @ ${Number(l.gen_tok_s || 0).toFixed(1)} tok/s`);
         if (l.spec_drafted > 0) parts.push(`spec ${l.spec_accepted}/${l.spec_drafted} (${Math.round((100 * l.spec_accepted) / l.spec_drafted)}%)`);
         sessionLastTiming = l;
@@ -3235,10 +3437,10 @@
     btnImage.addEventListener("click", () => {
       if (!busy && IMAGE_INPUT_AVAILABLE) imgFileEl.click();
     });
-    imgFileEl.addEventListener("change", () => {
+    imgFileEl.addEventListener("change", async () => {
       const files = Array.from(imgFileEl.files || []);
       imgFileEl.value = "";
-      for (const f of files) loadImageFile(f);
+      for (const f of files) await loadImageFile(f);
     });
     btnImgX.addEventListener("click", () => {
       if (!busy) clearPendingImage();
@@ -3249,20 +3451,20 @@
         closeLightbox();
       }
     });
-    document.addEventListener("paste", (e) => {
+    document.addEventListener("paste", async (e) => {
       if (!IMAGE_INPUT_AVAILABLE || busy) return;
       const items = e.clipboardData && e.clipboardData.items;
       if (!items) return;
       const pastedImgs = [];
       for (const item of items) {
-        if (item.kind === "file" && item.type && item.type.startsWith("image/")) {
+        if (item.kind === "file" && item.type && (item.type.startsWith("image/") || (VIDEO_INPUT_AVAILABLE && item.type === "video/mp4"))) {
           const f = item.getAsFile();
           if (f) pastedImgs.push(f);
         }
       }
       if (pastedImgs.length) {
         e.preventDefault();
-        for (const f of pastedImgs) loadImageFile(f);
+        for (const f of pastedImgs) await loadImageFile(f);
       }
     });
     if (appMainEl && footerEl) {
@@ -3284,18 +3486,18 @@
         dragDepth = Math.max(0, dragDepth - 1);
         if (dragDepth === 0) footerEl.classList.remove("composer-drop");
       });
-      appMainEl.addEventListener("drop", (e) => {
+      appMainEl.addEventListener("drop", async (e) => {
         dragDepth = 0;
         footerEl.classList.remove("composer-drop");
         if (!IMAGE_INPUT_AVAILABLE || busy) return;
         const files = e.dataTransfer && e.dataTransfer.files;
         if (!files || !files.length) return;
         const imgFiles = Array.from(files).filter(
-          (f) => (f.type && f.type.startsWith("image/")) || /\.(png|jpe?g|webp|gif|bmp)$/i.test(f.name || "")
+          (f) => (VIDEO_INPUT_AVAILABLE && f.type === "video/mp4") || (f.type && f.type.startsWith("image/")) || /\.(png|jpe?g|webp|gif|bmp)$/i.test(f.name || "")
         );
         if (imgFiles.length) {
           e.preventDefault();
-          for (const f of imgFiles) loadImageFile(f);
+          for (const f of imgFiles) await loadImageFile(f);
         }
       });
     }
