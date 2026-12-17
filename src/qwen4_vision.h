@@ -29,10 +29,12 @@ public:
     VisionEncoder(const VisionEncoder &) = delete;
     VisionEncoder & operator=(const VisionEncoder &) = delete;
 
-    // Decode PNG/JPEG bytes, preprocess on CPU, run GPU ViT + merger, and copy float32 embeddings
+    // With pair_w and pair_h, bytes holds two contiguous RGB24 frames already aligned
+    // to the patch grid. Otherwise decode PNG/JPEG bytes, preprocess on CPU, run GPU ViT + merger, and copy float32 embeddings
     // ([(*out_w) * (*out_h)][proj_dim()]) into `out_rows`. Throws std::runtime_error on failure.
     void encode(const unsigned char * bytes, size_t len, float * out_rows, size_t capacity,
-                uint32_t * out_w, uint32_t * out_h);
+                uint32_t * out_w, uint32_t * out_h,
+                uint32_t pair_w = 0, uint32_t pair_h = 0);
 
     int proj_dim() const { return proj_dim_; }
     int max_tokens() const { return max_tokens_; }

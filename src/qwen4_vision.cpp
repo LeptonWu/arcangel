@@ -816,19 +816,27 @@ void VisionEncoder::init(const std::string & mmproj_path, void * ext_scratch, si
 
         patch_w_bytes_ = (size_t) patch_in * n_embd_ * sizeof(uint16_t);
         {
-            uint8_t * pw_dst = vram_weights_ ? alloc_dev_buf(patch_w_bytes_) : (uint8_t *) alloc_host_buf(patch_w_bytes_);
-            std::vector<uint16_t> merged((size_t) patch_in * n_embd_);
+            uint8_t * pw_dst = vram_weights_ ? alloc_dev_buf(3 * patch_w_bytes_) : (uint8_t *) alloc_host_buf(3 * patch_w_bytes_);
+            // Keep the still-image projection, followed by [W0 | W1] per output channel.
+            // Concatenating the two RGB patches along K lets one GEMM do temporal merging.
+            const size_t count = (size_t) patch_in * n_embd_;
+            std::vector<uint16_t> merged(3 * count);
             const uint16_t * p0 = (const uint16_t *) pw0.data;
             const uint16_t * p1 = (const uint16_t *) pw1.data;
-            for (size_t i = 0; i < merged.size(); ++i)
+            for (size_t i = 0; i < count; ++i)
                 merged[i] = f32_to_half_bits(half_to_f32(p0[i]) + half_to_f32(p1[i]));
+            for (int k = 0; k < n_embd_; ++k) {
+                auto * row = merged.data() + count + 2 * k * patch_in;
+                std::memcpy(row, p0 + k * patch_in, patch_in * sizeof(uint16_t));
+                std::memcpy(row + patch_in, p1 + k * patch_in, patch_in * sizeof(uint16_t));
+            }
             f.release(pw0.data, pw0.n_bytes);
             f.release(pw1.data, pw1.n_bytes);
             if (vram_weights_) {
-                q_.memcpy(pw_dst, merged.data(), patch_w_bytes_).wait();
+                q_.memcpy(pw_dst, merged.data(), 3 * patch_w_bytes_).wait();
                 patch_w_dev_ = pw_dst;
             } else {
-                std::memcpy(pw_dst, merged.data(), patch_w_bytes_);
+                std::memcpy(pw_dst, merged.data(), 3 * patch_w_bytes_);
                 patch_w_host_ = pw_dst;
             }
         }
@@ -955,7 +963,7 @@ void VisionEncoder::init(const std::string & mmproj_path, void * ext_scratch, si
         }
 
         // Allocate pinned host staging for per-image CPU->GPU inputs.
-        patches_h_host_ = (uint16_t *) alloc_host_buf((size_t) max_n_pos_ * patch_in * sizeof(uint16_t));
+        patches_h_host_ = (uint16_t *) alloc_host_buf((size_t) max_n_pos_ * 2 * patch_in * sizeof(uint16_t));
         pos_host_ = (float *) alloc_host_buf((size_t) max_n_pos_ * n_embd_ * sizeof(float));
         pos_yx_host_ = (int32_t *) alloc_host_buf((size_t) max_n_pos_ * 2 * sizeof(int32_t));
 
@@ -963,13 +971,13 @@ void VisionEncoder::init(const std::string & mmproj_path, void * ext_scratch, si
         attn_qt_ = std::min(max_n_pos_, 1024);
         ffn_chunk_ = std::min(max_n_pos_, 2048);
 
-        w_stage_bytes_ = vram_weights_ ? 0 : std::max({2 * align256(layer_bytes_), align256(mm_bytes_), align256(patch_w_bytes_)});
+        w_stage_bytes_ = vram_weights_ ? 0 : std::max({2 * align256(layer_bytes_), align256(mm_bytes_), align256(2 * patch_w_bytes_)});
         const size_t x_res_bytes = align256((size_t) max_n_pos_ * n_embd_ * sizeof(float));
         const size_t pos_yx_bytes = align256((size_t) max_n_pos_ * 2 * sizeof(int32_t));
 
         // Stage 0: Patch embedding
         off_patches_h_ = 0;
-        off_patch_f32_ = align256(off_patches_h_ + (size_t) max_n_pos_ * patch_in * sizeof(sycl::half));
+        off_patch_f32_ = align256(off_patches_h_ + (size_t) max_n_pos_ * 2 * patch_in * sizeof(sycl::half));
         const size_t need_patch = off_patch_f32_ + (size_t) max_n_pos_ * n_embd_ * sizeof(float);
 
         // Stage 1: Attention (tiled query scores, non-overlapping qkv_h / S_f32 / Ph_f16)
@@ -1034,7 +1042,7 @@ void VisionEncoder::init(const std::string & mmproj_path, void * ext_scratch, si
                      "qwen4_vision: GPU encoder ready (%d layers, embd=%d, %s weights %.1f MiB, %s scratch %.1f MiB)\n",
                      n_layer_, n_embd_,
                      vram_weights_ ? "VRAM" : "pinned-host streaming",
-                     (double) (patch_w_bytes_ + (size_t) n_layer_ * layer_bytes_ + mm_bytes_) / (1024.0 * 1024.0),
+                     (double) (3 * patch_w_bytes_ + (size_t) n_layer_ * layer_bytes_ + mm_bytes_) / (1024.0 * 1024.0),
                      scratch_owned_ ? "dedicated" : "borrowed",
                      (double) scratch_need_ / (1024.0 * 1024.0));
     } catch (...) {
@@ -1044,10 +1052,16 @@ void VisionEncoder::init(const std::string & mmproj_path, void * ext_scratch, si
 }
 
 void VisionEncoder::encode(const unsigned char * bytes, size_t len, float * out_rows, size_t capacity,
-                           uint32_t * out_w, uint32_t * out_h) {
+                           uint32_t * out_w, uint32_t * out_h, uint32_t pair_w, uint32_t pair_h) {
     if (!bytes || !len || !out_rows || !out_w || !out_h)
         throw std::runtime_error("qwen4 vision: invalid input or output buffer");
-    if (!has_valid_image_magic(bytes, len))
+    const bool video = pair_w || pair_h;
+    const int align_size = patch_size_ * n_merge_;
+    if (video && (!pair_w || !pair_h || pair_w % align_size || pair_h % align_size ||
+                  uint64_t(pair_w) * pair_h > uint64_t(max_tokens_) * align_size * align_size ||
+                  len != size_t(pair_w) * pair_h * 6))
+        throw std::runtime_error("qwen4 vision: invalid RGB24 frame pair");
+    if (!video && !has_valid_image_magic(bytes, len))
         throw std::runtime_error("qwen4 vision: invalid still image");
 
     using Clock = std::chrono::steady_clock;
@@ -1062,21 +1076,25 @@ void VisionEncoder::encode(const unsigned char * bytes, size_t len, float * out_
     const Clock::time_point t_start = prof_on ? Clock::now() : Clock::time_point {};
 
     WuffsImageGuard decoded;
-    int src_w = 0, src_h = 0;
-    decoded.data = wuffs_image_load_rgb_from_memory(bytes, len, &src_w, &src_h);
-    if (!decoded.data || src_w <= 0 || src_h <= 0)
-        throw std::runtime_error("qwen4 vision: failed to decode still image");
+    int src_w = pair_w, src_h = pair_h;
+    if (!video) {
+        decoded.data = wuffs_image_load_rgb_from_memory(bytes, len, &src_w, &src_h);
+        if (!decoded.data || src_w <= 0 || src_h <= 0)
+            throw std::runtime_error("qwen4 vision: failed to decode still image");
+    }
     const Clock::time_point t_after_decode = prof_on ? Clock::now() : Clock::time_point {};
 
-    const int align_size = patch_size_ * n_merge_;
-    const int64_t patch_area = static_cast<int64_t>(align_size) * align_size;
-    const auto [w_bar, h_bar] = smart_resize(src_w, src_h, align_size,
-                                             static_cast<int64_t>(min_tokens_) * patch_area,
-                                             static_cast<int64_t>(max_tokens_) * patch_area);
-    const std::vector<uint8_t> resized = resize_bicubic_pillow(decoded.data, src_w, src_h, w_bar, h_bar);
-    // Free original decoded image early before GPU work if huge.
-    wuffs_image_free(decoded.data);
-    decoded.data = nullptr;
+    int w_bar = src_w, h_bar = src_h;
+    std::vector<uint8_t> resized;
+    if (!video) {
+        const int64_t patch_area = static_cast<int64_t>(align_size) * align_size;
+        const auto size = smart_resize(src_w, src_h, align_size, min_tokens_ * patch_area, max_tokens_ * patch_area);
+        w_bar = size.first;
+        h_bar = size.second;
+        resized = resize_bicubic_pillow(decoded.data, src_w, src_h, w_bar, h_bar);
+        wuffs_image_free(decoded.data);
+        decoded.data = nullptr;
+    }
     const Clock::time_point t_after_resize = prof_on ? Clock::now() : Clock::time_point {};
 
     const int nx_p = w_bar / patch_size_;
@@ -1091,7 +1109,8 @@ void VisionEncoder::encode(const unsigned char * bytes, size_t len, float * out_
         throw std::runtime_error("qwen4 vision: output buffer too small");
 
     // Extract patches and bilinearly interpolated 2D position embeddings (+ patch_bias) in 2x2 merge order.
-    const int patch_in = 3 * patch_size_ * patch_size_;
+    const int channels = video ? 6 : 3;
+    const int patch_in = channels * patch_size_ * patch_size_;
     const int kw = patch_size_;
     const int kh = patch_size_;
     const float inv255_std[3] = {
@@ -1111,7 +1130,7 @@ void VisionEncoder::encode(const unsigned char * bytes, size_t len, float * out_
     const float sf1 = (ny_p > 1 && n_per_side_ > 1) ? static_cast<float>(ny_p - 1) / (n_per_side_ - 1)
                                                     : static_cast<float>(ny_p) / n_per_side_;
 
-    const uint8_t * img_rgb = resized.data();
+    const uint8_t * img_rgb = video ? bytes : resized.data();
     auto work_patch_pos = [&](int ty0, int ty1) {
         for (int ty = ty0; ty < ty1; ++ty) {
             for (int tx = 0; tx < grid_w; ++tx) {
@@ -1127,12 +1146,14 @@ void VisionEncoder::encode(const unsigned char * bytes, size_t len, float * out_
                         uint16_t * pdst = patches_h_host_ + static_cast<size_t>(tok_idx) * patch_in;
                         const int px0 = xp * kw;
                         const int py0 = yp * kh;
-                        for (int c = 0; c < 3; ++c) {
+                        for (int ch = 0; ch < channels; ++ch) {
+                            const int c = ch % 3;
+                            const auto * frame = img_rgb + (ch / 3) * size_t(w_bar) * h_bar * 3;
                             const float m = inv255_std[c];
                             const float b = bias_norm[c];
-                            uint16_t * cdst = pdst + static_cast<size_t>(c) * (kh * kw);
+                            uint16_t * cdst = pdst + static_cast<size_t>(ch) * (kh * kw);
                             for (int iy = 0; iy < kh; ++iy) {
-                                const uint8_t * prow = img_rgb + (static_cast<size_t>(py0 + iy) * w_bar + px0) * 3 + c;
+                                const uint8_t * prow = frame + (static_cast<size_t>(py0 + iy) * w_bar + px0) * 3 + c;
                                 for (int ix = 0; ix < kw; ++ix) {
                                     cdst[iy * kw + ix] = f32_to_half_bits(static_cast<float>(prow[ix * 3]) * m + b);
                                 }
@@ -1262,6 +1283,8 @@ void VisionEncoder::encode(const unsigned char * bytes, size_t len, float * out_
 
     Clock::time_point t_wall = prof_wall ? t_gpu0 : Clock::time_point {};
 
+    const size_t patch_offset = video ? patch_w_bytes_ : 0;
+    const size_t patch_bytes = video ? 2 * patch_w_bytes_ : patch_w_bytes_;
     // GPU Stage 0: Upload inputs + Patch Embedding GEMM -> x_res_dev_.
     sycl::event patch_done_ev;
     {
@@ -1272,9 +1295,9 @@ void VisionEncoder::encode(const unsigned char * bytes, size_t len, float * out_
         rec_gpu(ST_H2D_IN, -1, q_.memcpy(pos_yx_dev_, pos_yx_host_, static_cast<size_t>(n_pos) * 2 * sizeof(int32_t)));
         const sycl::half * pw = nullptr;
         if (vram_weights_) {
-            pw = reinterpret_cast<const sycl::half *>(patch_w_dev_);
+            pw = reinterpret_cast<const sycl::half *>(patch_w_dev_ + patch_offset);
         } else {
-            rec_gpu(ST_W_COPY_Q, -1, q_.memcpy(w_stage_dev_, patch_w_host_, patch_w_bytes_));
+            rec_gpu(ST_W_COPY_Q, -1, q_.memcpy(w_stage_dev_, patch_w_host_ + patch_offset, patch_bytes));
             pw = reinterpret_cast<const sycl::half *>(w_stage_dev_);
         }
         rec_gpu(ST_PATCH_GEMM, -1,
@@ -1503,7 +1526,7 @@ void VisionEncoder::encode(const unsigned char * bytes, size_t len, float * out_
              2 * sizeof(int32_t));
         const size_t d2h_bytes = static_cast<size_t>(n_tokens) * proj_dim_ * sizeof(float);
         const size_t q_copy_bytes = vram_weights_ ? 0 :
-            (patch_w_bytes_ + (sync_copy_ ? static_cast<size_t>(n_layer_) * layer_bytes_ : 0) + mm_bytes_);
+            (patch_bytes + (sync_copy_ ? static_cast<size_t>(n_layer_) * layer_bytes_ : 0) + mm_bytes_);
 
         std::array<double, ST_COUNT> st_bytes {};
         st_bytes[ST_H2D_IN] = static_cast<double>(h2d_bytes);

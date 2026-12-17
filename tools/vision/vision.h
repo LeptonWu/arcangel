@@ -20,6 +20,10 @@ void ink_vision_free(ink_vision * vision);
 int ink_vision_process(ink_vision * vision, const unsigned char * bytes, size_t length,
                        float * rows, size_t capacity, uint32_t * width, uint32_t * height);
 
+// Two contiguous RGB24 frames with identical, 32-aligned dimensions.
+int ink_vision_process_pair(ink_vision * vision, const unsigned char * bytes, size_t length, uint32_t w, uint32_t h,
+                       float * rows, size_t capacity, uint32_t * width, uint32_t * height);
+
 #ifdef __cplusplus
 }
 #endif

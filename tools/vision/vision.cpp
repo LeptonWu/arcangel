@@ -83,22 +83,35 @@ ink_vision * ink_vision_init(const char * model, const char * projector, int thr
     return nullptr;
 }
 
-int ink_vision_process(ink_vision * vision, const unsigned char * bytes, size_t length,
+static int process(ink_vision * vision, const unsigned char * bytes, size_t length, uint32_t w, uint32_t h,
                        float * rows, size_t capacity, uint32_t * width, uint32_t * height) {
     error_message[0] = 0;
     try {
         if (!vision || !bytes || !length || !rows || !width || !height)
             throw std::runtime_error("invalid image input or output buffer");
         auto * ctx = vision->ctx.get();
-        auto image = mtmd_helper_bitmap_init_from_buf(ctx, bytes, length, false,
-                                                       mtmd_helper_init_opt_default());
-        mtmd::bitmap bitmap(image.bitmap);
-        if (!image.bitmap || image.video_ctx) throw std::runtime_error("invalid still image");
-        const mtmd_bitmap * bmp = image.bitmap;
-        const char * marker = mtmd_default_marker();
-        mtmd_input_text prompt{marker, std::strlen(marker), false, true};
+        mtmd::bitmaps frames;
+        std::string markers = mtmd_default_marker();
+        if (w || h) {
+            if (!w || !h || w % 32 || h % 32 || uint64_t(w) * h > 1024 * 1024 ||
+                length != size_t(w) * h * 6)
+                throw std::runtime_error("invalid RGB24 video pair");
+            for (int i = 0; i < 2; ++i) {
+                auto & frame = frames.entries.emplace_back(w, h, bytes + i * (length / 2));
+                mtmd_bitmap_set_mergeable(frame.ptr.get(), true);
+                mtmd_bitmap_set_is_video(frame.ptr.get(), true);
+            }
+            markers += mtmd_default_marker();
+        } else {
+            auto image = mtmd_helper_bitmap_init_from_buf(ctx, bytes, length, false,
+                                                          mtmd_helper_init_opt_default());
+            frames.entries.emplace_back(image.bitmap);
+            if (!image.bitmap || image.video_ctx) throw std::runtime_error("invalid still image");
+        }
+        auto bitmaps = frames.c_ptr();
+        mtmd_input_text prompt{markers.c_str(), markers.size(), false, true};
         mtmd::input_chunks chunks(mtmd_input_chunks_init());
-        if (mtmd_tokenize(ctx, chunks.ptr.get(), &prompt, &bmp, 1) || chunks.size() != 3)
+        if (mtmd_tokenize(ctx, chunks.ptr.get(), &prompt, bitmaps.data(), bitmaps.size()) || chunks.size() != 3)
             throw std::runtime_error("expected one image between vision markers");
         const auto * chunk = mtmd_input_chunks_get(chunks.ptr.get(), 1);
         const auto * tokens = mtmd_input_chunk_get_tokens_image(chunk);
@@ -125,4 +138,18 @@ int ink_vision_process(ink_vision * vision, const unsigned char * bytes, size_t 
         std::snprintf(error_message, sizeof(error_message), "vision processing failed");
     }
     return -1;
+}
+
+int ink_vision_process(ink_vision * vision, const unsigned char * bytes, size_t length,
+                       float * rows, size_t capacity, uint32_t * width, uint32_t * height) {
+    return process(vision, bytes, length, 0, 0, rows, capacity, width, height);
+}
+
+int ink_vision_process_pair(ink_vision * vision, const unsigned char * bytes, size_t length, uint32_t w, uint32_t h,
+                       float * rows, size_t capacity, uint32_t * width, uint32_t * height) {
+    if (!w || !h) {
+        std::snprintf(error_message, sizeof(error_message), "missing video dimensions");
+        return -1;
+    }
+    return process(vision, bytes, length, w, h, rows, capacity, width, height);
 }

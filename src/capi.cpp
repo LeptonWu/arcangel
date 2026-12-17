@@ -792,6 +792,17 @@ int ink_qwen4_vision_encode(void * hp, const unsigned char * bytes, size_t lengt
     });
 }
 
+int ink_qwen4_vision_encode_pair(void * hp, const unsigned char * bytes, size_t length, uint32_t w, uint32_t frame_h,
+                            float * rows, size_t capacity, uint32_t * width, uint32_t * height) {
+    return guarded([&] {
+        auto * h = (Handle *) hp;
+        if (!h || !h->q4v) throw std::runtime_error("GPU vision encoder is not loaded");
+        if (!w || !frame_h) throw std::runtime_error("missing video dimensions");
+        h->q4v->encode(bytes, length, rows, capacity, width, height, w, frame_h);
+        return 0;
+    });
+}
+
 void * ink_vision_gpu_open(const char * mmproj_path) {
     try {
         if (!mmproj_path || !*mmproj_path) throw std::runtime_error("missing mmproj path");
