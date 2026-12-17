@@ -9,8 +9,11 @@ from dataclasses import dataclass
 
 MAX_GROUPS = 768
 MAX_TOKENS = 96 * 1024
+SESSION_TOKENS = MAX_TOKENS
 MAX_BYTES = 64 * 1024 * 1024  # exclusive, before base64 encoding
+MAX_ATTACHMENTS = 15
 PREFIX = "data:video/mp4;base64,"
+MAX_URI = len("data:image/jpeg;base64,") + 4 * ((MAX_BYTES + 2) // 3)
 
 
 class VideoInputError(ValueError):
@@ -34,6 +37,54 @@ class FramePair:
 def check_media_bytes(total):
     if total >= MAX_BYTES:
         raise VideoInputError("combined attachments must be smaller than 64 MiB")
+
+
+def is_video(source):
+    return source.startswith(PREFIX)
+
+
+def inline_bytes(media):
+    return sum(len(source) for _, _, source in media if isinstance(source, str))
+
+
+def media_size(uri):
+    length = len(uri) - uri.index(",") - 1
+    if not length or length % 4:
+        raise VideoInputError("invalid base64 attachment")
+    return length // 4 * 3 - int(uri.endswith("=")) - int(uri.endswith("=="))
+
+
+def find_media(body, enabled):
+    """Return ordered (message, part, source) triples for MP4 requests."""
+    parts = [(i, j, msg.get("role"), part)
+             for i, msg in enumerate(body.get("messages") or [])
+             if isinstance(msg, dict) and isinstance(msg.get("content"), list)
+             for j, part in enumerate(msg["content"])
+             if isinstance(part, dict) and part.get("type") != "text"]
+    has_video = any(p.get("type") == "video_url" for _, _, _, p in parts)
+    if not has_video:
+        return []
+    if not enabled:
+        raise VideoInputError("video input requires Qwen4 with video support")
+    limit = MAX_ATTACHMENTS
+    if len(parts) > limit:
+        raise VideoInputError(f"at most {limit} attachments")
+    media = []
+    total = 0
+    for i, j, role, part in parts:
+        kind = part.get("type")
+        if role != "user" or kind not in ("image_url", "image", "video_url"):
+            raise VideoInputError("only user images and MP4 videos may be combined")
+        video = kind == "video_url"
+        field = part.get("video_url" if video else "image_url")
+        uri = field.get("url") if isinstance(field, dict) else None
+        prefixes = (PREFIX,) if video else ("data:image/png;base64,", "data:image/jpeg;base64,")
+        if not isinstance(uri, str) or not uri.startswith(prefixes):
+            raise VideoInputError("expected a base64 MP4" if video else "expected a base64 PNG or JPEG")
+        total += media_size(uri)
+        media.append((i, j, uri))
+    check_media_bytes(total)
+    return media
 
 
 _FRAME = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int64)
@@ -117,6 +168,15 @@ def pair_frames(w, h, frames, times=None):
     return pairs
 
 
+def replace_clip(body, video, parts):
+    i, j, _ = video
+    messages = list(body["messages"])
+    content = list(messages[i]["content"])
+    content[j:j + 1] = parts
+    messages[i] = dict(messages[i], content=content)
+    return dict(body, messages=messages)
+
+
 def decode_pairs(uri, **options):
     pairs = decode(uri, **options)
     # One merged grid has no second time position. Preserve both endpoints
@@ -128,3 +188,35 @@ def decode_pairs(uri, **options):
         pairs = [FramePair(pair.width, pair.height, frame * 2, midpoint=k * 2 * pair.midpoint)
                  for k, frame in enumerate((pair.rgb[:half], pair.rgb[half:]))]
     return pairs
+
+
+def with_timestamps(body, video, times):
+    parts = []
+    for midpoint in times:
+        stamp = round(midpoint, 3)
+        parts.extend([{"type": "text", "text": f"<{stamp} seconds>"},
+                      {"type": "video"}])
+    return replace_clip(body, video, parts)
+
+
+def image_parts(body):
+    # Called only after extract_images has validated the still-only request.
+    return [(i, j, part["image_url"]["url"])
+            for i, msg in enumerate(body.get("messages") or [])
+            if isinstance(msg, dict) and isinstance(msg.get("content"), list)
+            for j, part in enumerate(msg["content"])
+            if isinstance(part, dict) and part.get("type") in ("image", "image_url")]
+
+
+def attachment_keys(body, media):
+    """Charge a repeated attachment once per occurrence, even when bytes match."""
+    counts, keys = {}, {}
+    for i, j, uri in media:
+        ident = body["messages"][i]["content"][j].get("attachment_id", "")
+        if not isinstance(ident, str) or len(ident) > 128:
+            raise VideoInputError("invalid attachment_id")
+        digest = hashlib.sha256(uri.encode()).digest()
+        pair = digest, ident
+        counts[pair] = counts.get(pair, 0) + 1
+        keys[i, j] = (*pair, counts[pair])
+    return keys

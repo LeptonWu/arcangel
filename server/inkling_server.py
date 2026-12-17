@@ -28,7 +28,8 @@ import sys
 import threading
 import time
 import uuid
-from collections import deque
+from collections import OrderedDict, deque
+from itertools import groupby
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -38,9 +39,9 @@ from jinja2.sandbox import ImmutableSandboxedEnvironment
 from tokenizers import Tokenizer
 
 try:
-    from . import prompt_filter, web_search, qwen4_image
+    from . import prompt_filter, web_search, qwen4_image, qwen4_video
 except ImportError:
-    import qwen4_image
+    import qwen4_image, qwen4_video
     import prompt_filter
     import web_search
 
@@ -113,6 +114,7 @@ class Engine:
             L.ink_prefill_image.argtypes = [ctypes.c_void_p, i32p, ctypes.c_int, ctypes.c_int,
                                             ctypes.c_int, ctypes.c_int, f32p, f32p]
         self.has_multi_image = hasattr(L, "ink_prefill_images")
+        self.max_image_spans = L.ink_max_image_spans() if hasattr(L, "ink_max_image_spans") else 16
         if self.has_multi_image:
             L.ink_prefill_images.argtypes = [ctypes.c_void_p, i32p, ctypes.c_int, ctypes.c_int,
                                              i32p, i32p, i32p, ctypes.c_int, f32p, f32p]
@@ -127,6 +129,10 @@ class Engine:
                 ctypes.c_size_t, u32p, u32p,
             ]
             L.ink_qwen4_vision_encode.restype = ctypes.c_int
+            if hasattr(L, "ink_qwen4_vision_encode_pair"):
+                types = L.ink_qwen4_vision_encode.argtypes
+                L.ink_qwen4_vision_encode_pair.argtypes = types[:3] + [ctypes.c_uint32] * 2 + types[3:]
+                L.ink_qwen4_vision_encode_pair.restype = ctypes.c_int
         L.ink_step.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.c_int, f32p]
         L.ink_step_argmax.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.c_int]
         L.ink_step_argmax.restype = ctypes.c_int
@@ -452,12 +458,20 @@ class Engine:
     def encode_image(self, image):
         rows = np.empty((1024, 2048), dtype=np.float32)
         width, height = ctypes.c_uint32(), ctypes.c_uint32()
-        self.check(self.lib.ink_qwen4_vision_encode(
-            self.h, image, len(image), rows, rows.size, ctypes.byref(width), ctypes.byref(height)))
+        out = rows, rows.size, ctypes.byref(width), ctypes.byref(height)
+        if isinstance(image, qwen4_video.FramePair):
+            if not hasattr(self.lib, "ink_qwen4_vision_encode_pair"):
+                raise ValueError("rebuild libinkling.so for video input")
+            self.check(self.lib.ink_qwen4_vision_encode_pair(
+                self.h, image.rgb, len(image.rgb), image.width, image.height, *out))
+        else:
+            self.check(self.lib.ink_qwen4_vision_encode(self.h, image, len(image), *out))
         count = int(width.value) * int(height.value)
         if not 0 < count <= len(rows):
             raise ValueError("invalid image embedding shape")
-        return int(width.value), int(height.value), rows[:count]
+        # A short view would retain the full 8 MiB scratch allocation per video grid.
+        result = rows[:count]
+        return int(width.value), int(height.value), result.copy() if count < len(rows) else result
 
     def load_prompt(self, toks, images=None):
         """Bring the engine to the state after `toks` (and optional `images`), reusing KV when safe."""
@@ -1335,7 +1349,8 @@ class Server:
             use_cpu_vision = os.environ.get("ARCANGEL_VISION_CPU", "") == "1"
             if not use_cpu_vision and getattr(self.eng, "has_gpu_vision", False):
                 self.eng.load_vision(self.mmproj)
-                self.vision = qwen4_image.GpuVision(self.eng.encode_image)
+                self.vision = qwen4_image.GpuVision(
+                    self.eng.encode_image, supports_video=hasattr(self.eng.lib, "ink_qwen4_vision_encode_pair"))
                 print("vision: GPU encoder active", flush=True)
             else:
                 vision_lib = lib.absolute().with_name("libqwen4_vision.so")
@@ -1343,7 +1358,16 @@ class Server:
                     raise ValueError(f"missing {vision_lib}, build the inkling-vision target")
                 self.vision = qwen4_image.Vision(args.model, self.mmproj, lib=vision_lib)
                 print("vision: CPU encoder active", flush=True)
-            self.vision_cache = qwen4_image.VisionCache()
+            self.vision_cache = qwen4_image.VisionCache(max_entries=qwen4_video.MAX_GROUPS + 16, max_bytes=768 * 1024 ** 2)
+            try:
+                self.video_decoder = qwen4_video.decoder(lib.absolute().with_name("libqwen4_video.so"))
+            except (OSError, AttributeError) as exc:
+                self.video_decoder = None
+                print(f"video disabled: {exc}", flush=True)
+            self.video_enabled = bool(self.eng.has_multi_image and self.video_decoder
+                                      and self.eng.max_image_spans >= qwen4_video.MAX_GROUPS + 16
+                                      and self.tok.token_to_id("<|video_pad|>") is not None
+                                      and self.vision.supports_video)
         self.version = version_string()
         tp = os.environ.get("ARCANGEL_TP", "")
         tp_note = f", tensor parallel over devices {os.environ.get('ARCANGEL_TP_DEVS') or 'auto'} (EXPERIMENTAL)" if tp not in ("", "0", "1") else ""
@@ -1406,38 +1430,184 @@ class Server:
             return cache.get_or_encode(raw, self.vision.process)
         return self.vision.process(raw), False
 
-    def generate(self, body, emit, gone=None, preempt=None):
-        """Run one chat completion; emit(kind, value) for streaming. Returns the final result dict.
-        gone(): True when the client has disconnected (checked every 16 tokens; generation stops).
-        preempt(): optional yield callback checked at n_gen=0 and every 8 tokens; returns (state, paused_s)."""
-        raws = qwen4_image.extract_images(body, getattr(self, "mmproj", None))
-        if not raws:
-            return self._generate(body, emit, gone, preempt, None)
-        has_multi = getattr(self.eng, "has_multi_image", False)
-        if len(raws) > 1 and not has_multi:
-            raise RuntimeError("rebuild libinkling.so with multi-image support")
-        started = time.time()
-        visions = []
-        v_parts = []
-        for raw in raws:
-            vt0 = time.monotonic()
-            (w, h, rows), cached = self.encode_image_with_status(raw)
-            vdt = time.monotonic() - vt0
-            visions.append((hashlib.sha256(raw).digest(), w, h, rows))
-            v_parts.append(f"{w}x{h} ({w * h} tok, {'cached' if cached else f'{vdt:.2f}s'})")
-        print(f"vision: {len(visions)} image(s) [{', '.join(v_parts)}]", flush=True)
-        if not has_multi:
-            try:
-                return self._generate(body, emit, gone, None, visions[0], started)
-            finally:
-                self.eng.clear_image_prompt()
-        try:
-            return self._generate(body, emit, gone, preempt, visions, started)
-        except Exception:
-            self.eng.clear_image_prompt()
-            raise
+    def _session_ledger(self, body):
+        sid = body.get("session_id")
+        if sid is not None and (not isinstance(sid, str) or not 1 <= len(sid) <= 128):
+            raise qwen4_video.VideoInputError("invalid session_id")
+        if not hasattr(self, "_visual_sessions"):
+            self._visual_sessions = OrderedDict()
+        if sid:
+            sid = (body.get("_public_session", False), sid)
+        return sid, self._visual_sessions.get(sid, {})
 
-    def _generate(self, body, emit, gone, preempt, visions, started=None):
+    def _prepare_media(self, body, media, keys, emit, gone, ledger):
+        """Keep earlier turns' video plans stable. Share free tokens within each new turn."""
+        ceiling = getattr(self.args, "video_token_budget", qwen4_video.MAX_TOKENS)
+        budget = body.get("video_token_budget", ceiling)
+        if type(budget) is not int or not 256 <= budget <= ceiling:
+            raise qwen4_video.VideoInputError(f"video_token_budget must be an integer from 256 to {ceiling}")
+        clips = [m for m in media if qwen4_video.is_video(m[2])]
+        base = body
+        for clip in reversed(clips):
+            base = qwen4_video.replace_clip(base, clip, [])
+        text_tokens = len(self.tok.encode(self.render(base), add_special_tokens=False).ids)
+        requested = body.get("max_completion_tokens") or body.get("max_tokens")
+        try:
+            reserve = max(1, int(requested)) if requested else min(2048, self.eng.n_ctx // 4)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise qwen4_video.VideoInputError("invalid completion token count") from exc
+        available = self.eng.n_ctx - text_tokens - reserve - 1
+        slots = qwen4_video.MAX_GROUPS + 16
+        prepared, times = {}, {}
+        if not hasattr(self, "_video_plans"):
+            self._video_plans = OrderedDict()
+        used = sum(entry[0] for entry in ledger.values())
+        for i, turn in groupby(media, key=lambda m: m[0]):
+            items = list(turn)
+            # Charge stills first, but keep prompt and embedding order identical.
+            items.sort(key=lambda m: (keys[m[:2]] not in ledger, qwen4_video.is_video(m[2])))
+            new_clips = sum(qwen4_video.is_video(uri) and keys[i, j] not in ledger
+                            for _, j, uri in items)
+            for item in items:
+                _, j, uri = item
+                key = keys[i, j]
+                previous = ledger.get(key)
+                remaining = qwen4_video.SESSION_TOKENS - used
+                if not previous and remaining <= 0:
+                    raise qwen4_video.VideoInputError("96K visual token limit reached, start a new chat")
+                is_clip = qwen4_video.is_video(uri)
+                rows = []
+                plan = None
+                if is_clip:
+                    if previous:
+                        plan = previous[1]
+                    else:
+                        share = min(budget, remaining // new_clips, 128 * (slots // new_clips))
+                        room = min(available // new_clips, share + 16 * qwen4_video.MAX_GROUPS)
+                        new_clips -= 1
+                        if share < 18 or room < 50:
+                            raise qwen4_video.VideoInputError("insufficient visual tokens or context for video")
+                        plan = share, room
+                    cache_key = (key[0], plan)
+                    last = self._video_plans.get(cache_key)
+                    if last:
+                        rows = self.vision_cache.lookup_video(last[1]) or []
+                    if rows:
+                        times[i, j] = last[0]
+                    else:
+                        pairs = qwen4_video.decode_pairs(
+                            uri, budget=plan[0], available=plan[1],
+                            native=getattr(self, "video_decoder", None), gone=gone,
+                            progress=(lambda n: emit("video_progress", n)) if emit else None,
+                        )
+                        times[i, j] = tuple(pair.midpoint for pair in pairs)
+                        rows = [self._encode_grid(pair, gone) for pair in pairs]
+                        del pairs
+                else:
+                    raw = qwen4_image.decode_image_data_uri(uri, max_uri=qwen4_video.MAX_URI)
+                    rows = [self._encode_grid(raw, gone)]
+                cost = sum(w * h for _, w, h, _ in rows)
+                if is_clip:
+                    if cost > plan[0]:
+                        raise qwen4_video.VideoInputError("video exceeds its token budget")
+                    if getattr(self, "vision_cache", None) is not None:
+                        # The LRU holds timestamps and digests only. Embeddings keep their own byte limit and TTL.
+                        self._video_plans[cache_key] = times[i, j], tuple(v[0] for v in rows), cost
+                        self._video_plans.move_to_end(cache_key)
+                        if len(self._video_plans) > 64:
+                            self._video_plans.popitem(last=False)
+                if previous and previous[0] != cost:
+                    raise qwen4_video.VideoInputError("attachment token count changed")
+                if not previous:
+                    used += cost
+                    ledger[key] = cost, plan
+                if used > qwen4_video.SESSION_TOKENS:
+                    raise qwen4_video.VideoInputError("attachments exceed 96K visual tokens")
+                prepared[i, j] = rows
+                slots -= len(rows)
+                available -= cost + (16 * len(rows) if is_clip else -1)
+        for clip in reversed(clips):
+            body = qwen4_video.with_timestamps(body, clip, times[clip[:2]])
+        visions, pads = [], []
+        for i, j, uri in media:
+            rows = prepared[i, j]
+            visions.extend(rows)
+            pad = self.tok.token_to_id("<|video_pad|>") if qwen4_video.is_video(uri) else self.image_pad
+            pads.extend([pad] * len(rows))
+        prompt_tokens = len(self.tok.encode(self.render(body), add_special_tokens=False).ids)
+        prompt_tokens += sum(w * h - 1 for _, w, h, _ in visions)
+        if slots < 0 or prompt_tokens + (reserve if clips else 0) >= self.eng.n_ctx:
+            raise qwen4_video.VideoInputError("media and text exceed the context for the requested reply")
+        return body, visions, pads if clips else None
+
+    def _encode_grid(self, raw, gone):
+        if gone and gone():
+            raise ValueError("media request disconnected")
+        (w, h, rows), _ = self.encode_image_with_status(raw)
+        return qwen4_image.media_digest(raw), w, h, rows
+
+    def generate(self, body, emit, gone=None, preempt=None):
+        enabled = getattr(self, "mmproj", None)
+        started = time.time()
+        media = qwen4_video.find_media(body, getattr(self, "video_enabled", enabled))
+        sid, original = self._session_ledger(body)
+        ledger = original.copy()
+        pads = None
+        if not media:
+            raws = qwen4_image.extract_images(body, enabled)
+            if not raws and not ledger:
+                return self._generate(body, emit, gone, preempt, None)
+        sources = media or qwen4_video.image_parts(body)
+        keys = qwen4_video.attachment_keys(body, sources)
+        if sum(entry[0] for entry in ledger.values()) >= qwen4_video.SESSION_TOKENS and any(
+                key not in ledger for key in keys.values()):
+            raise qwen4_video.VideoInputError("96K visual token limit reached, start a new chat")
+        if media:
+            try:
+                body, visions, pads = self._prepare_media(body, media, keys, emit, gone, ledger)
+            except ValueError as exc:
+                raise qwen4_video.VideoInputError(str(exc)) from exc
+        else:
+            visions = [self._encode_grid(raw, gone) for raw in raws]
+            for key, (_, w, h, _) in zip(keys.values(), visions):
+                ledger[key] = w * h, None
+        total = sum(entry[0] for entry in ledger.values())
+        if total > qwen4_video.SESSION_TOKENS:
+            raise qwen4_video.VideoInputError("attachments exceed 96K visual tokens")
+        video_tokens = sum(cost for cost, plan in ledger.values() if plan)
+        print(f"vision: images={total - video_tokens} video={video_tokens} total={total}/{qwen4_video.SESSION_TOKENS}", flush=True)
+        has_multi = getattr(self.eng, "has_multi_image", False)
+        if (media or len(visions) > 1) and not has_multi:
+            raise RuntimeError("rebuild libinkling.so with multi-image support")
+        legacy = bool(visions) and not has_multi
+        # Reserve before generation can yield to a higher-priority turn.
+        if sid and visions:
+            self._visual_sessions[sid] = ledger
+            self._visual_sessions.move_to_end(sid)
+            if len(self._visual_sessions) > 256:
+                self._visual_sessions.popitem(last=False)
+        try:
+            result = self._generate(body, emit, gone, None if legacy else preempt,
+                                    visions[0] if legacy else visions or None, started, media_pads=pads)
+        except Exception:
+            if sid and self._visual_sessions.get(sid) is ledger:
+                if original:
+                    self._visual_sessions[sid] = original
+                else:
+                    del self._visual_sessions[sid]
+            if has_multi:
+                self.eng.clear_image_prompt()
+            raise
+        finally:
+            if legacy:
+                self.eng.clear_image_prompt()
+        result["timing"].update(visual_tokens=total, visual_token_limit=qwen4_video.SESSION_TOKENS,
+                                image_tokens=total-video_tokens, video_tokens=video_tokens)
+        if hasattr(self, "stats"):
+            self.stats["last"] = dict(result["timing"], finish=result["finish"])
+        return result
+
+    def _generate(self, body, emit, gone, preempt, visions, started=None, *, media_pads=None):
         rendered = self._render_prompt(body)
         if len(rendered) == 4:
             prompt, thinking, effort, effort_def = rendered
@@ -1452,7 +1622,8 @@ class Server:
                 toks, start = qwen4_image.expand(toks, self.image_pad, width, height, self.eng.n_ctx)
             else:
                 toks, spans = qwen4_image.expand_images(
-                    toks, self.image_pad, [(w, h) for _, w, h, _ in visions], self.eng.n_ctx
+                    toks, media_pads or self.image_pad,
+                    [(w, h) for _, w, h, _ in visions], self.eng.n_ctx
                 )
                 images = [(s, w, h, sha, rows) for (s, w, h), (sha, _, _, rows) in zip(spans, visions)]
         max_new = int(body.get("max_completion_tokens") or body.get("max_tokens") or self.args.max_tokens)
@@ -1464,7 +1635,8 @@ class Server:
         rng = np.random.default_rng(body["seed"]) if body.get("seed") is not None else np.random.default_rng()
         print(sampling_log, flush=True)
         parser = Qwen4Parser(self.tok, thinking) if self.qwen4 else OutputParser(self.tok, self.ids)
-        t0 = started if started is not None else time.time()
+        prefill_start = time.time()
+        t0 = started if started is not None else prefill_start
         if visions is not None and isinstance(visions, tuple):
             processed = self.eng.load_image_prompt(toks, start, width, height, rows)
         elif images:
@@ -1781,6 +1953,9 @@ class Server:
         timing = {"prompt_tokens": len(toks), "prompt_processed": processed, "prompt_s": round(t1 - t0, 3),
                   "completion_tokens": n_gen, "gen_s": round(active_gen_s, 3),
                   "gen_tok_s": round(n_gen / active_gen_s, 2)}
+        if media_pads:
+            timing["video_groups"] = media_pads.count(self.tok.token_to_id("<|video_pad|>"))
+            timing["prefill_s"] = round(t1 - prefill_start, 3)
         if paused_s > 0:
             timing["paused_s"] = round(paused_s, 3)
         if spec_copy or spec_dspark or spec_dflash2 or spec_mtp:
@@ -1961,6 +2136,7 @@ class PublicGuard:
 
 def make_handler(server, public=False):
     pub_guard = PublicGuard(server.args) if public else None
+    video_enabled = bool(getattr(server, "video_enabled", False))
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -2019,7 +2195,7 @@ def make_handler(server, public=False):
                     tag = (
                         f'<body data-max-input-chars="{max_in}" '
                         f'data-max-total-chars="{max_tot}" data-max-tokens="{max_tok}" '
-                        f'data-web-search="{ws_flag}" data-image-input="{img_flag}">'
+                        f'data-web-search="{ws_flag}" data-image-input="{img_flag}" data-video-input="{int(video_enabled)}">'
                     ).encode()
                     data = data.replace(b"<body>", tag, 1)
                     self.send_response(200)
@@ -2050,7 +2226,8 @@ def make_handler(server, public=False):
             if path.rstrip("/") == "/v1/models":
                 info = server.model_info
                 if getattr(server, "mmproj", None):
-                    info = dict(info, architecture=dict(info["architecture"], input_modalities=["text", "image"]))
+                    modalities = ["text", "image"] + (["video"] if video_enabled else [])
+                    info = dict(info, architecture=dict(info["architecture"], input_modalities=modalities))
                 return self._json(200, {"object": "list", "data": [info]})
             if path.rstrip("/") == "/stats":
                 if public:
@@ -2182,7 +2359,8 @@ def make_handler(server, public=False):
                             server.sched.release(ticket)
                 dt = time.monotonic() - t0
                 print(f"vision: pre-encode {'hit' if cached else 'done'} {w}x{h} ({w * h} tok) in {dt:.2f}s", flush=True)
-                return self._json(200, {"cached": cached, "grid": [int(w), int(h)], "tokens": int(w * h), "encode_s": round(dt, 3)})
+                result = {"cached": cached, "grid": [int(w), int(h)], "tokens": int(w * h), "encode_s": round(dt, 3)}
+                return self._json(200, result)
             if path != "/v1/chat/completions":
                 # plain text to token ids with the model's tokenizer (no chat template), for clients that count
                 # tokens themselves: {"prompt": text} or {"content": text} -> {"tokens": [...], "count": n}
@@ -2191,12 +2369,14 @@ def make_handler(server, public=False):
                     return self._json(400, {"error": {"message": "prompt must be a string"}})
                 ids = server.tok.encode(text, add_special_tokens=False).ids
                 return self._json(200, {"tokens": ids, "count": len(ids)})
+            body["_public_session"] = public
             try:
-                raw_imgs = qwen4_image.extract_images(body, has_mmproj)
+                video = qwen4_video.find_media(body, video_enabled)
+                raw_imgs = [] if video else qwen4_image.extract_images(body, has_mmproj)
             except ValueError as e:
                 return self._json(400, {"error": {"message": str(e)}})
             if public and has_mmproj:
-                if not self._check_public_non_image_bytes(clen, raw_imgs, max_body):
+                if not self._check_public_non_image_bytes(clen - qwen4_video.inline_bytes(video), raw_imgs, max_body):
                     return
             if public:
                 msgs = body.get("messages")
@@ -2408,6 +2588,9 @@ def make_handler(server, public=False):
                 "gen_s": round(agg_gen_s, 3),
                 "gen_tok_s": round(agg_gen_tokens / max(agg_gen_s, 1e-9), 2),
             }
+            for key in ("visual_tokens", "visual_token_limit", "image_tokens", "video_tokens", "video_groups"):
+                if key in last_timing:
+                    agg_timing[key] = last_timing[key]
             if agg_paused_s > 0:
                 agg_timing["paused_s"] = round(agg_paused_s, 3)
             if agg_spec_steps > 0:
@@ -2499,7 +2682,9 @@ def make_handler(server, public=False):
                     send(c)
 
                 def emit(kind, val):
-                    if kind == "content":
+                    if kind == "video_progress":
+                        send_comment(f"video frames={val}")
+                    elif kind == "content":
                         chunk({"content": val})
                     elif kind == "reasoning":
                         chunk({"reasoning_content": val})
@@ -2557,7 +2742,10 @@ def make_handler(server, public=False):
                 except Exception as e:  # report inside the stream
                     print(f"error: {e}", flush=True)
                     try:
-                        send({"error": {"message": str(e)}})
+                        error = {"message": str(e)}
+                        if isinstance(e, qwen4_video.VideoInputError):
+                            error["code"] = "invalid_media"
+                        send({"error": error})
                         self.wfile.write(b"0\r\n\r\n")
                     except Exception:
                         pass
@@ -2589,6 +2777,8 @@ def make_handler(server, public=False):
                     if res["finish"] == "cancelled":
                         print("client went away: generation stopped", flush=True)
                         return
+                except qwen4_video.VideoInputError as e:
+                    return self._json(400, {"error": {"message": str(e)}})
                 except Exception as e:
                     print(f"error: {e}", flush=True)
                     return self._json(500, {"error": {"message": str(e)}})
@@ -2664,10 +2854,12 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--model", required=True)
     ap.add_argument("--mmproj", default=os.environ.get("ARCANGEL_MMPROJ"),
-                    help="Qwen4 vision projector GGUF for one local PNG/JPEG per request (ARCANGEL_MMPROJ)")
+                    help="Qwen4 vision projector GGUF for images and MP4 videos (ARCANGEL_MMPROJ)")
     ap.add_argument("--lib", default=None, help="libinkling.so (default: ../build/libinkling.so)")
     ap.add_argument("--assets", default=None, help="directory with tokenizer.json and chat_template.jinja (default: next to this file)")
     ap.add_argument("--n-ctx", type=int, default=32768)
+    ap.add_argument("--video-token-budget", type=int, default=qwen4_video.MAX_TOKENS,
+                    help="maximum visual tokens per MP4 (256-98304, default 98304)")
     ap.add_argument("--chunk", type=int, default=0, help="prompt chunk size (0: the largest of 1024/512/256/128 that fits the free VRAM)")
     ap.add_argument("--kv-bits", type=int, default=8, choices=(8, 4), help="K/V cache precision")
     ap.add_argument("--stash-ram-gb", type=float, default=None,
@@ -2750,6 +2942,8 @@ def main():
     ap.add_argument("--spec-draft-k", type=int, default=int(os.environ.get("ARCANGEL_SPEC_K", "3")), choices=range(1, 8), help="max draft tokens per speculative step (1..7)")
     ap.add_argument("--spec-min-match", type=int, default=8, help="minimum suffix match length for copy drafting")
     args = ap.parse_args()
+    if not 256 <= args.video_token_budget <= qwen4_video.MAX_TOKENS:
+        ap.error("--video-token-budget must be between 256 and 98304")
     if args.unix_socket and args.public_unix_socket:
         if Path(args.unix_socket).resolve() == Path(args.public_unix_socket).resolve():
             ap.error("--unix-socket and --public-unix-socket must be different paths")

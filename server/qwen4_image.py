@@ -1,4 +1,4 @@
-"""Local PNG/JPEG support for Qwen4, encoded by the optional CPU vision library."""
+"""Qwen4 still-image and video-pair encoding with CPU and GPU backends."""
 import base64
 import binascii
 from collections import OrderedDict
@@ -12,12 +12,27 @@ import weakref
 
 import numpy as np
 
+if __package__:
+    from .qwen4_video import FramePair, check_media_bytes
+else:
+    from qwen4_video import FramePair, check_media_bytes
+
+
+def valid_input(image):
+    return isinstance(image, FramePair) or (
+        isinstance(image, bytes) and image.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff")))
+
+
+def media_digest(raw):
+    return raw.digest() if isinstance(raw, FramePair) else hashlib.sha256(raw).digest()
+
+
 MAX_IMAGES_PER_REQUEST = 16
 
 
-def decode_image_data_uri(url):
-    """Validate and decode a PNG/JPEG base64 data URI up to 12 MiB."""
-    if not isinstance(url, str) or len(url) > 12 * 1024 * 1024:
+def decode_image_data_uri(url, *, max_uri=12 * 1024 * 1024):
+    """Validate and decode a PNG/JPEG base64 data URI within the URI limit."""
+    if not isinstance(url, str) or len(url) > max_uri:
         raise ValueError("expected a PNG or JPEG image_url data URI up to 12 MiB")
     header, _, payload = url.partition(",")
     signatures = {"data:image/png;base64": b"\x89PNG\r\n\x1a\n", "data:image/jpeg;base64": b"\xff\xd8\xff"}
@@ -35,6 +50,7 @@ def decode_image_data_uri(url):
 def extract_images(body, enabled, max_images=MAX_IMAGES_PER_REQUEST):
     """Extract and validate up to `max_images` user images from chat request body."""
     images = []
+    total = 0
     for msg in body.get("messages") or []:
         if not isinstance(msg, dict) or not isinstance(msg.get("content"), list):
             continue
@@ -54,7 +70,10 @@ def extract_images(body, enabled, max_images=MAX_IMAGES_PER_REQUEST):
                 raise ValueError(f"at most {max_images} user images per request are supported")
             field = part.get("image_url")
             url = field.get("url") if isinstance(field, dict) else None
-            images.append(decode_image_data_uri(url))
+            image = decode_image_data_uri(url)
+            total += len(image)
+            check_media_bytes(total)
+            images.append(image)
     return images
 
 
@@ -66,21 +85,35 @@ def extract_image(body, enabled):
 class VisionCache:
     """Thread-safe LRU/TTL cache + in-flight coalescing for encoded vision embeddings."""
 
-    def __init__(self, max_entries=24, ttl_s=1800.0):
+    def __init__(self, max_entries=24, ttl_s=1800.0, max_bytes=256 * 1024 ** 2):
         self.max_entries = max(1, int(max_entries))
         self.ttl_s = max(1.0, float(ttl_s))
+        self.max_bytes = max(0, int(max_bytes))
+        self._bytes = 0
         self._lock = threading.Lock()
         self._cache = OrderedDict()  # sha256 -> (expires_at, (width, height, rows))
         self._inflight = {}  # sha256 -> [Event, result, exc]
 
+    def _expire(self, now):
+        for key in [k for k, (exp, _) in self._cache.items() if exp <= now]:
+            self._bytes -= self._cache.pop(key)[1][2].nbytes
+
+    def lookup_video(self, keys):
+        """Resolve the entire ordered clip or let the decoder rebuild it."""
+        with self._lock:
+            self._expire(time.monotonic())
+            if not all(key in self._cache for key in keys):
+                return None
+            for key in keys:
+                self._cache.move_to_end(key)
+            return [(key, *self._cache[key][1]) for key in keys]
+
     def peek(self, raw):
         """Return cached (width, height, rows) if fresh, without creating inflight state."""
-        key = hashlib.sha256(raw).digest()
+        key = media_digest(raw)
         now = time.monotonic()
         with self._lock:
-            expired = [k for k, (exp, _) in self._cache.items() if exp <= now]
-            for k in expired:
-                del self._cache[k]
+            self._expire(now)
             hit = self._cache.get(key)
             if hit is not None:
                 self._cache.move_to_end(key)
@@ -88,14 +121,12 @@ class VisionCache:
         return None
 
     def get_or_encode(self, raw, encode_fn):
-        key = hashlib.sha256(raw).digest()
+        key = media_digest(raw)
         now = time.monotonic()
         inflight = None
         owner = False
         with self._lock:
-            expired = [k for k, (exp, _) in self._cache.items() if exp <= now]
-            for k in expired:
-                del self._cache[k]
+            self._expire(now)
             hit = self._cache.get(key)
             if hit is not None:
                 self._cache.move_to_end(key)
@@ -124,8 +155,10 @@ class VisionCache:
         with self._lock:
             self._cache[key] = (time.monotonic() + self.ttl_s, result)
             self._cache.move_to_end(key)
-            while len(self._cache) > self.max_entries:
-                self._cache.popitem(last=False)
+            self._bytes += result[2].nbytes
+            while len(self._cache) > self.max_entries or self._bytes > self.max_bytes:
+                _, (_, removed) = self._cache.popitem(last=False)
+                self._bytes -= removed[2].nbytes
             inflight[1] = result
             self._inflight.pop(key, None)
             inflight[0].set()
@@ -154,29 +187,42 @@ class Vision:
             np.ctypeslib.ndpointer(dtype=np.float32, ndim=2, flags=("C_CONTIGUOUS", "WRITEABLE")),
             ctypes.c_size_t, u32p, u32p]
         native.ink_vision_process.restype = ctypes.c_int
+        self.supports_video = hasattr(native, "ink_vision_process_pair")
+        if self.supports_video:
+            types = native.ink_vision_process.argtypes
+            native.ink_vision_process_pair.argtypes = types[:3] + [ctypes.c_uint32] * 2 + types[3:]
+            native.ink_vision_process_pair.restype = ctypes.c_int
         self._handle = native.ink_vision_init(os.fsencode(model), os.fsencode(projector), threads)
         if not self._handle:
             raise RuntimeError(native.ink_vision_error().decode(errors="replace"))
         self._free = weakref.finalize(self, native.ink_vision_free, self._handle)
 
     def process(self, image):
-        """Return (grid width, grid height, float32 rows) from encoded PNG/JPEG bytes."""
-        if not isinstance(image, bytes) or not image.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff")):
-            raise ValueError("expected PNG or JPEG bytes")
+        """Return (grid width, grid height, float32 rows) from a still image or RGB pair."""
+        if not valid_input(image):
+            raise ValueError("expected PNG, JPEG or a video frame pair")
         width, height = ctypes.c_uint32(), ctypes.c_uint32()
         rows = np.empty((1024, 2048), dtype=np.float32)
         with self._lock:
             if not self._free.alive:
                 raise RuntimeError("vision encoder is closed")
-            if self._lib.ink_vision_process(self._handle, image, len(image), rows, rows.size,
-                                            ctypes.byref(width), ctypes.byref(height)):
+            out = rows, rows.size, ctypes.byref(width), ctypes.byref(height)
+            if isinstance(image, FramePair):
+                if not self.supports_video:
+                    raise ValueError("rebuild libqwen4_vision.so for video input")
+                rc = self._lib.ink_vision_process_pair(self._handle, image.rgb, len(image.rgb),
+                                                       image.width, image.height, *out)
+            else:
+                rc = self._lib.ink_vision_process(self._handle, image, len(image), *out)
+            if rc:
                 raise RuntimeError(self._lib.ink_vision_error().decode(errors="replace"))
         count = width.value * height.value
         if not 0 < count <= len(rows):
             raise ValueError("invalid image embedding shape")
         if not np.isfinite(rows[:count]).all():
             raise ValueError("non-finite visual embeddings")
-        return width.value, height.value, rows[:count]
+        result = rows[:count]
+        return width.value, height.value, result.copy() if count < len(rows) else result
 
     def close(self):
         with self._lock:
@@ -194,13 +240,14 @@ class GpuVision:
 
     uses_gpu = True
 
-    def __init__(self, encode_fn):
+    def __init__(self, encode_fn, *, supports_video=False):
+        self.supports_video = supports_video
         self._encode_fn = encode_fn
 
     def process(self, image):
-        """Return (grid width, grid height, float32 rows) from encoded PNG/JPEG bytes."""
-        if not isinstance(image, bytes) or not image.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff")):
-            raise ValueError("expected PNG or JPEG bytes")
+        """Return (grid width, grid height, float32 rows) from a still image or RGB pair."""
+        if not valid_input(image):
+            raise ValueError("expected PNG, JPEG or a video frame pair")
         width, height, rows = self._encode_fn(image)
         count = int(width) * int(height)
         if not 0 < count <= len(rows):
@@ -223,7 +270,9 @@ def expand_images(toks, pad, grids, capacity):
     """Replace each image placeholder token with `w * h` pad copies and return `(toks, spans)`."""
     if not grids:
         return list(toks), []
-    if pad is None or toks.count(pad) != len(grids):
+    expected = pad if isinstance(pad, list) else [pad] * len(grids)
+    pads = set(expected)
+    if None in pads or len(expected) != len(grids) or [t for t in toks if t in pads] != expected:
         raise ValueError("expected one image placeholder per image in the rendered Qwen4 prompt")
     extra = sum(w * h - 1 for w, h in grids)
     if len(toks) + extra >= capacity:
@@ -232,11 +281,11 @@ def expand_images(toks, pad, grids, capacity):
     spans = []
     idx = 0
     for tok in toks:
-        if tok == pad:
+        if tok in pads:
             w, h = grids[idx]
             idx += 1
             spans.append((len(out), w, h))
-            out.extend([pad] * (w * h))
+            out.extend([tok] * (w * h))
         else:
             out.append(tok)
     return out, spans
