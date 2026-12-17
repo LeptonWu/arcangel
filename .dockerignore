@@ -5,6 +5,8 @@
 !tools/
 !tools/*.cpp
 !tools/build_qwen4_image.sh
+!tools/video/
+!tools/video/**
 !tools/vision/
 !tools/vision/CMakeLists.txt
 !tools/vision/vision.cpp
@@ -26,6 +28,7 @@ third_party/llama.cpp/.git
 !server/
 !server/inkling_server.py
 !server/qwen4_image.py
+!server/qwen4_video.py
 !server/prompt_filter.py
 !server/web_search.py
 !server/chat.html

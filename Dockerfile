@@ -73,6 +73,15 @@ RUN --mount=type=bind,source=CMakeLists.txt,target=/src/CMakeLists.txt \
     && cp -L /opt/intel/oneapi/mkl/2026.1/lib/libmkl_sycl_blas.so.6 /opt/intel/oneapi/mkl/2026.1/lib/libmkl_core.so.3 \
         /opt/intel/oneapi/mkl/2026.1/lib/libmkl_intel_ilp64.so.3 /opt/intel/oneapi/mkl/2026.1/lib/libmkl_sequential.so.3 /onemkl/
 
+FROM build AS video-build
+ARG WITH_FFMPEG=0
+RUN --mount=type=bind,source=tools/video,target=/src/tools/video \
+    mkdir -p /video && if [ "$WITH_FFMPEG" = 1 ]; then \
+        apt-get update && apt-get install -y --no-install-recommends \
+            pkg-config libavformat-dev libavcodec-dev libavutil-dev libswscale-dev && \
+        cmake -S tools/video -B /video-build -DCMAKE_BUILD_TYPE=Release -DCMAKE_LIBRARY_OUTPUT_DIRECTORY=/video && \
+        cmake --build /video-build; fi
+
 FROM build AS diagnostics-build
 
 RUN --mount=type=bind,source=CMakeLists.txt,target=/src/CMakeLists.txt \
@@ -82,9 +91,13 @@ RUN --mount=type=bind,source=CMakeLists.txt,target=/src/CMakeLists.txt \
     cmake --build /build --target ink-probe bench-decode bench-prefill
 
 FROM runtime-base AS serving
+ARG WITH_FFMPEG=0
+RUN if [ "$WITH_FFMPEG" = 1 ]; then apt-get update && apt-get install -y --no-install-recommends libavformat60 libavcodec60 libavutil58 libswscale7; fi
 
 WORKDIR /opt/arcangel
 COPY --link --from=build /opt/venv /opt/venv
+COPY --link --from=video-build /video/ build/
+RUN if [ "$WITH_FFMPEG" = 1 ]; then python3 -c "import ctypes; ctypes.CDLL('build/libqwen4_video.so').ink_video_decode_budget"; fi
 COPY --link --from=build /build/libinkling.so build/libinkling.so
 COPY --link --from=build /build/libqwen4_vision.so build/libqwen4_vision.so
 # the four oneMKL libraries libinkling.so loads (176 MB; the runtime packages would add ~750 MB)
@@ -94,7 +107,7 @@ COPY <<EOF /etc/ld.so.conf.d/onemkl.conf
 EOF
 RUN ldconfig
 COPY --link --from=build /assets/tokenizer.json /assets/chat_template.jinja /assets/chat_template.sha256 server/
-COPY server/inkling_server.py server/qwen4_image.py server/prompt_filter.py server/web_search.py server/chat.html server/
+COPY server/inkling_server.py server/qwen4_image.py server/qwen4_video.py server/prompt_filter.py server/web_search.py server/chat.html server/
 
 ENV PYTHONDONTWRITEBYTECODE=1
 USER 10001:10001

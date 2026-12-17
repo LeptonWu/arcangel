@@ -240,6 +240,15 @@ add_custom_target(qwen4-image
   VERBATIM)
 add_custom_target(inkling-vision DEPENDS inkling qwen4-image)
 
+# Optional in-process MP4 decoder. Configure separately to keep FFmpeg and
+# the host compiler independent of the SYCL engine and still-image builds.
+add_custom_target(qwen4-video
+  COMMAND "${CMAKE_COMMAND}" -S "${CMAKE_CURRENT_SOURCE_DIR}/tools/video"
+          -B "${CMAKE_CURRENT_BINARY_DIR}/video" -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_CXX_COMPILER=g++ "-DCMAKE_LIBRARY_OUTPUT_DIRECTORY=${CMAKE_CURRENT_BINARY_DIR}"
+  COMMAND "${CMAKE_COMMAND}" --build "${CMAKE_CURRENT_BINARY_DIR}/video"
+  VERBATIM)
+
 if(NOT INK_QWEN4_ONLY)
 add_executable(prefill-logits tools/prefill_logits.cpp)
 target_link_libraries(prefill-logits PRIVATE inkcore)

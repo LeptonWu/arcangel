@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.20)
+project(qwen4_video LANGUAGES CXX)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(AV REQUIRED IMPORTED_TARGET libavformat libavcodec libavutil libswscale)
+add_library(qwen4_video SHARED video.cpp)
+target_compile_features(qwen4_video PRIVATE cxx_std_17)
+target_link_libraries(qwen4_video PRIVATE PkgConfig::AV)
