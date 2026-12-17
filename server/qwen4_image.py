@@ -5,6 +5,7 @@ from collections import OrderedDict
 import ctypes
 import hashlib
 import os
+import secrets
 from pathlib import Path
 import threading
 import time
@@ -13,9 +14,9 @@ import weakref
 import numpy as np
 
 if __package__:
-    from .qwen4_video import FramePair, check_media_bytes
+    from .qwen4_video import FramePair, ReferenceMiss, check_media_bytes
 else:
-    from qwen4_video import FramePair, check_media_bytes
+    from qwen4_video import FramePair, ReferenceMiss, check_media_bytes
 
 
 def valid_input(image):
@@ -91,8 +92,29 @@ class VisionCache:
         self.max_bytes = max(0, int(max_bytes))
         self._bytes = 0
         self._lock = threading.Lock()
+        self._refs = OrderedDict()
         self._cache = OrderedDict()  # sha256 -> (expires_at, (width, height, rows))
         self._inflight = {}  # sha256 -> [Event, result, exc]
+
+    def issue_ref(self, public, session, source):
+        if not isinstance(session, str) or not 1 <= len(session) <= 128:
+            return None
+        token = secrets.token_urlsafe(24)
+        with self._lock:
+            self._refs[token] = (time.monotonic() + self.ttl_s, public, session, source)
+            if len(self._refs) > 4096:
+                self._refs.popitem(last=False)
+        return token
+
+    def resolve_ref(self, public, session, token):
+        if not isinstance(token, str):
+            raise ReferenceMiss()
+        with self._lock:
+            entry = self._refs.get(token)
+            if not entry or entry[0] <= time.monotonic() or entry[1:3] != (public, session):
+                raise ReferenceMiss()
+            self._refs.move_to_end(token)
+            return entry[3]
 
     def _expire(self, now):
         for key in [k for k, (exp, _) in self._cache.items() if exp <= now]:

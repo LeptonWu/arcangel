@@ -3,6 +3,8 @@ import base64
 import hashlib
 import struct
 import ctypes
+import threading
+import queue
 from functools import lru_cache
 from pathlib import Path
 from dataclasses import dataclass
@@ -39,8 +41,20 @@ def check_media_bytes(total):
         raise VideoInputError("combined attachments must be smaller than 64 MiB")
 
 
+class ReferenceMiss(ValueError):
+    def __init__(self):
+        super().__init__("media cache miss, resend inline data")
+
+
+@dataclass(frozen=True)
+class MediaRef:
+    digest: bytes
+    size: int
+    image_key: bytes | None  # video grids are indexed by digest and sampling plan
+
+
 def is_video(source):
-    return source.startswith(PREFIX)
+    return source.image_key is None if isinstance(source, MediaRef) else source.startswith(PREFIX)
 
 
 def inline_bytes(media):
@@ -54,19 +68,20 @@ def media_size(uri):
     return length // 4 * 3 - int(uri.endswith("=")) - int(uri.endswith("=="))
 
 
-def find_media(body, enabled):
-    """Return ordered (message, part, source) triples for MP4 requests."""
+def find_media(body, enabled, cache=None):
+    """Return ordered (message, part, source) triples for MP4 or referenced media."""
     parts = [(i, j, msg.get("role"), part)
              for i, msg in enumerate(body.get("messages") or [])
              if isinstance(msg, dict) and isinstance(msg.get("content"), list)
              for j, part in enumerate(msg["content"])
              if isinstance(part, dict) and part.get("type") != "text"]
     has_video = any(p.get("type") == "video_url" for _, _, _, p in parts)
-    if not has_video:
+    if not has_video and not any(isinstance(p.get("image_url"), dict) and "ref" in p["image_url"]
+                                 for _, _, _, p in parts):
         return []
-    if not enabled:
+    if has_video and not enabled:
         raise VideoInputError("video input requires Qwen4 with video support")
-    limit = MAX_ATTACHMENTS
+    limit = MAX_ATTACHMENTS if has_video else 16
     if len(parts) > limit:
         raise VideoInputError(f"at most {limit} attachments")
     media = []
@@ -77,10 +92,21 @@ def find_media(body, enabled):
             raise VideoInputError("only user images and MP4 videos may be combined")
         video = kind == "video_url"
         field = part.get("video_url" if video else "image_url")
+        if isinstance(field, dict) and "ref" in field:
+            if cache is None or "url" in field:
+                raise ReferenceMiss()
+            ref = cache.resolve_ref(body.get("_public_session", False), body.get("session_id"), field["ref"])
+            if is_video(ref) != video:
+                raise ReferenceMiss()
+            total += ref.size
+            media.append((i, j, ref))
+            continue
         uri = field.get("url") if isinstance(field, dict) else None
         prefixes = (PREFIX,) if video else ("data:image/png;base64,", "data:image/jpeg;base64,")
         if not isinstance(uri, str) or not uri.startswith(prefixes):
             raise VideoInputError("expected a base64 MP4" if video else "expected a base64 PNG or JPEG")
+        if not has_video and len(uri) > 12 * 1024 * 1024:
+            raise VideoInputError("expected an image data URI up to 12 MiB")
         total += media_size(uri)
         media.append((i, j, uri))
     check_media_bytes(total)
@@ -102,7 +128,7 @@ def decoder(path=DEFAULT_LIB):
     return fn
 
 
-def decode(uri, *, budget=MAX_TOKENS, available=131072, native=None, gone=None, progress=None):
+def decode(uri, *, budget=MAX_TOKENS, available=131072, native=None, gone=None, progress=None, on_pair=None):
     try:
         data = base64.b64decode(uri[len(PREFIX):], validate=True)
     except ValueError as exc:
@@ -141,6 +167,10 @@ def decode(uri, *, budget=MAX_TOKENS, available=131072, native=None, gone=None, 
             sampled += 1
             if progress:
                 progress(sampled)
+            # Wait for sample three to distinguish the special two-endpoint clip.
+            if on_pair and sampled > 2 and len(frames) >= 2:
+                on_pair(FramePair(w, h, frames[0] + frames[1], midpoint=(times[0] + times[1]) / 2))
+                del frames[:2], times[:2]
             return cancel(None)
         except BaseException as exc:
             errors.append(exc)
@@ -153,7 +183,7 @@ def decode(uri, *, budget=MAX_TOKENS, available=131072, native=None, gone=None, 
         raise errors[0]
     if rc or not sampled:
         raise ValueError(error.value.decode(errors="replace") or "empty video")
-    return pair_frames(*dimensions, frames, times)
+    return pair_frames(*dimensions, frames, times) if frames else []
 
 
 def pair_frames(w, h, frames, times=None):
@@ -190,6 +220,52 @@ def decode_pairs(uri, **options):
     return pairs
 
 
+def stream_pairs(uri, *, gone=None, **options):
+    """Decode on one worker, leaving the scheduler thread free to encode each pair."""
+    pending = queue.Queue(maxsize=2)
+    stopped = threading.Event()
+    errors = []
+
+    def cancelled():
+        return stopped.is_set() or (gone and gone())
+
+    def push(pair):
+        while not stopped.is_set():
+            try:
+                pending.put(pair, timeout=0.05)
+                return
+            except queue.Full:
+                continue
+        raise ValueError("video decode cancelled")
+
+    def produce():
+        try:
+            for pair in decode_pairs(uri, gone=cancelled, on_pair=push, **options):
+                push(pair)
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            if not stopped.is_set():
+                try:
+                    push(None)
+                except ValueError:
+                    pass  # consumer exited while the queue was full
+
+    worker = threading.Thread(target=produce, name="mp4-decode")
+    worker.start()
+    try:
+        while True:
+            pair = pending.get()
+            if pair is None:
+                break
+            yield pair
+        if errors:
+            raise errors[0]
+    finally:
+        stopped.set()
+        worker.join()
+
+
 def with_timestamps(body, video, times):
     parts = []
     for midpoint in times:
@@ -215,7 +291,7 @@ def attachment_keys(body, media):
         ident = body["messages"][i]["content"][j].get("attachment_id", "")
         if not isinstance(ident, str) or len(ident) > 128:
             raise VideoInputError("invalid attachment_id")
-        digest = hashlib.sha256(uri.encode()).digest()
+        digest = uri.digest if isinstance(uri, MediaRef) else hashlib.sha256(uri.encode()).digest()
         pair = digest, ident
         counts[pair] = counts.get(pair, 0) + 1
         keys[i, j] = (*pair, counts[pair])
