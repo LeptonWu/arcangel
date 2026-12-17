@@ -3708,6 +3708,12 @@ const std::vector<float> & Engine::prefill_images(const std::vector<int32_t> & t
             e->image_layout_ = ImageLayout{e->rope_delta_, 0};
         }
     } clear{this};
+    if (!image_spans_dev_) {
+        image_spans_dev_ = sycl::malloc_device<ImageSpan>(ImageLayout::MAX_IMAGES, q_);
+        if (!image_spans_dev_) throw std::runtime_error("cannot allocate vision span table");
+        allocs_.push_back(image_spans_dev_);
+    }
+    q_.memcpy(image_spans_dev_, lay.spans, lay.count * sizeof(ImageSpan)).wait_and_throw();
     image_layout_ = lay;
     image_rows_ = rows;
     const std::vector<float> & out = prefill(toks, pos0);
@@ -5542,7 +5548,7 @@ void fmvf_one(sycl::queue & q, const Wt & w, float * y, int ldy, int cols, int T
 
 void Engine::index_step(int il, int T, int pos0, const float * x, bool update, const int32_t * posp, bool keys_only) {
     const ScopedNt3 nt3_guard(cpu_ != nullptr);
-    const ImageLayout layout = image_layout_;
+    const auto layout = device_layout();
     const Hp & h = m_.hp;
     const Layer & L = m_.layers[il];
     const int ID = h.idx_dim, NI = h.idx_heads, P = h.idx_pool, RD = h.rope_dims, topb = h.idx_top_k / P;
@@ -5957,7 +5963,7 @@ void Engine::index_step(int il, int T, int pos0, const float * x, bool update, c
 }
 
 void Engine::qsa_b(int il, int T, int pos0, const float * x, float * out) {
-    const ImageLayout layout = image_layout_;
+    const auto layout = device_layout();
     const Hp & h = m_.hp;
     const Layer & L = m_.layers[il];
     const int NH = h.n_head, NKV = h.n_head_kv, HDm = h.head_dim, RD = h.rope_dims;

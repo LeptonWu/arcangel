@@ -73,5 +73,18 @@ int main() {
             if (tok >= 230) assert(turn3.position(tok, pair) == ref);
         }
     }
+    ImageLayout video{};
+    video.count = ImageLayout::MAX_IMAGES;
+    std::vector<ImageSpan> spans;
+    int delta = 0;
+    for (int i = 0; i < video.count; ++i) {
+        ImageSpan sp{16 + i * 128, 12, 9, delta, i * 108};
+        video.spans[i] = sp;
+        spans.push_back(sp);
+        delta = sp.delta_after();
+    }
+    for (int tok = 0; tok < 128 * video.count + 16; ++tok)
+        for (int axis = 0; axis < 3; ++axis)
+            assert(video.position(tok, axis) == reference_pos(spans, tok, axis));
     return 0;
 }

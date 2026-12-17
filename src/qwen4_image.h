@@ -19,28 +19,36 @@ struct ImageSpan {
     int delta_after() const { return delta_before + delta(); }
 };
 
+// Only a pointer and two integers cross the SYCL kernel argument boundary.
+// Binary search avoids scanning hundreds of preceding video grids per lane.
+struct ImageLayoutView {
+    int base_delta, count;
+    const ImageSpan * spans;
+
+    int position(int token, int pair) const {
+        int lo = 0, hi = count;
+        while (lo < hi) {
+            const int mid = (lo + hi) / 2;
+            if (spans[mid].start <= token) lo = mid + 1;
+            else hi = mid;
+        }
+        if (!lo) return token - base_delta;
+        const ImageSpan & sp = spans[lo - 1];
+        const int i = token - sp.start;
+        if (i >= sp.width * sp.height) return token - sp.delta_after();
+        const int axis = pair % 3;
+        return sp.start - sp.delta_before + (axis == 1 ? i / sp.width : axis == 2 ? i % sp.width : 0);
+    }
+};
+
 struct ImageLayout {
-    static constexpr int MAX_IMAGES = 16;
+    static constexpr int MAX_IMAGES = 768 + 16;  // 96K at 128 tokens per group plus stills
     int base_delta = 0;
     int count = 0;
     ImageSpan spans[MAX_IMAGES] = {};
 
     int position(int token, int pair) const {
-        if (count == 0) return token - base_delta;
-        int d = base_delta;
-        for (int k = 0; k < count; ++k) {
-            const ImageSpan & sp = spans[k];
-            if (token < sp.start) return token - d;
-            const int n = sp.width * sp.height;
-            if (token < sp.start + n) {
-                const int base = sp.start - sp.delta_before;
-                const int i = token - sp.start;
-                const int axis = pair % 3;
-                return base + (axis == 1 ? i / sp.width : axis == 2 ? i % sp.width : 0);
-            }
-            d = sp.delta_after();
-        }
-        return token - d;
+        return ImageLayoutView{base_delta, count, spans}.position(token, pair);
     }
 };
 
@@ -49,10 +57,8 @@ struct ImageGrid {
 
     int position(int token, int pair) const {
         if (!width || !height) return token;
-        ImageLayout lay{};
-        lay.count = 1;
-        lay.spans[0] = ImageSpan{start, width, height, 0, 0};
-        return lay.position(token, pair);
+        ImageSpan span{start, width, height, 0, 0};
+        return ImageLayoutView{0, 1, &span}.position(token, pair);
     }
 };
 

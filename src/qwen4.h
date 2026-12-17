@@ -266,6 +266,10 @@ private:
     void * rollback_base_ = nullptr;
     size_t rollback_bytes_ = 0;
     ImageLayout image_layout_;
+    ImageSpan * image_spans_dev_ = nullptr;
+    ImageLayoutView device_layout() const {
+        return {image_layout_.base_delta, image_layout_.count, image_spans_dev_};
+    }
     int rope_delta_ = 0;
     const float * image_rows_ = nullptr;  // host rows borrowed only during prefill_images
     std::vector<int32_t> toks_;  // the sequence so far (n-gram hashing)
